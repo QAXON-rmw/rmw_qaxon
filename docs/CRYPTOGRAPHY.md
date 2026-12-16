@@ -1,19 +1,19 @@
-# AXON Cryptography
+# QAXON Cryptography
 
 ## Security model
 
-AXON protects remote ROS 2 traffic inside QUIC. QKD supports either one KME
+QAXON protects remote ROS 2 traffic inside QUIC. QKD supports either one KME
 bootstrap key per QUIC session or an additional application envelope whose KME
 key rotates every 10 outgoing messages. Local
 shared-memory traffic does not enter QUIC and is protected by the local Unix
 account and SHM permissions.
 
-AXON supports exactly two key-establishment modes:
+QAXON supports exactly two key-establishment modes:
 
-| Mode | TLS 1.3 key establishment | Fallback |
-| --- | --- | --- |
-| `classic` | Hybrid X25519 + ML-KEM-768 | None |
-| `qkd` | ETSI QKD 014 key imported as an external PSK using `psk_ke` | None |
+| Mode      | TLS 1.3 key establishment                                   | Fallback |
+| --------- | ----------------------------------------------------------- | -------- |
+| `classic` | Hybrid X25519 + ML-KEM-768                                  | None     |
+| `qkd`     | ETSI QKD 014 key imported as an external PSK using `psk_ke` | None     |
 
 Both modes use normal QUIC 1-RTT packet protection. Select the traffic cipher
 with `AXON_QUIC_CIPHER=chacha20|aes256`. ChaCha20-Poly1305 is the default.
@@ -27,10 +27,10 @@ not the remote KME message-key exchange unless two isolated daemons are used.
 Key establishment, traffic encryption, and peer authentication are different
 properties:
 
-| Mode | Key establishment | Traffic protection | Peer identity |
-| --- | --- | --- | --- |
-| `classic` | Hybrid X25519+ML-KEM-768 | QUIC AEAD | Not authenticated: the ephemeral self-signed certificate is accepted without a configured trust root |
-| `qkd` | External PSK obtained through the KME flow | QUIC AEAD | TLS binder authenticates possession of the same QKD-derived PSK |
+| Mode      | Key establishment                          | Traffic protection | Peer identity                                                                                        |
+| --------- | ------------------------------------------ | ------------------ | ---------------------------------------------------------------------------------------------------- |
+| `classic` | Hybrid X25519+ML-KEM-768                   | QUIC AEAD          | Not authenticated: the ephemeral self-signed certificate is accepted without a configured trust root |
+| `qkd`     | External PSK obtained through the KME flow | QUIC AEAD          | TLS binder authenticates possession of the same QKD-derived PSK                                      |
 
 Consequently, `classic` supports a post-quantum confidentiality claim against
 passive capture under the ML-KEM assumptions, but not an authenticated-channel
@@ -61,7 +61,7 @@ assumptions of ML-KEM.
 The server certificate is generated at runtime and the client currently uses a
 custom verifier that accepts it without checking a trust anchor or pinned
 identity. The TLS transcript and records are internally integrity-protected, but
-they are not bound to an independently authenticated AXON peer. An active
+they are not bound to an independently authenticated QAXON peer. An active
 attacker able to intercept discovery and transport traffic can therefore
 establish separate encrypted sessions with each side.
 
@@ -78,8 +78,8 @@ For the bundled two-host QuKayDee beta test, compile one workspace with
 selects neither SAE. See [`QKD.md`](QKD.md) for the exact `colcon` commands.
 
 The daemon obtains a 256-bit key from its KME. The peer obtains the matching
-key by its public `key_ID`. AXON applies HKDF-SHA256 with the domain label
-`AXON-QKD-TLS13-EXTERNAL-PSK-v1`, then gives the derived value and a namespaced
+key by its public `key_ID`. QAXON applies HKDF-SHA256 with the domain label
+`QAXON-QKD-TLS13-EXTERNAL-PSK-v1`, then gives the derived value and a namespaced
 identity to TLS 1.3.
 
 The QKD TLS provider has an empty key-exchange group list. The client sends
@@ -90,7 +90,7 @@ or plaintext.
 
 The bootstrap key identifier is not secret and is announced before QUIC starts.
 Per-message envelopes likewise carry only a key identifier and SAE metadata;
-the raw KME keys are never sent between AXON peers. A spoofed announcement or
+the raw KME keys are never sent between QAXON peers. A spoofed announcement or
 ACK can cause retries, but it cannot create the TLS binder without the key.
 
 QKD mode intentionally uses TLS 1.3 `psk_ke`, so it has no independent
@@ -139,7 +139,7 @@ protection against an active man-in-the-middle.
 ## rustls patch
 
 rustls 0.23.40 does not expose TLS 1.3 external PSKs through its public API.
-AXON therefore vendors the `rustls-axon` fork, based on the official
+QAXON therefore vendors the `rustls-qaxon` fork, based on the official
 `v/0.23.40` tag and pinned to an immutable upstream commit. The fork adds a
 narrow API:
 
@@ -150,7 +150,7 @@ narrow API:
 
 The rest of TLS record and QUIC packet protection remains rustls/quinn code.
 The fork must be rebased and audited whenever the pinned rustls version changes.
-Its source is included under `third_party/rustls-axon`, so build and CI
+Its source is included under `third_party/rustls-qaxon`, so build and CI
 machines do not need access to a second repository.
 
 ## Test coverage

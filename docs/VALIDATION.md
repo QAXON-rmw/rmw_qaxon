@@ -1,20 +1,20 @@
-# AXON validation
+# QAXON validation
 
-This document lists checks for the Axon middleware itself. External robotics
+This document lists checks for the QAXON middleware itself. External robotics
 applications, simulators, and private experiment logs are intentionally kept
 out of this repository.
 
 ## Automated baseline
 
 - Rust formatting, strict Clippy, and rustdoc pass with the pinned lockfile.
-- `cargo test --locked --all-targets` passes the Axon unit and integration
+- `cargo test --locked --all-targets` passes the QAXON unit and integration
   suites; one timing-sensitive cross-session test remains explicitly ignored
   unless an isolated live daemon is provided.
 - The ROS 2 functional script covers pub/sub, an AddTwoInts service call, and
-  graph introspection through `rmw_axon`.
+  graph introspection through `rmw_qaxon`.
 - The QKD QUIC integration test exercises the external-PSK handshake and
   rejects missing or mismatched key material.
-- The Docker image builds with the bundled `rustls-axon` subtree and does not
+- The Docker image builds with the bundled `rustls-qaxon` subtree and does not
   require an SSH agent or a second repository.
 
 ## Scope and limitations
@@ -30,13 +30,13 @@ out of this repository.
 ## Reproduce the core checks
 
 ```bash
-cargo fmt --manifest-path axon_core/Cargo.toml -- --check
-cargo clippy --locked --manifest-path axon_core/Cargo.toml \
+cargo fmt --manifest-path qaxon_core/Cargo.toml -- --check
+cargo clippy --locked --manifest-path qaxon_core/Cargo.toml \
   --all-targets --all-features -- -D warnings
-cargo test --locked --manifest-path axon_core/Cargo.toml --all-targets
+cargo test --locked --manifest-path qaxon_core/Cargo.toml --all-targets
 
 source /opt/ros/humble/setup.bash
-colcon build --packages-select rmw_axon
+colcon build --packages-select rmw_qaxon
 source install/setup.bash
 .github/scripts/functional_test.sh
 ```
@@ -46,7 +46,7 @@ Build the portable image with:
 ```bash
 docker build -f docker/Dockerfile \
   --build-arg ROS_DISTRO=humble \
-  -t rmw_axon:humble .
+  -t rmw_qaxon:humble .
 ```
 
 Security-mode and two-host procedures are maintained separately in

@@ -1,6 +1,6 @@
 target/
 *.lock
-!axon_core/Cargo.lock
+!qaxon_core/Cargo.lock
 build/
 log/
 install/

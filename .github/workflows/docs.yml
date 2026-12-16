@@ -35,8 +35,8 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            axon_core/target
-          key: ${{ runner.os }}-cargo-doc-${{ hashFiles('axon_core/Cargo.lock') }}
+            qaxon_core/target
+          key: ${{ runner.os }}-cargo-doc-${{ hashFiles('qaxon_core/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-doc-
             ${{ runner.os }}-cargo-
@@ -46,13 +46,13 @@ jobs:
       - name: Build rustdoc
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --locked --manifest-path axon_core/Cargo.toml --no-deps
+        run: cargo doc --locked --manifest-path qaxon_core/Cargo.toml --no-deps
 
       - name: Assemble the site
         run: |
           set -euo pipefail
           mkdir -p site
-          cp -r axon_core/target/doc site/api
+          cp -r qaxon_core/target/doc site/api
           cp .github/pages/index.html site/index.html
 
       - name: Upload Pages artifact

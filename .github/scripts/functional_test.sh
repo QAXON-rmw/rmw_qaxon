@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Functional test for rmw_axon, shared by every per-distro CI workflow and by
+# Functional test for rmw_qaxon, shared by every per-distro CI workflow and by
 # local Docker runs. Exercises the transport end to end — publish/subscribe,
 # a service round trip, and graph introspection — not just a single message.
 #
-# Assumes ROS 2 and the built rmw_axon workspace are already sourced, or sources
+# Assumes ROS 2 and the built rmw_qaxon workspace are already sourced, or sources
 # them from the conventional paths when run standalone.
 set -eo pipefail
 
@@ -12,19 +12,19 @@ if ! command -v ros2 >/dev/null 2>&1; then
   source "/opt/ros/${ROS_DISTRO}/setup.bash"
 fi
 [[ -f "install/setup.bash" ]] || {
-  echo "::error::install/setup.bash not found; build rmw_axon before running this test"
+  echo "::error::install/setup.bash not found; build rmw_qaxon before running this test"
   exit 1
 }
 source "install/setup.bash"
 
-export RMW_IMPLEMENTATION=rmw_axon
+export RMW_IMPLEMENTATION=rmw_qaxon
 export ROS_DOMAIN_ID=211
-export AXON_DAEMON_PATH="${AXON_DAEMON_PATH:-$PWD/install/rmw_axon/lib/axon_daemon}"
+export AXON_DAEMON_PATH="${AXON_DAEMON_PATH:-$PWD/install/rmw_qaxon/lib/axon_daemon}"
 
 log_dir="$(mktemp -d)"
 cleanup() { pkill -x axon_daemon 2>/dev/null || true; pkill -f demo_nodes_cpp 2>/dev/null || true; }
 trap cleanup EXIT
-fail() { echo "::error::rmw_axon functional test failed: $1"; exit 1; }
+fail() { echo "::error::rmw_qaxon functional test failed: $1"; exit 1; }
 
 reset_state() {
   pkill -f demo_nodes_cpp 2>/dev/null || true
@@ -34,7 +34,7 @@ reset_state() {
   sleep 1
 }
 
-echo "== rmw_axon functional test (${ROS_DISTRO}, RMW=${RMW_IMPLEMENTATION}) =="
+echo "== rmw_qaxon functional test (${ROS_DISTRO}, RMW=${RMW_IMPLEMENTATION}) =="
 
 # 1) Publish / subscribe over shared memory.
 reset_state
@@ -65,4 +65,4 @@ grep -q "/chatter" "$log_dir/topics.log" || fail "graph: /chatter not listed by 
 grep -q "/talker" "$log_dir/nodes.log" || fail "graph: /talker not listed by 'ros2 node list'"
 echo "  [ok] graph introspection"
 
-echo "== all rmw_axon functional tests passed =="
+echo "== all rmw_qaxon functional tests passed =="

@@ -48,12 +48,12 @@ jobs:
 
       - uses: actions/checkout@v4
 
-      - name: Build rmw_axon
+      - name: Build rmw_qaxon
         shell: bash
         run: |
           source $HOME/.cargo/env
           source /opt/ros/${ROS_DISTRO}/setup.bash
-          colcon build --packages-select rmw_axon
+          colcon build --packages-select rmw_qaxon
 
       - name: Functional test (pub/sub, service, graph)
         shell: bash

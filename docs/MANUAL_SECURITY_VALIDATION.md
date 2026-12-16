@@ -1,6 +1,6 @@
 # Manual validation of classic and QKD modes
 
-This procedure makes the selected AXON security mode, SAE identity, KME
+This procedure makes the selected QAXON security mode, SAE identity, KME
 authentication, QKD negotiation, QUIC connection, and ROS message delivery
 visible in the terminal.
 
@@ -9,7 +9,7 @@ visible in the terminal.
 For `classic`, a successful two-host run shows:
 
 - `axon_daemon: security mode classic`;
-- discovery of the remote AXON daemon;
+- discovery of the remote QAXON daemon;
 - a successful daemon-to-daemon QUIC connection;
 - ROS messages arriving at the remote listener.
 
@@ -21,7 +21,7 @@ For `qkd`, it additionally shows:
 - a successful QUIC connection after QKD key negotiation.
 
 Receiving messages on one PC alone is not proof of the remote security path:
-same-host AXON traffic uses shared memory. Use two physical hosts for the
+same-host QAXON traffic uses shared memory. Use two physical hosts for the
 end-to-end checks below.
 
 ## 1. Build the required variant
@@ -30,16 +30,16 @@ end-to-end checks below.
 
 ```bash
 cd "$HOME/axon_ws"
-colcon build --packages-select rmw_axon
+colcon build --packages-select rmw_qaxon
 ```
 
-This installs no SAE identity. `classic` is AXON's runtime default.
+This installs no SAE identity. `classic` is QAXON's runtime default.
 
 ### QKD host 1
 
 ```bash
 cd "$HOME/axon_ws"
-colcon build --packages-select rmw_axon \
+colcon build --packages-select rmw_qaxon \
   --cmake-args -DAXON_QKD_ROLE=1
 ```
 
@@ -47,7 +47,7 @@ colcon build --packages-select rmw_axon \
 
 ```bash
 cd "$HOME/axon_ws"
-colcon build --packages-select rmw_axon \
+colcon build --packages-select rmw_qaxon \
   --cmake-args -DAXON_QKD_ROLE=2
 ```
 
@@ -58,11 +58,11 @@ Run this on both machines:
 ```bash
 source /opt/ros/humble/setup.bash
 source "$HOME/axon_ws/install/setup.bash"
-cd "$HOME/axon_ws/src/rmw_axon"
+cd "$HOME/axon_ws/src/rmw_qaxon"
 ```
 
 If the repository itself is the colcon workspace (for example
-`$HOME/rmw_axon/install/setup.bash` exists), the validation script can load
+`$HOME/rmw_qaxon/install/setup.bash` exists), the validation script can load
 that local installation automatically. Sourcing it explicitly is still useful
 for normal `ros2` commands outside the script.
 
@@ -73,7 +73,7 @@ export ROS_DOMAIN_ID=90
 ```
 
 The quick `startup` check uses a separate temporary port and can coexist with an
-already running AXON daemon. The `listener` and `talker` end-to-end checks
+already running QAXON daemon. The `listener` and `talker` end-to-end checks
 refuse to kill or reuse an existing daemon. Before those checks, stop your
 current ROS nodes and then stop that daemon:
 
@@ -82,8 +82,8 @@ pgrep -a axon_daemon
 pkill -x axon_daemon
 ```
 
-`pkill` stops every AXON daemon owned by the current user, so run it only after
-closing other AXON work.
+`pkill` stops every QAXON daemon owned by the current user, so run it only after
+closing other QAXON work.
 
 ## 3. Run talker and listener together on one machine
 
@@ -165,7 +165,7 @@ Within 60 seconds, start the talker on the second host:
 The listener must finish with:
 
 ```text
-[ OK ] Remote AXON daemon discovered
+[ OK ] Remote QAXON daemon discovered
 [ OK ] Daemon-to-daemon QUIC connection established
 [ OK ] Listener received ROS messages from the remote host
 == END-TO-END classic TEST PASSED ==
@@ -189,7 +189,7 @@ Both terminals must show:
 
 ```text
 [ OK ] KME accepted the SAE certificate over mutual TLS
-[ OK ] Remote AXON daemon discovered
+[ OK ] Remote QAXON daemon discovered
 [ OK ] Daemon-to-daemon QUIC connection established
 [ OK ] QKD key was negotiated through the KME flow
 == END-TO-END qkd TEST PASSED ==
@@ -211,7 +211,7 @@ Only the public `key_ID` is printed; the QKD key itself is never logged.
 
 ## 7. Networks without multicast discovery
 
-By default, AXON uses multicast `239.255.0.2:7403` and daemon UDP port `7402`.
+By default, QAXON uses multicast `239.255.0.2:7403` and daemon UDP port `7402`.
 If multicast is blocked, specify the other host's reachable IP on both
 machines.
 
@@ -249,7 +249,7 @@ On a normal build with no SAE:
 Expected result:
 
 ```text
-[FAIL] No installed QKD profile. Run: cd ... && colcon build --packages-select rmw_axon --cmake-args -DAXON_QKD_ROLE=1
+[FAIL] No installed QKD profile. Run: cd ... && colcon build --packages-select rmw_qaxon --cmake-args -DAXON_QKD_ROLE=1
 ```
 
 ### Wrong SAE selected
@@ -268,7 +268,7 @@ Expected result:
 
 ### Mismatched modes
 
-Run `classic listener` on one host and `qkd talker 2` on the other. AXON must
+Run `classic listener` on one host and `qkd talker 2` on the other. QAXON must
 log an incompatible security profile and the script must fail without reporting
 a QUIC/QKD end-to-end success. This demonstrates that QKD does not silently
 fall back to classic.
@@ -278,8 +278,8 @@ fall back to classic.
 Each run prints the directory containing its complete logs, for example:
 
 ```text
-/tmp/axon-security-qkd.ABC123/daemon.log
-/tmp/axon-security-qkd.ABC123/listener.log
+/tmp/qaxon-security-qkd.ABC123/daemon.log
+/tmp/qaxon-security-qkd.ABC123/listener.log
 ```
 
 Common causes of failure:

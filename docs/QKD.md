@@ -15,31 +15,31 @@ The repository includes the two QuKayDee identities used by the beta test, but
 neither identity is selected by default. A normal build:
 
 ```bash
-colcon build --packages-select rmw_axon
+colcon build --packages-select rmw_qaxon
 ```
 
-installs no SAE profile. AXON consequently starts in its default `classic`
+installs no SAE profile. QAXON consequently starts in its default `classic`
 mode, and requesting `qkd` fails closed unless another profile or explicit QKD
 configuration is available.
 
 For a two-machine QKD beta test, compile the first host with:
 
 ```bash
-colcon build --packages-select rmw_axon \
+colcon build --packages-select rmw_qaxon \
   --cmake-args -DAXON_QKD_ROLE=1
 ```
 
 Compile the second host with:
 
 ```bash
-colcon build --packages-select rmw_axon \
+colcon build --packages-select rmw_qaxon \
   --cmake-args -DAXON_QKD_ROLE=2
 ```
 
 After sourcing each workspace, select QKD with:
 
 ```bash
-export RMW_IMPLEMENTATION=rmw_axon
+export RMW_IMPLEMENTATION=rmw_qaxon
 export AXON_SECURITY_MODE=qkd
 export AXON_QKD_KEY_MODE=messages10
 ```
@@ -47,22 +47,22 @@ export AXON_QKD_KEY_MODE=messages10
 Or select the standard mode with:
 
 ```bash
-export RMW_IMPLEMENTATION=rmw_axon
+export RMW_IMPLEMENTATION=rmw_qaxon
 export AXON_SECURITY_MODE=classic
 ```
 
-Changing mode requires restarting the AXON nodes and daemon. All communicating
+Changing mode requires restarting the QAXON nodes and daemon. All communicating
 hosts must use the same mode, QKD key strategy, and traffic cipher.
 
-On one ordinary host, all ROS processes share one AXON daemon and local topic
+On one ordinary host, all ROS processes share one QAXON daemon and local topic
 traffic uses the shared-memory ring. That path has no peer SAE and therefore
 does not consume a QKD message key. The QKD role (`AXON_QKD_ROLE=1` or `2`)
-identifies the SAE/KME profile used by a daemon when it talks to a *different*
+identifies the SAE/KME profile used by a daemon when it talks to a _different_
 daemon. To exercise both roles on one physical machine, run two isolated
 containers/IPC namespaces (or two separate hosts) with one profile in each;
 two daemons cannot share the same QKD store.
 
-The selected build profile is installed under `share/rmw_axon/qkd`. AXON
+The selected build profile is installed under `share/rmw_qaxon/qkd`. QAXON
 discovers it from the sourced ROS/colcon prefix or from `AXON_DAEMON_PATH`;
 the daemon can also resolve it relative to its installed executable. No KME
 URL, SAE ID, or certificate-path variable is needed at runtime. The profiles
@@ -83,9 +83,9 @@ the peer SAE. Explicit configuration overrides the bundled beta profile:
 export AXON_SECURITY_MODE=qkd
 export AXON_QKD_KME_BASE_URL="https://kme-1.example/api/v1/keys"
 export AXON_QKD_LOCAL_SAE_ID="sae-1"
-export AXON_QKD_CA_CERT="$HOME/.config/axon/qkd/server-ca.crt"
-export AXON_QKD_CLIENT_CERT="$HOME/.config/axon/qkd/sae-1.crt"
-export AXON_QKD_CLIENT_KEY="$HOME/.config/axon/qkd/sae-1.key"
+export AXON_QKD_CA_CERT="$HOME/.config/qaxon/qkd/server-ca.crt"
+export AXON_QKD_CLIENT_CERT="$HOME/.config/qaxon/qkd/sae-1.crt"
+export AXON_QKD_CLIENT_KEY="$HOME/.config/qaxon/qkd/sae-1.key"
 ```
 
 `AXON_QKD_MAX_IN_FLIGHT` limits simultaneous KME requests per process (default
