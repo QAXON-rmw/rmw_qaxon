@@ -20,7 +20,6 @@
 |  **Jazzy**   |    [![Jazzy Build and Test](https://github.com/QAXON-rmw/rmw_qaxon/actions/workflows/jazzy-build-test.yml/badge.svg?branch=main)](https://github.com/QAXON-rmw/rmw_qaxon/actions/workflows/jazzy-build-test.yml)    |
 |  **Kilted**  |  [![Kilted Build and Test](https://github.com/QAXON-rmw/rmw_qaxon/actions/workflows/kilted-build-test.yml/badge.svg?branch=main)](https://github.com/QAXON-rmw/rmw_qaxon/actions/workflows/kilted-build-test.yml)   |
 | **Lyrical**  | [![Lyrical Build and Test](https://github.com/QAXON-rmw/rmw_qaxon/actions/workflows/lyrical-build-test.yml/badge.svg?branch=main)](https://github.com/QAXON-rmw/rmw_qaxon/actions/workflows/lyrical-build-test.yml) |
-| **Rolling**  | [![Rolling Build and Test](https://github.com/QAXON-rmw/rmw_qaxon/actions/workflows/rolling-build-test.yml/badge.svg?branch=main)](https://github.com/QAXON-rmw/rmw_qaxon/actions/workflows/rolling-build-test.yml) |
 
 </div>
 
