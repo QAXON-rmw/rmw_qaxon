@@ -4,7 +4,7 @@ FROM ros:${ROS_DISTRO}-ros-base
 ARG ROS_DISTRO
 # Optional bundled QuKayDee beta profile. Leave empty for the normal build;
 # use 1 and 2 for two isolated QKD endpoints.
-ARG AXON_QKD_ROLE=""
+ARG QAXON_QKD_ROLE=""
 ENV DEBIAN_FRONTEND=noninteractive
 SHELL ["/bin/bash", "-c"]
 
@@ -34,6 +34,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ros-${ROS_DISTRO}-rosidl-typesupport-fastrtps-c \
     ros-${ROS_DISTRO}-rosidl-typesupport-fastrtps-cpp \
     ros-${ROS_DISTRO}-rosidl-typesupport-introspection-c \
+    ros-${ROS_DISTRO}-rosidl-typesupport-introspection-cpp \
     && rm -rf /var/lib/apt/lists/*
 
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
@@ -41,15 +42,16 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
 
 ENV PATH=/root/.cargo/bin:$PATH
 
-WORKDIR /axon_ws/src/rmw_axon
+WORKDIR /qaxon_ws/src/rmw_qaxon
 COPY . .
 
-RUN source /opt/ros/${ROS_DISTRO}/setup.bash \
-    && cd /axon_ws \
-    && colcon build --packages-select rmw_axon \
-        --cmake-args -DAXON_QKD_ROLE=${AXON_QKD_ROLE}
+RUN find /qaxon_ws/src -type f -exec touch {} + \
+    && source /opt/ros/${ROS_DISTRO}/setup.bash \
+    && cd /qaxon_ws \
+    && colcon build --packages-select rmw_qaxon \
+        --cmake-args -DQAXON_QKD_ROLE=${QAXON_QKD_ROLE}
 
-ENV AXON_DAEMON_PATH=/axon_ws/install/rmw_axon/lib/axon_daemon
-WORKDIR /axon_ws
+ENV QAXON_DAEMON_PATH=/qaxon_ws/install/rmw_qaxon/lib/qaxon_daemon
+WORKDIR /qaxon_ws
 
 CMD ["/bin/bash"]

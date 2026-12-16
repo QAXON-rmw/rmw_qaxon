@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Visible AXON classic/QKD validation.
+# Visible QAXON classic/QKD validation.
 #
 # Usage:
 #   validate_security_mode.sh classic demo
@@ -13,7 +13,7 @@
 #   validate_security_mode.sh qkd talker 2
 #
 # For networks without multicast discovery:
-#   AXON_TEST_PEER=192.0.2.10:7402 validate_security_mode.sh ...
+#   QAXON_TEST_PEER=192.0.2.10:7402 validate_security_mode.sh ...
 
 set -euo pipefail
 
@@ -34,11 +34,11 @@ Examples:
   $0 qkd talker 2
 
 Environment:
-  AXON_TEST_PEER=IP:PORT     Static peer if multicast is unavailable
-  AXON_TEST_PORT=PORT        Daemon port (default: 7402; startup uses a test port)
-  AXON_TEST_DURATION=SECONDS demo/listener/talker duration
-  AXON_TEST_PREFIX=PATH      Override the installed rmw_axon prefix
-  AXON_TEST_ALLOW_EXISTING=1 Allow another daemon only for isolated diagnostics
+  QAXON_TEST_PEER=IP:PORT     Static peer if multicast is unavailable
+  QAXON_TEST_PORT=PORT        Daemon port (default: 7402; startup uses a test port)
+  QAXON_TEST_DURATION=SECONDS demo/listener/talker duration
+  QAXON_TEST_PREFIX=PATH      Override the installed rmw_qaxon prefix
+  QAXON_TEST_ALLOW_EXISTING=1 Allow another daemon only for isolated diagnostics
   ROS_DOMAIN_ID=ID           ROS domain shared by both hosts (default: 90)
 EOF
 }
@@ -80,16 +80,16 @@ elif [[ -n "$expected_role" ]]; then
   fail "Classic mode has no SAE role. Run: $0 classic $action"
 fi
 
-if [[ -n "${AXON_TEST_PREFIX:-}" ]]; then
-  axon_prefix="$AXON_TEST_PREFIX"
+if [[ -n "${QAXON_TEST_PREFIX:-}" ]]; then
+  qaxon_prefix="$QAXON_TEST_PREFIX"
 else
-  axon_prefix=""
+  qaxon_prefix=""
   if command -v ros2 >/dev/null 2>&1; then
-    axon_prefix="$(ros2 pkg prefix rmw_axon 2>/dev/null || true)"
+    qaxon_prefix="$(ros2 pkg prefix rmw_qaxon 2>/dev/null || true)"
   fi
 
   local_setup="$repo_root/install/setup.bash"
-  if [[ -z "$axon_prefix" && -f "$local_setup" ]]; then
+  if [[ -z "$qaxon_prefix" && -f "$local_setup" ]]; then
     # A source checkout may itself be the colcon workspace. Loading its
     # generated setup here affects this script and its child ROS processes.
     set +u
@@ -97,46 +97,46 @@ else
     source "$local_setup"
     set -u
     if command -v ros2 >/dev/null 2>&1; then
-      axon_prefix="$(ros2 pkg prefix rmw_axon 2>/dev/null || true)"
+      qaxon_prefix="$(ros2 pkg prefix rmw_qaxon 2>/dev/null || true)"
     fi
-    if [[ -n "$axon_prefix" ]]; then
+    if [[ -n "$qaxon_prefix" ]]; then
       echo "[INFO] Automatically loaded $local_setup"
     fi
   fi
 
-  if [[ -z "$axon_prefix" ]]; then
+  if [[ -z "$qaxon_prefix" ]]; then
     cat >&2 <<EOF
 
-AXON is not built or sourced. From the repository root run:
+QAXON is not built or sourced. From the repository root run:
 
   source /opt/ros/\${ROS_DISTRO:-humble}/setup.bash
-  colcon build --packages-select rmw_axon
+  colcon build --packages-select rmw_qaxon
   source install/setup.bash
 EOF
-    fail "No installed rmw_axon package was found"
+    fail "No installed rmw_qaxon package was found"
   fi
 fi
 
-daemon_path="$axon_prefix/lib/axon_daemon"
+daemon_path="$qaxon_prefix/lib/qaxon_daemon"
 [[ -x "$daemon_path" ]] ||
   fail "Installed daemon not found: $daemon_path"
 
 if [[ "$action" != "startup" ]]; then
   command -v ros2 >/dev/null 2>&1 ||
-    fail "ros2 is unavailable; source ROS 2 and the AXON workspace first"
+    fail "ros2 is unavailable; source ROS 2 and the QAXON workspace first"
   ros2 pkg prefix demo_nodes_cpp >/dev/null 2>&1 ||
     fail "demo_nodes_cpp is not installed"
 fi
 
-profile_dir="$axon_prefix/share/rmw_axon/qkd"
+profile_dir="$qaxon_prefix/share/rmw_qaxon/qkd"
 if [[ "$mode" == "qkd" ]]; then
   [[ -f "$profile_dir/profile" ]] ||
-    fail "No installed QKD profile. Run: cd $repo_root && colcon build --packages-select rmw_axon --cmake-args -DAXON_QKD_ROLE=$expected_role"
+    fail "No installed QKD profile. Run: cd $repo_root && colcon build --packages-select rmw_qaxon --cmake-args -DQAXON_QKD_ROLE=$expected_role"
 
   installed_role="$(sed -n 's/^role=//p' "$profile_dir/profile" | head -n 1)"
   account_id="$(sed -n 's/^account_id=//p' "$profile_dir/profile" | head -n 1)"
   [[ "$installed_role" == "$expected_role" ]] ||
-    fail "This installation contains SAE $installed_role, not SAE $expected_role. Rebuild with: cd $repo_root && colcon build --packages-select rmw_axon --cmake-args -DAXON_QKD_ROLE=$expected_role"
+    fail "This installation contains SAE $installed_role, not SAE $expected_role. Rebuild with: cd $repo_root && colcon build --packages-select rmw_qaxon --cmake-args -DQAXON_QKD_ROLE=$expected_role"
   [[ "$account_id" =~ ^[0-9]+$ ]] ||
     fail "The installed QKD profile has an invalid account_id"
 
@@ -174,29 +174,29 @@ else
 fi
 
 isolated_startup=0
-if [[ "$action" == "startup" && -z "${AXON_TEST_PORT:-}" ]]; then
+if [[ "$action" == "startup" && -z "${QAXON_TEST_PORT:-}" ]]; then
   # A startup-only check does not run a ROS node. Give it a separate port so
   # it can safely inspect the selected build while the user's daemon remains.
   test_port=$((20000 + RANDOM % 30000))
   isolated_startup=1
 else
-  test_port="${AXON_TEST_PORT:-7402}"
+  test_port="${QAXON_TEST_PORT:-7402}"
 fi
 
 if ! [[ "$test_port" =~ ^[0-9]+$ ]] ||
   ((test_port < 1 || test_port > 65535)); then
-  fail "AXON_TEST_PORT must be a valid TCP/UDP port"
+  fail "QAXON_TEST_PORT must be a valid TCP/UDP port"
 fi
 
 reuse_existing_daemon=0
-existing_daemon_pid="$(pgrep -o -x axon_daemon || true)"
-if [[ -n "$existing_daemon_pid" && "${AXON_TEST_ALLOW_EXISTING:-0}" != "1" ]]; then
+existing_daemon_pid="$(pgrep -o -x qaxon_daemon || true)"
+if [[ -n "$existing_daemon_pid" && "${QAXON_TEST_ALLOW_EXISTING:-0}" != "1" ]]; then
   if [[ "$isolated_startup" == "1" ]]; then
-    echo "[INFO] An AXON daemon is already running; startup check uses isolated port $test_port"
+    echo "[INFO] A QAXON daemon is already running; startup check uses isolated port $test_port"
   elif [[ "$action" == "demo" ]]; then
     existing_mode="$(
       tr '\0' '\n' <"/proc/$existing_daemon_pid/environ" 2>/dev/null |
-        sed -n 's/^AXON_SECURITY_MODE=//p' | tail -n 1
+        sed -n 's/^QAXON_SECURITY_MODE=//p' | tail -n 1
     )"
     existing_mode="${existing_mode:-classic}"
     if [[ "$existing_mode" == "$mode" ]]; then
@@ -214,47 +214,47 @@ if [[ -n "$existing_daemon_pid" && "${AXON_TEST_ALLOW_EXISTING:-0}" != "1" ]]; t
       existing_daemon_pid=""
     fi
   else
-    echo "Existing AXON daemon processes:"
-    pgrep -a -x axon_daemon || true
+    echo "Existing QAXON daemon processes:"
+    pgrep -a -x qaxon_daemon || true
     echo
-    echo "After closing any other AXON/ROS work, stop it with:"
-    echo "  pkill -TERM -x axon_daemon"
+    echo "After closing any other QAXON/ROS work, stop it with:"
+    echo "  pkill -TERM -x qaxon_daemon"
     echo "Then repeat:"
     echo "  $0 $mode $action${expected_role:+ $expected_role}"
-    fail "An existing AXON daemon prevents an isolated end-to-end test"
+    fail "An existing QAXON daemon prevents an isolated end-to-end test"
   fi
 fi
 
-export RMW_IMPLEMENTATION=rmw_axon
+export RMW_IMPLEMENTATION=rmw_qaxon
 export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-90}"
-export AXON_SECURITY_MODE="$mode"
-export AXON_QUIC_CIPHER="${AXON_QUIC_CIPHER:-chacha20}"
-export AXON_DAEMON_PATH="$daemon_path"
-export AXON_DAEMON_PORT="$test_port"
+export QAXON_SECURITY_MODE="$mode"
+export QAXON_QUIC_CIPHER="${QAXON_QUIC_CIPHER:-chacha20}"
+export QAXON_DAEMON_PATH="$daemon_path"
+export QAXON_DAEMON_PORT="$test_port"
 
 # Ensure this test proves installed-profile discovery rather than inheriting
 # an unrelated shell configuration.
-unset AXON_QKD_PROFILE_DIR
-unset AXON_QKD_KME_BASE_URL
-unset AXON_QKD_LOCAL_SAE_ID
-unset AXON_QKD_CA_CERT
-unset AXON_QKD_CLIENT_CERT
-unset AXON_QKD_CLIENT_KEY
-unset AXON_QKD_PEER_SAE_ID
+unset QAXON_QKD_PROFILE_DIR
+unset QAXON_QKD_KME_BASE_URL
+unset QAXON_QKD_LOCAL_SAE_ID
+unset QAXON_QKD_CA_CERT
+unset QAXON_QKD_CLIENT_CERT
+unset QAXON_QKD_CLIENT_KEY
+unset QAXON_QKD_PEER_SAE_ID
 
-if [[ -n "${AXON_TEST_PEER:-}" ]]; then
-  export AXON_DAEMON_PEERS="$AXON_TEST_PEER"
-  echo "[INFO] Static peer: $AXON_DAEMON_PEERS"
+if [[ -n "${QAXON_TEST_PEER:-}" ]]; then
+  export QAXON_DAEMON_PEERS="$QAXON_TEST_PEER"
+  echo "[INFO] Static peer: $QAXON_DAEMON_PEERS"
   if [[ "$mode" == "qkd" ]]; then
-    export AXON_QKD_PEER_SAE_ID="sae-${peer_role}"
-    echo "[INFO] Static peer QKD identity: $AXON_QKD_PEER_SAE_ID"
+    export QAXON_QKD_PEER_SAE_ID="sae-${peer_role}"
+    echo "[INFO] Static peer QKD identity: $QAXON_QKD_PEER_SAE_ID"
   fi
 fi
 
-log_dir="$(mktemp -d "/tmp/axon-security-${mode}.XXXXXX")"
+log_dir="$(mktemp -d "/tmp/qaxon-security-${mode}.XXXXXX")"
 daemon_log="$log_dir/daemon.log"
 node_log="$log_dir/${action}.log"
-pid_file="$log_dir/axon_daemon.pid"
+pid_file="$log_dir/qaxon_daemon.pid"
 
 daemon_pid=""
 node_pid=""
@@ -290,25 +290,25 @@ if [[ "$reuse_existing_daemon" == "1" ]]; then
     "$existing_daemon_pid" "$mode" >"$daemon_log"
   ok "Existing daemon confirmed as security mode $mode"
 else
-  export AXON_DAEMON_PID_FILE="$pid_file"
-  echo "== Starting AXON daemon =="
-  echo "mode=$mode cipher=$AXON_QUIC_CIPHER domain=$ROS_DOMAIN_ID port=$test_port"
+  export QAXON_DAEMON_PID_FILE="$pid_file"
+  echo "== Starting QAXON daemon =="
+  echo "mode=$mode cipher=$QAXON_QUIC_CIPHER domain=$ROS_DOMAIN_ID port=$test_port"
   "$daemon_path" --foreground --port "$test_port" --pid-file "$pid_file" \
     > >(tee "$daemon_log") 2>&1 &
   daemon_pid=$!
 
   started=0
   for _ in $(seq 1 100); do
-    if grep -q "axon_daemon: security mode $mode" "$daemon_log" 2>/dev/null; then
+    if grep -q "qaxon_daemon: security mode $mode" "$daemon_log" 2>/dev/null; then
       started=1
       break
     fi
     kill -0 "$daemon_pid" 2>/dev/null ||
-      fail "axon_daemon exited during startup; inspect $daemon_log"
+      fail "qaxon_daemon exited during startup; inspect $daemon_log"
     sleep 0.1
   done
   [[ "$started" == "1" ]] ||
-    fail "axon_daemon did not confirm mode $mode; inspect $daemon_log"
+    fail "qaxon_daemon did not confirm mode $mode; inspect $daemon_log"
 
   ok "Daemon explicitly confirmed security mode $mode"
   if [[ "$mode" == "qkd" ]]; then
@@ -326,14 +326,14 @@ if [[ "$action" == "startup" ]]; then
 fi
 
 if [[ "$action" == "demo" ]]; then
-  duration="${AXON_TEST_DURATION:-12}"
+  duration="${QAXON_TEST_DURATION:-12}"
 elif [[ "$action" == "listener" ]]; then
-  duration="${AXON_TEST_DURATION:-60}"
+  duration="${QAXON_TEST_DURATION:-60}"
 else
-  duration="${AXON_TEST_DURATION:-20}"
+  duration="${QAXON_TEST_DURATION:-20}"
 fi
 if ! [[ "$duration" =~ ^[0-9]+$ ]] || ((duration < 5)); then
-  fail "AXON_TEST_DURATION must be at least 5 seconds"
+  fail "QAXON_TEST_DURATION must be at least 5 seconds"
 fi
 
 if [[ "$action" == "demo" ]]; then
@@ -395,9 +395,9 @@ fi
 sleep 1
 if ! grep -q "discovered peer daemon" "$daemon_log"; then
   show_daemon_diagnostics
-  fail "No remote AXON daemon was discovered"
+  fail "No remote QAXON daemon was discovered"
 fi
-ok "Remote AXON daemon discovered"
+ok "Remote QAXON daemon discovered"
 
 if ! grep -Eq "QUIC connected to peer daemon|peer QUIC connection accepted" "$daemon_log"; then
   show_daemon_diagnostics

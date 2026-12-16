@@ -1,41 +1,41 @@
 # Bundled QKD beta profiles
 
-These profiles provide the two QuKayDee SAE identities used by the Axon
+These profiles provide the two QuKayDee SAE identities used by the Qaxon
 two-host beta test. They are not selected by a normal build.
 
 A normal build selects neither identity:
 
 ```bash
-colcon build --packages-select rmw_axon
+colcon build --packages-select rmw_qaxon
 ```
 
 Select SAE 1 on the first QKD host:
 
 ```bash
-colcon build --packages-select rmw_axon \
-  --cmake-args -DAXON_QKD_ROLE=1
+colcon build --packages-select rmw_qaxon \
+  --cmake-args -DQAXON_QKD_ROLE=1
 ```
 
 Select SAE 2 on the second QKD host:
 
 ```bash
-colcon build --packages-select rmw_axon \
-  --cmake-args -DAXON_QKD_ROLE=2
+colcon build --packages-select rmw_qaxon \
+  --cmake-args -DQAXON_QKD_ROLE=2
 ```
 
-CMake installs only the selected profile under `share/rmw_axon/qkd`. After
+CMake installs only the selected profile under `share/rmw_qaxon/qkd`. After
 sourcing the workspace, select QKD with:
 
 ```bash
-export RMW_IMPLEMENTATION=rmw_axon
-export AXON_SECURITY_MODE=qkd
+export RMW_IMPLEMENTATION=rmw_qaxon
+export QAXON_SECURITY_MODE=qkd
 ```
 
 Select the standard mode instead with:
 
 ```bash
-export RMW_IMPLEMENTATION=rmw_axon
-export AXON_SECURITY_MODE=classic
+export RMW_IMPLEMENTATION=rmw_qaxon
+export QAXON_SECURITY_MODE=classic
 ```
 
 The included SAE certificates expire on 2027-07-24. These credentials are
@@ -48,8 +48,8 @@ For Docker, select the profile while building the image:
 ```bash
 docker build -f docker/Dockerfile \
   --build-arg ROS_DISTRO=humble \
-  --build-arg AXON_QKD_ROLE=1 \
-  -t rmw_axon:humble-qkd-sae1 .
+  --build-arg QAXON_QKD_ROLE=1 \
+  -t rmw_qaxon:humble-qkd-sae1 .
 ```
 
-Build a second image with `AXON_QKD_ROLE=2` for the other isolated endpoint.
+Build a second image with `QAXON_QKD_ROLE=2` for the other isolated endpoint.

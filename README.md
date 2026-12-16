@@ -1,40 +1,42 @@
-# rmw_axon
+# rmw_qaxon
 
 <div align="center">
 
 **A purpose-built ROS 2 middleware (RMW) that pairs a high-performance Rust transport core with a C++ ROS 2 adapter** — shared-memory ring buffers on the same host, QUIC between hosts, daemon-based discovery, ROS 2 graph introspection, service routing over internal topics, and selectable ML-KEM or QKD key establishment.
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/license/apache-2-0)
-[![Code Size](https://img.shields.io/github/languages/code-size/AXON-rmw/rmw_axon.svg)](https://github.com/AXON-rmw/rmw_axon)
-[![Last Commit](https://img.shields.io/github/last-commit/AXON-rmw/rmw_axon.svg)](https://github.com/AXON-rmw/rmw_axon/commits/main)
-[![GitHub issues](https://img.shields.io/github/issues/AXON-rmw/rmw_axon)](https://github.com/AXON-rmw/rmw_axon/issues)
-[![GitHub pull requests](https://img.shields.io/github/issues-pr/AXON-rmw/rmw_axon)](https://github.com/AXON-rmw/rmw_axon/pulls)
-[![Contributors](https://img.shields.io/github/contributors/AXON-rmw/rmw_axon.svg)](https://github.com/AXON-rmw/rmw_axon/graphs/contributors)
-[![Rust](https://github.com/AXON-rmw/rmw_axon/actions/workflows/rust.yml/badge.svg?branch=main)](https://github.com/AXON-rmw/rmw_axon/actions/workflows/rust.yml)
-[![Docs](https://github.com/AXON-rmw/rmw_axon/actions/workflows/docs.yml/badge.svg?branch=main)](https://AXON-rmw.github.io/rmw_axon/)
+[![Code Size](https://img.shields.io/github/languages/code-size/mgonzs13/rmw_qaxon.svg)](https://github.com/mgonzs13/rmw_qaxon)
+[![Last Commit](https://img.shields.io/github/last-commit/mgonzs13/rmw_qaxon.svg)](https://github.com/mgonzs13/rmw_qaxon/commits/main)
+[![GitHub issues](https://img.shields.io/github/issues/mgonzs13/rmw_qaxon)](https://github.com/mgonzs13/rmw_qaxon/issues)
+[![GitHub pull requests](https://img.shields.io/github/issues-pr/mgonzs13/rmw_qaxon)](https://github.com/mgonzs13/rmw_qaxon/pulls)
+[![Contributors](https://img.shields.io/github/contributors/mgonzs13/rmw_qaxon.svg)](https://github.com/mgonzs13/rmw_qaxon/graphs/contributors)
+[![Rust](https://github.com/mgonzs13/rmw_qaxon/actions/workflows/rust.yml/badge.svg?branch=main)](https://github.com/mgonzs13/rmw_qaxon/actions/workflows/rust.yml)
+[![Docs](https://github.com/mgonzs13/rmw_qaxon/actions/workflows/docs.yml/badge.svg?branch=main)](https://mgonzs13.github.io/rmw_qaxon/)
 
-| ROS 2 Distro | Build and Test |
-| :----------: | :------------: |
-| **Humble** | [![Humble Build and Test](https://github.com/AXON-rmw/rmw_axon/actions/workflows/humble-build-test.yml/badge.svg?branch=main)](https://github.com/AXON-rmw/rmw_axon/actions/workflows/humble-build-test.yml) |
-| **Iron** | [![Iron Build and Test](https://github.com/AXON-rmw/rmw_axon/actions/workflows/iron-build-test.yml/badge.svg?branch=main)](https://github.com/AXON-rmw/rmw_axon/actions/workflows/iron-build-test.yml) |
-| **Jazzy** | [![Jazzy Build and Test](https://github.com/AXON-rmw/rmw_axon/actions/workflows/jazzy-build-test.yml/badge.svg?branch=main)](https://github.com/AXON-rmw/rmw_axon/actions/workflows/jazzy-build-test.yml) |
-| **Kilted** | [![Kilted Build and Test](https://github.com/AXON-rmw/rmw_axon/actions/workflows/kilted-build-test.yml/badge.svg?branch=main)](https://github.com/AXON-rmw/rmw_axon/actions/workflows/kilted-build-test.yml) |
-| **Lyrical** | [![Lyrical Build and Test](https://github.com/AXON-rmw/rmw_axon/actions/workflows/lyrical-build-test.yml/badge.svg?branch=main)](https://github.com/AXON-rmw/rmw_axon/actions/workflows/lyrical-build-test.yml) |
-| **Rolling** | [![Rolling Build and Test](https://github.com/AXON-rmw/rmw_axon/actions/workflows/rolling-build-test.yml/badge.svg?branch=main)](https://github.com/AXON-rmw/rmw_axon/actions/workflows/rolling-build-test.yml) |
+| ROS 2 Distro |                                                                                                  Build and Test                                                                                                   |
+| :----------: | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------: |
+|  **Humble**  |  [![Humble Build and Test](https://github.com/mgonzs13/rmw_qaxon/actions/workflows/humble-build-test.yml/badge.svg?branch=main)](https://github.com/mgonzs13/rmw_qaxon/actions/workflows/humble-build-test.yml)   |
+|   **Iron**   |     [![Iron Build and Test](https://github.com/mgonzs13/rmw_qaxon/actions/workflows/iron-build-test.yml/badge.svg?branch=main)](https://github.com/mgonzs13/rmw_qaxon/actions/workflows/iron-build-test.yml)      |
+|  **Jazzy**   |    [![Jazzy Build and Test](https://github.com/mgonzs13/rmw_qaxon/actions/workflows/jazzy-build-test.yml/badge.svg?branch=main)](https://github.com/mgonzs13/rmw_qaxon/actions/workflows/jazzy-build-test.yml)    |
+|  **Kilted**  |  [![Kilted Build and Test](https://github.com/mgonzs13/rmw_qaxon/actions/workflows/kilted-build-test.yml/badge.svg?branch=main)](https://github.com/mgonzs13/rmw_qaxon/actions/workflows/kilted-build-test.yml)   |
+| **Lyrical**  | [![Lyrical Build and Test](https://github.com/mgonzs13/rmw_qaxon/actions/workflows/lyrical-build-test.yml/badge.svg?branch=main)](https://github.com/mgonzs13/rmw_qaxon/actions/workflows/lyrical-build-test.yml) |
+| **Rolling**  | [![Rolling Build and Test](https://github.com/mgonzs13/rmw_qaxon/actions/workflows/rolling-build-test.yml/badge.svg?branch=main)](https://github.com/mgonzs13/rmw_qaxon/actions/workflows/rolling-build-test.yml) |
 
 </div>
 
 ## Overview
 
-Axon replaces the default ROS 2 middleware while keeping the normal ROS 2 APIs:
+Qaxon replaces the default ROS 2 middleware while keeping the normal ROS 2 APIs:
 `rclcpp`, `rclpy`, topics, services, actions, QoS and graph tools continue to
-work as usual. The transport is selected with `RMW_IMPLEMENTATION=rmw_axon`.
+work as usual. The transport is selected with `RMW_IMPLEMENTATION=rmw_qaxon`.
 
 - Processes on one host use POSIX shared-memory rings.
-- Different hosts use encrypted QUIC/UDP.
-- `axon_daemon` provides discovery and synchronises the distributed ROS graph.
+- Different hosts use encrypted QUIC/UDP through one `qaxon_broker` data
+  connection per host pair (`QAXON_GATEWAY=1`, the default).
+- `qaxon_daemon` provides discovery, synchronises the distributed ROS graph, and
+  supervises the broker.
 
-Axon is Linux-specific and is not DDS/RTPS wire-compatible with other ROS 2
+Qaxon is Linux-specific and is not DDS/RTPS wire-compatible with other ROS 2
 middleware implementations.
 
 ## Install
@@ -54,18 +56,18 @@ installed on the machine.
 ```bash
 source /opt/ros/humble/setup.bash
 
-mkdir -p ~/axon_ws/src
-git clone https://github.com/AXON-rmw/rmw_axon.git ~/axon_ws/src/rmw_axon
+mkdir -p ~/qaxon_ws/src
+git clone https://github.com/mgonzs13/rmw_qaxon.git ~/qaxon_ws/src/rmw_qaxon
 
-cd ~/axon_ws
+cd ~/qaxon_ws
 rosdep install --from-paths src --ignore-src -r -y
-colcon build --packages-select rmw_axon
+colcon build --packages-select rmw_qaxon
 source install/setup.bash
-export RMW_IMPLEMENTATION=rmw_axon
+export RMW_IMPLEMENTATION=rmw_qaxon
 ```
 
 Source the ROS and workspace setup files, and export `RMW_IMPLEMENTATION`, in
-each terminal that launches an Axon node. After the first build, no extra
+each terminal that launches a Qaxon node. After the first build, no extra
 middleware process or application changes are required for normal use.
 
 ## Run
@@ -75,51 +77,95 @@ A same-host smoke test can use the standard ROS 2 demo nodes:
 ```bash
 # Terminal 1
 source /opt/ros/humble/setup.bash
-source ~/axon_ws/install/setup.bash
-export RMW_IMPLEMENTATION=rmw_axon
+source ~/qaxon_ws/install/setup.bash
+export RMW_IMPLEMENTATION=rmw_qaxon
 ros2 run demo_nodes_cpp listener
 
 # Terminal 2: repeat the three setup lines, then run:
 ros2 run demo_nodes_cpp talker
 ```
 
-For a two-host deployment, build and source Axon on both machines, use the same
+For a two-host deployment, build and source Qaxon on both machines, use the same
 `ROS_DOMAIN_ID`, and start the ROS nodes normally:
 
 ```bash
 export ROS_DOMAIN_ID=90
-export RMW_IMPLEMENTATION=rmw_axon
+export RMW_IMPLEMENTATION=rmw_qaxon
 ```
 
-Discovery normally uses multicast. If the network blocks it, point each daemon
-at the other host with `AXON_DAEMON_PEERS=host:7402`.
+Discovery normally uses multicast and broadcast HELLOs. The daemon also
+advertises and browses `_qaxon._udp.local.` through mDNS/DNS-SD, which recovers
+zero-config peering on networks that filter custom UDP ports but still forward
+Bonjour (5353). If both are blocked, or the AP uses client isolation, point
+each daemon at the other host with `QAXON_DAEMON_PEERS=host:7403` (the HELLO
+control port; the configured port is parsed but HELLO uses
+`QAXON_DAEMON_MULTICAST_PORT`).
+
+Cross-host data is relayed by `qaxon_broker` (`QAXON_GATEWAY=1`, the default).
+The daemon seeds the broker with `ROS_DOMAIN_ID` so it can start before the
+first local endpoint, and a broker that attaches after the publisher's first
+writes replays the retained prefix instead of dropping it. Gateway mode
+requires every host to run the same Qaxon version: a peer that
+advertises a different broker version is ignored and cross-host delivery fails
+closed, so upgrade all hosts together. The broker uses an ephemeral UDP port by
+default; for firewalled or NATed hosts set a fixed `QAXON_BROKER_PORT` and allow
+it in both directions (or use host networking). `QAXON_GATEWAY=0` restores the
+legacy per-process QUIC path, but it does not interoperate with gateway-mode
+hosts.
+
+## Performance
+
+Cross-host payloads use persistent per-topic QUIC streams and a bounded
+reliable queue in `qaxon_broker`; best-effort topics keep a short newest window.
+Reliable topic rings wait up to `QAXON_RELIABLE_BACKPRESSURE_MS` for the
+slowest live reader instead of overwriting unread samples, while best-effort
+rings keep their low-latency overwrite behavior. Low-rate large frames use a
+separate QUIC bulk connection, so a TCP/TLS control link no longer collapses
+on a lossy Wi-Fi path; high-rate camera streams stay on the control link to
+keep restart recovery fast. On TCP control links, small pub/sub frames also
+use the bulk QUIC connection to avoid TCP head-of-line blocking, while
+service/action traffic stays on control. A 691 KiB robot camera frame stays on
+the four-stream TCP path. On a clean wired link a 1 MiB frame also stays on
+that path (~1 ms); the QUIC bulk link is selected only when the TCP path's RTT
+shows a shaped/lossy link. Short KEEP_LAST streams are latest-wins: frame-sized
+reliable payloads skip the backpressure wait, a reader with a stale backlog
+jumps to the newest sample, and large reliable frames use a two-frame outbound
+queue. Reliable non-stream topics keep the bounded backpressure wait at every
+size, and the broker leaves a sample in the source ring when its non-stream
+outbound queue is full instead of dropping the oldest one.
+The two-container benchmark harness in
+[`benchmarks/`](benchmarks/README.md) compares Qaxon with `rmw_cyclonedds_cpp`
+and `rmw_fastrtps_cpp` over the non-shared-memory path and publishes its latest
+numbers in [`benchmarks/results/report.md`](benchmarks/results/report.md).
 
 ## Security modes
 
-All communicating Axon daemons must use the same security mode and traffic
-cipher. Restart the Axon nodes after changing security variables.
+All communicating Qaxon daemons must use the same security mode and traffic
+cipher. Restart the Qaxon nodes after changing security variables.
 
 ### Classic (default)
 
 ```bash
-export AXON_SECURITY_MODE=classic
+export QAXON_SECURITY_MODE=classic
 ```
 
 Classic mode uses TLS 1.3 over QUIC with hybrid X25519 + ML-KEM-768 key
 establishment and ChaCha20-Poly1305 traffic encryption by default. It encrypts
 the transport but does not currently authenticate peer identity; see the
-[cryptography notes](docs/CRYPTOGRAPHY.md) for the threat boundary.
+[cryptography notes](docs/CRYPTOGRAPHY.md) for the threat boundary and the
+[SROS2 roadmap](docs/SECURITY_ROADMAP.md) for the authentication and
+permissions work that is still required.
 
 ### QKD
 
-QKD mode integrates an ETSI GS QKD 014 key-management endpoint. Axon obtains a
+QKD mode integrates an ETSI GS QKD 014 key-management endpoint. Qaxon obtains a
 key from the KME and uses it as the external PSK for the QUIC TLS 1.3 session.
 Choose one application-key strategy:
 
 ```bash
-export AXON_SECURITY_MODE=qkd
-export AXON_QKD_KEY_MODE=messages10  # one fresh KME key per 10 outgoing messages
-# export AXON_QKD_KEY_MODE=session   # one key for the QUIC session
+export QAXON_SECURITY_MODE=qkd
+export QAXON_QKD_KEY_MODE=messages10  # one fresh KME key per 10 outgoing messages
+# export QAXON_QKD_KEY_MODE=session   # one key for the QUIC session
 ```
 
 The distinction between local and remote traffic is important: processes on
@@ -127,19 +173,19 @@ the same host normally use shared memory, so a local talker/listener does not
 exercise the remote KME or consume QKD message keys. To validate the QKD data
 path, use two different hosts or two isolated containers/IPC namespaces, with
 one QKD profile at each endpoint. The two endpoints then communicate through
-different Axon daemons over QUIC.
+different Qaxon daemons over QUIC.
 
 For the bundled QuKayDee beta test profiles, build the two endpoints as
 separate installations:
 
 ```bash
 # Endpoint 1
-colcon build --packages-select rmw_axon \
-  --cmake-args -DAXON_QKD_ROLE=1
+colcon build --packages-select rmw_qaxon \
+  --cmake-args -DQAXON_QKD_ROLE=1
 
 # Endpoint 2
-colcon build --packages-select rmw_axon \
-  --cmake-args -DAXON_QKD_ROLE=2
+colcon build --packages-select rmw_qaxon \
+  --cmake-args -DQAXON_QKD_ROLE=2
 ```
 
 The profiles are simulator credentials for integration tests, not production
@@ -152,43 +198,82 @@ credentials, follow [`docs/QKD.md`](docs/QKD.md).
 The defaults are suitable for a same-host test or a small LAN. The most common
 variables are:
 
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `RMW_IMPLEMENTATION` | — | Select `rmw_axon`. |
-| `ROS_DOMAIN_ID` | ROS 2 default | Isolate independent ROS systems. |
-| `AXON_SECURITY_MODE` | `classic` | Select `classic` or `qkd`. |
-| `AXON_QUIC_CIPHER` | `chacha20` | Select `chacha20` or `aes256`. |
-| `AXON_DAEMON_PEERS` | automatic discovery | Static `host:port` peers when multicast is unavailable. |
-| `AXON_COMPRESSION` | enabled | Set to `0` to disable remote zstd compression. |
+| Variable                          | Default                        | Purpose                                                                                                                                                                               |
+| --------------------------------- | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `RMW_IMPLEMENTATION`              | —                              | Select `rmw_qaxon`.                                                                                                                                                                   |
+| `ROS_DOMAIN_ID`                   | ROS 2 default                  | Isolate independent ROS systems.                                                                                                                                                      |
+| `QAXON_SECURITY_MODE`             | `classic`                      | Select `classic` or `qkd`.                                                                                                                                                            |
+| `QAXON_QUIC_CIPHER`               | `chacha20`                     | Select `chacha20` or `aes256`.                                                                                                                                                        |
+| `QAXON_QUIC_CONGESTION`           | `no`                           | `no` for unthrottled local links, or `bbr`/`cubic` on shared or lossy uplinks.                                                                                                        |
+| `QAXON_GATEWAY`                   | `1`                            | Use the per-host broker; `0` is the legacy per-process QUIC path.                                                                                                                     |
+| `QAXON_BROKER_PORT`               | `0`                            | Fixed broker UDP port; `0` picks an ephemeral port.                                                                                                                                   |
+| `QAXON_BROKER_QUIC_BULK`          | `1`                            | Separate QUIC bulk endpoint/connection for low-rate large frames; also fixes TCP/TLS bulk over lossy Wi-Fi.                                                                           |
+| `QAXON_BROKER_BULK_PORT`          | `0`                            | Fixed UDP port for the bulk endpoint; `0` picks an ephemeral port.                                                                                                                    |
+| `QAXON_QUIC_BULK_THRESHOLD`       | `262144`                       | Minimum large-frame bytes eligible for the bulk link; on TCP control links, smaller pub/sub frames also use it.                                                                       |
+| `QAXON_QUIC_BULK_MIN_INTERVAL_MS` | `100`                          | High-rate streams below this interval stay on the control link and use persistent best-effort stripes.                                                                                |
+| `QAXON_QUIC_BEST_EFFORT_STRIPES`  | `4`                            | Persistent streams per large best-effort topic, 1-16. Whole frames are spread round-robin to avoid single-stream head-of-line blocking; `1` restores the older fallback.              |
+| `QAXON_QUIC_BULK_MIN_BYTES`       | `819200`                       | On TCP control links, large frames below this size stay on the lower-latency TCP path.                                                                                                |
+| `QAXON_TCP_BULK_RTT_MS`           | `10`                           | On TCP control links, large frames use QUIC bulk only when the TCP path RTT reaches this value.                                                                                       |
+| `QAXON_TOPIC_RING_MB`             | `16`                           | Generic per-topic ring data budget; shallow streams get large single-frame slots instead of type-specific capacities.                                                                 |
+| `QAXON_DIRECT_CDR`                | `1`                            | Serialize into and deserialize from the contiguous ring span directly, including multi-slot messages; remote, transient-local, filtered, and lifespan topics fall back automatically. |
+| `QAXON_DIRECT_SERVICE`            | follows `QAXON_DIRECT_SESSION` | Direct service request/response delivery over TCP/TLS/QUIC session listeners, with broker fallback.                                                                                   |
+| `QAXON_STREAM_FRAME_BYTES`        | `4096`                         | Frame-size threshold for latest-wins streams; reliable non-stream topics wait for room at any size.                                                                                   |
+| `QAXON_STALE_BACKLOG_MS`          | `100`                          | Age after which a KEEP_LAST reader with more than one queued sample jumps to the newest one.                                                                                          |
+| `QAXON_SENSOR_LATEST_WINS`        | `1`                            | Enable the stale-backlog jump for any message type; `0` keeps sequential reads.                                                                                                       |
+| `QAXON_DAEMON_PEERS`              | automatic discovery            | Static `host:port` peers when multicast and mDNS are unavailable.                                                                                                                     |
+| `QAXON_MDNS`                      | `1`                            | Advertise/browse `_qaxon._udp.local.`; set `0` to disable.                                                                                                                            |
+| `QAXON_COMPRESSION`               | enabled                        | Set to `0` to disable remote zstd compression.                                                                                                                                        |
 
 See the [complete configuration reference](docs/CONFIGURATION.md) for QKD,
 network, memory and tuning options.
 
 ## Docker
 
-Build and run a standard Axon image:
+Build and run a standard Qaxon image:
 
 ```bash
 docker build -f docker/Dockerfile \
   --build-arg ROS_DISTRO=humble \
-  -t rmw_axon:humble .
+  -t rmw_qaxon:humble .
 
-docker run -it --rm --network host --shm-size=1g rmw_axon:humble
+docker run -it --rm --network host --shm-size=1g rmw_qaxon:humble
 ```
 
-For a QKD test, build one image with `AXON_QKD_ROLE=1` and another with
-`AXON_QKD_ROLE=2`, run them in separate containers with isolated IPC, and set
-`AXON_SECURITY_MODE=qkd` in both. The complete two-endpoint procedure is in
+For a QKD test, build one image with `QAXON_QKD_ROLE=1` and another with
+`QAXON_QKD_ROLE=2`, run them in separate containers with isolated IPC, and set
+`QAXON_SECURITY_MODE=qkd` in both. The complete two-endpoint procedure is in
 [`docs/QKD.md`](docs/QKD.md).
+
+Large Nav2/Gazebo/rtabmap launches create many topic and service rings. Use
+`--shm-size=2g` or larger for best performance. Slots above
+`QAXON_SHM_MAX_SLOT_MB` (8 MiB by default) and rings above
+`QAXON_SHM_MAX_RING_MB` (32 MiB by default) are kept out of `/dev/shm`, and the
+discovery registry or a smaller ring that still does not fit falls back to a
+file-backed mapping under `/tmp/qaxon_shm-<uid>` (configurable through
+`QAXON_SHM_FALLBACK_DIR`). This lets a container with Docker's 64 MiB default
+run a large launch. A fresh daemon automatically removes orphaned segments from
+both locations. A crashed daemon is respawned by session watchdogs and takes
+over the existing discovery segment, so live nodes and rings survive; deleting
+`/dev/shm/qaxon_*` while nodes are live still requires restarting them.
 
 ## Limitations
 
 - Same-host shared-memory payloads are not encrypted.
 - Discovery announcements are not authenticated.
-- Remote delivery favours the newest frame; under backpressure, intermediate
-  samples can be dropped even for `RELIABLE` or `KEEP_ALL` topics.
-- Dynamic types, typed ROS loaned messages and some QoS event callbacks are not
-  supported yet.
+- Best-effort remote delivery favours the newest frame. Reliable topics use a
+  bounded FIFO, but sustained overload beyond its depth still drops samples.
+- Gateway mode requires homogeneous Qaxon versions; mixed gateway-on/off hosts
+  fail closed for cross-host delivery.
+- A service request is relayed to one remote host (the lowest matching daemon
+  id), not broadcast to every remote server.
+- Dynamic message types are supported on Jazzy and newer through
+  `rmw_take_dynamic_message`, `rmw_take_dynamic_message_with_info`, and
+  `rmw_serialization_support_init`; Humble has no dynamic RMW API. C++-
+  typesupport content filtering is still limited. On-new and QoS event
+  callbacks are supported. Typed publisher and subscription loans are
+  supported through the message introspection type support.
+- Publisher GIDs are topic-scoped, and remote samples can report a zero GID;
+  enclaves are not propagated through the graph.
 
 See [Architecture](docs/ARCHITECTURE.md) and
 [Cryptography](docs/CRYPTOGRAPHY.md) for the exact behaviour and security
@@ -197,20 +282,28 @@ boundaries.
 ## Testing and documentation
 
 ```bash
-cargo test --locked --manifest-path axon_core/Cargo.toml
+cargo test --locked --manifest-path qaxon_core/Cargo.toml --lib --bins
 
 source /opt/ros/humble/setup.bash
-colcon build --packages-select rmw_axon
+colcon build --packages-select rmw_qaxon
 source install/setup.bash
 .github/scripts/functional_test.sh
+
+# Optional isolated cross-host broker pass
+QAXON_TWO_HOST_FUNCTIONAL=1 .github/scripts/functional_test.sh
 ```
+
+The Rust integration and broker suites are listed in
+[`docs/VALIDATION.md`](docs/VALIDATION.md). The QKD soak suites are manual
+stress runs and are not part of the CI baseline.
 
 - [Architecture and source map](docs/ARCHITECTURE.md)
 - [Configuration reference](docs/CONFIGURATION.md)
 - [QKD deployment](docs/QKD.md)
 - [Manual security validation](docs/MANUAL_SECURITY_VALIDATION.md)
+- [SROS2 and authentication roadmap](docs/SECURITY_ROADMAP.md)
 - [Validation baseline](docs/VALIDATION.md)
-- [Generated Rust API](https://AXON-rmw.github.io/rmw_axon/)
+- [Generated Rust API](https://mgonzs13.github.io/rmw_qaxon/)
 
 ## License
 
