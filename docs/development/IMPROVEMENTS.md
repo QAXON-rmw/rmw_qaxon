@@ -102,7 +102,6 @@ help are recorded as rejected.
   8.6-9.6 ms. The 16-host fanout (100%) and mesh (99.8-100%, all hosts, zero
   discovery timeouts) were unchanged.
 - systemd user unit for `qaxon_daemon`.
-
 - Hot-path audit (November 2026):
   - `rmw_wait` keeps one epoll fd and its registrations per wait set. A
     readiness fast path skips epoll entirely when data is already available;
@@ -144,14 +143,6 @@ help are recorded as rejected.
   - The 8-client no-stress service p50 moved from 0.31 ms to 0.16-0.17 ms on
     QUIC/plain/session transports (TLS-only 0.31 ms); action-basic none moved
     from 0.44 ms to 0.22-0.34 ms.
-  - Camera/YOLO fix: sensor/nav topics are exempt from reliable backpressure
-    at every size. A small (64x64) reliable `Image` stream with a 5 Hz slow
-    reader kept the publisher at 30 Hz and the fast reader at 300/300 samples;
-    before this change a compressed image below 16 KiB could throttle the
-    camera to the slow reader's rate. Visual sensor readers more than four
-    frames behind jump to the newest retained frame, so a slow inference or
-    display node does not replay a stale backlog. `QAXON_SENSOR_LATEST_WINS=0`
-    restores sequential reads.
   - Camera/YOLO lag is now handled without any topic or message-type list.
     Short KEEP_LAST QoS streams are latest-wins; frame-sized reliable payloads
     skip the backpressure wait; a reader with more than one queued sample jumps
@@ -247,8 +238,9 @@ help are recorded as rejected.
    authorization are still missing. QKD/PQC is not a substitute. A real
    implementation needs keystore loading, mutual certificate auth, enclave
    identity in the handshake, and permissions enforcement. The staged plan is
-   in [`SECURITY_ROADMAP.md`](SECURITY_ROADMAP.md); the first milestone is
-   optional mutual TLS for deployments that already have a CA, followed by
+   in [`SECURITY_ROADMAP.md`](../security/SECURITY_ROADMAP.md); the first
+   milestone is optional mutual TLS for deployments that already have a CA,
+   followed by
    enclave propagation and SROS2 permissions. Do not ship a partial
    permissions parser or an unauthenticated "SROS2" label.
 4. **mDNS edge cases.** mDNS cannot cross AP client isolation or a network
@@ -260,12 +252,11 @@ help are recorded as rejected.
    contiguous best-effort block because the destination ring is overwritten.
    Deeper rings would deliver stale samples after the stall, so this is left
    as a best-effort tail rather than hidden by buffering.
-7. **Broker reconciliation and per-topic locking.** `derive_interests` rescans
-   the node table for every local topic on each 100 ms reconcile, and the
-   `RingBridge` mutex is still held across `pump`/inject payload copies. A
-   per-topic bridge map with per-topic actors and an inverted planner pass (one
-   node-table scan per reconcile) are the next structural wins. Merely changing
-   the outer `Mutex` to an `RwLock` was measured and reverted; see below.
+7. **Broker per-topic locking.** The `RingBridge` mutex is still held across
+   `pump`/inject payload copies. A per-topic bridge map with per-topic actors
+   is the next structural win; the planner's node-table scan is already a
+   single pass. Merely changing the outer `Mutex` to an `RwLock` was measured
+   and reverted; see below.
 8. **Service response path.** Request take copies the payload directly from
    the ring, but responses for several clients share one ring and are scanned by
    GID. A per-client response ring or a native service stream is needed to

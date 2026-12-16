@@ -36,7 +36,7 @@ impl SubscriberQueue {
     pub fn push(&self, data: Vec<u8>) -> Option<u64> {
         let mut msgs = self.messages.lock().unwrap();
         // Remote delivery is bounded and intentionally newest-wins (see
-        // docs/ARCHITECTURE.md): when the queue is full the oldest sample is
+        // docs/reference/ARCHITECTURE.md): when the queue is full the oldest sample is
         // evicted rather than refusing the new one. Refusing the new sample
         // while the fan-out read path (`read_at`) never removes entries wedged
         // KEEP_ALL subscriptions permanently once the queue filled up.

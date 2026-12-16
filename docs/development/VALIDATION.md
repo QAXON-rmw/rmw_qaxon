@@ -73,8 +73,6 @@ out of this repository.
   simultaneous 16-way join can leave a host whose subscription was not yet in
   the remote graph snapshot with no inbound traffic; those are startup
   conditions, not steady-state loss.
-
-
 - The Docker image builds with the bundled `qaxon-rustls` subtree and does not
   require an SSH agent or a second repository.
 
@@ -90,7 +88,7 @@ out of this repository.
 - The QKD soak suites (`qkd_soak`, `qkd_cross_process_soak`) are manual stress
   runs, not part of the CI baseline.
 - Two-host QKD, Docker networking, and other ROS distributions require the
-  procedures in [`MANUAL_SECURITY_VALIDATION.md`](MANUAL_SECURITY_VALIDATION.md)
+  procedures in [`MANUAL_SECURITY_VALIDATION.md`](../security/MANUAL_SECURITY_VALIDATION.md)
   and should be reported with their exact environment.
 
 ## Performance comparison
@@ -99,7 +97,7 @@ The `benchmarks/` harness runs Qaxon, CycloneDDS, and Fast DDS in two IPC-isolat
 containers with static discovery peers; cross-container runs therefore exercise
 Qaxon's broker/QUIC path and the DDS UDP paths rather than shared memory. The
 latest generated report is
-[`benchmarks/results/report.md`](../benchmarks/results/report.md). The focused
+[`benchmarks/results/report.md`](../../benchmarks/results/report.md). The focused
 2026-11-20 rerun shows Qaxon winning cross-host reliable 64 B p50 against both
 DDS RMWs, matching both at 16 kHz lossless 64 KiB throughput, and remaining
 behind Fast DDS on best-effort small messages and 1 MiB p50. Transport changes
@@ -160,4 +158,4 @@ docker build -f docker/Dockerfile \
 ```
 
 Security-mode and two-host procedures are maintained separately in
-[`MANUAL_SECURITY_VALIDATION.md`](MANUAL_SECURITY_VALIDATION.md).
+[`MANUAL_SECURITY_VALIDATION.md`](../security/MANUAL_SECURITY_VALIDATION.md).

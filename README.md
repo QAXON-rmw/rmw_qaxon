@@ -38,6 +38,65 @@ work as usual. The transport is selected with `RMW_IMPLEMENTATION=rmw_qaxon`.
 Qaxon is Linux-specific and is not DDS/RTPS wire-compatible with other ROS 2
 middleware implementations.
 
+## Architecture
+
+```mermaid
+flowchart TB
+    subgraph APPS["ROS 2 applications and tools"]
+        APP["rcl / rclcpp / rclpy<br/>ros2 CLI / RViz / Gazebo"]
+    end
+
+    subgraph ADAPTER["rmw_qaxon (C++ RMW adapter)"]
+        RMW["rmw_* API<br/>FastCDR serialization<br/>entity and node lifecycle"]
+    end
+
+    FFI["C FFI boundary<br/>qaxon_session_* ↔ c_bridge*.rs"]
+
+    subgraph HOST_A["Host A - qaxon_core (Rust)"]
+        SESSION["Session layer<br/>publishers, subscriptions, services<br/>QoS, graph cache, wait sets"]
+        SHM["POSIX SHM topic/service rings<br/>same-host data plane"]
+        SECURITY_A["Security layer<br/>classic: hybrid X25519+ML-KEM-768<br/>qkd: external PSK + messages10 envelope"]
+        REGISTRY["Local SHM state<br/>discovery registry, host records,<br/>broker wake word"]
+        DAEMON["qaxon_daemon<br/>discovery, graph sync, XML-RPC,<br/>QKD bootstrap, broker supervisor"]
+        BROKER["qaxon_broker<br/>relay planner, ring bridge,<br/>outbound queues, host links"]
+    end
+
+    subgraph HOST_B["Host B - qaxon_core (Rust)"]
+        SESSION_B["Sessions + SHM rings"]
+        DAEMON_B["qaxon_daemon"]
+        BROKER_B["qaxon_broker"]
+        DAEMON_B -.->|"supervises"| BROKER_B
+        BROKER_B <-->|"relay"| SESSION_B
+    end
+
+    KME["ETSI GS QKD 014 KME<br/>(QKD mode only)"]
+
+    APP --> RMW
+    RMW --> FFI
+    FFI --> SESSION
+    SESSION <-->|"publish / take"| SHM
+    SESSION --> SECURITY_A
+    SESSION <--> REGISTRY
+    DAEMON <--> REGISTRY
+    BROKER <--> REGISTRY
+    DAEMON -.->|"supervises"| BROKER
+    SESSION -.->|"broker wake"| BROKER
+    BROKER <-->|"attach rings / inject frames"| SHM
+    BROKER --> SECURITY_A
+
+    DAEMON <-->|"QUIC control<br/>discovery + graph sync"| DAEMON_B
+    BROKER <-->|"data link: QUIC/UDP or TCP/TLS<br/>one connection per remote host<br/>plus optional QUIC bulk link"| BROKER_B
+
+    DAEMON <-->|"HTTPS"| KME
+    BROKER -.->|"HTTPS"| KME
+```
+
+The diagram shows gateway mode (`QAXON_GATEWAY=1`). In legacy per-process mode
+(`QAXON_GATEWAY=0`), each session owns its own QUIC endpoint instead of relaying
+through `qaxon_broker`, and does not interoperate with gateway-mode hosts. See
+the [architecture reference](docs/reference/ARCHITECTURE.md) for the full
+layer-by-layer source map and data/control paths.
+
 ## Install
 
 ### Requirements
@@ -151,8 +210,8 @@ export QAXON_SECURITY_MODE=classic
 Classic mode uses TLS 1.3 over QUIC with hybrid X25519 + ML-KEM-768 key
 establishment and ChaCha20-Poly1305 traffic encryption by default. It encrypts
 the transport but does not currently authenticate peer identity; see the
-[cryptography notes](docs/CRYPTOGRAPHY.md) for the threat boundary and the
-[SROS2 roadmap](docs/SECURITY_ROADMAP.md) for the authentication and
+[cryptography notes](docs/security/CRYPTOGRAPHY.md) for the threat boundary and the
+[SROS2 roadmap](docs/security/SECURITY_ROADMAP.md) for the authentication and
 permissions work that is still required.
 
 ### QKD
@@ -190,7 +249,7 @@ colcon build --packages-select rmw_qaxon \
 The profiles are simulator credentials for integration tests, not production
 identity provisioning. QuKayDee validates the KME/SAE API and key lifecycle; it
 does not provide a physical quantum channel. For custom or production
-credentials, follow [`docs/QKD.md`](docs/QKD.md).
+credentials, follow [`docs/security/QKD.md`](docs/security/QKD.md).
 
 ## Configuration
 
@@ -217,13 +276,13 @@ variables are:
 | `QAXON_DIRECT_CDR`                | `1`                            | Serialize into and deserialize from the contiguous ring span directly, including multi-slot messages; remote, transient-local, filtered, and lifespan topics fall back automatically. |
 | `QAXON_DIRECT_SERVICE`            | follows `QAXON_DIRECT_SESSION` | Direct service request/response delivery over TCP/TLS/QUIC session listeners, with broker fallback.                                                                                   |
 | `QAXON_STREAM_FRAME_BYTES`        | `4096`                         | Frame-size threshold for latest-wins streams; reliable non-stream topics wait for room at any size.                                                                                   |
-| `QAXON_STALE_BACKLOG_MS`          | `100`                          | Age after which a KEEP_LAST reader with more than one queued sample jumps to the newest one.                                                                                          |
-| `QAXON_SENSOR_LATEST_WINS`        | `1`                            | Enable the stale-backlog jump for any message type; `0` keeps sequential reads.                                                                                                       |
+| `QAXON_STALE_BACKLOG_MS`          | `100`                          | Age after which a KEEP_LAST frame-stream reader with more than one queued sample jumps to the newest retained sample; `0` disables the age guard.                                     |
+| `QAXON_SENSOR_LATEST_WINS`        | `1`                            | Enable the stale-backlog jump for short KEEP_LAST frame streams (depth at most 16, samples at least 4 KiB); `0` keeps sequential reads.                                               |
 | `QAXON_DAEMON_PEERS`              | automatic discovery            | Static `host:port` peers when multicast and mDNS are unavailable.                                                                                                                     |
 | `QAXON_MDNS`                      | `1`                            | Advertise/browse `_qaxon._udp.local.`; set `0` to disable.                                                                                                                            |
 | `QAXON_COMPRESSION`               | enabled                        | Set to `0` to disable remote zstd compression.                                                                                                                                        |
 
-See the [complete configuration reference](docs/CONFIGURATION.md) for QKD,
+See the [complete configuration reference](docs/reference/CONFIGURATION.md) for QKD,
 network, memory and tuning options.
 
 ## Docker
@@ -241,7 +300,7 @@ docker run -it --rm --network host --shm-size=1g rmw_qaxon:humble
 For a QKD test, build one image with `QAXON_QKD_ROLE=1` and another with
 `QAXON_QKD_ROLE=2`, run them in separate containers with isolated IPC, and set
 `QAXON_SECURITY_MODE=qkd` in both. The complete two-endpoint procedure is in
-[`docs/QKD.md`](docs/QKD.md).
+[`docs/security/QKD.md`](docs/security/QKD.md).
 
 Large Nav2/Gazebo/rtabmap launches create many topic and service rings. Use
 `--shm-size=2g` or larger for best performance. Slots above
@@ -274,9 +333,9 @@ over the existing discovery segment, so live nodes and rings survive; deleting
 - Publisher GIDs are topic-scoped, and remote samples can report a zero GID;
   enclaves are not propagated through the graph.
 
-See [Architecture](docs/ARCHITECTURE.md) and
-[Cryptography](docs/CRYPTOGRAPHY.md) for the exact behaviour and security
-boundaries.
+See [Architecture](docs/reference/ARCHITECTURE.md) and
+[Cryptography](docs/security/CRYPTOGRAPHY.md) for the exact behaviour and
+security boundaries.
 
 ## Testing and documentation
 
@@ -293,15 +352,18 @@ QAXON_TWO_HOST_FUNCTIONAL=1 .github/scripts/functional_test.sh
 ```
 
 The Rust integration and broker suites are listed in
-[`docs/VALIDATION.md`](docs/VALIDATION.md). The QKD soak suites are manual
-stress runs and are not part of the CI baseline.
+[`docs/development/VALIDATION.md`](docs/development/VALIDATION.md). The QKD soak
+suites are manual stress runs and are not part of the CI baseline.
 
-- [Architecture and source map](docs/ARCHITECTURE.md)
-- [Configuration reference](docs/CONFIGURATION.md)
-- [QKD deployment](docs/QKD.md)
-- [Manual security validation](docs/MANUAL_SECURITY_VALIDATION.md)
-- [SROS2 and authentication roadmap](docs/SECURITY_ROADMAP.md)
-- [Validation baseline](docs/VALIDATION.md)
+- [Documentation index](docs/README.md)
+- [Architecture and source map](docs/reference/ARCHITECTURE.md)
+- [Configuration reference](docs/reference/CONFIGURATION.md)
+- [Cryptography](docs/security/CRYPTOGRAPHY.md)
+- [Post-quantum security claims](docs/security/POST_QUANTUM_SECURITY.md)
+- [QKD deployment](docs/security/QKD.md)
+- [Manual security validation](docs/security/MANUAL_SECURITY_VALIDATION.md)
+- [SROS2 and authentication roadmap](docs/security/SECURITY_ROADMAP.md)
+- [Validation baseline](docs/development/VALIDATION.md)
 - [Generated Rust API](https://QAXON-rmw.github.io/rmw_qaxon/)
 
 ## License

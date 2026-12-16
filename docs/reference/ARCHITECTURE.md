@@ -5,10 +5,10 @@ each source file owns, how data and control flow through the system, and where
 the tests for each area live.
 
 For cryptography and the security profiles, see
-[`CRYPTOGRAPHY.md`](CRYPTOGRAPHY.md). For QKD deployment, see
-[`QKD.md`](QKD.md). For the security threat model and claims, see
-[`POST_QUANTUM_SECURITY.md`](POST_QUANTUM_SECURITY.md). For the configuration
-variables referenced below, see [`CONFIGURATION.md`](CONFIGURATION.md).
+[`CRYPTOGRAPHY.md`](../security/CRYPTOGRAPHY.md). For QKD deployment, see
+[`QKD.md`](../security/QKD.md). For the security threat model and claims, see
+[`POST_QUANTUM_SECURITY.md`](../security/POST_QUANTUM_SECURITY.md). For the
+configuration variables referenced below, see [`CONFIGURATION.md`](CONFIGURATION.md).
 
 ## Contents
 
@@ -30,36 +30,62 @@ variables referenced below, see [`CONFIGURATION.md`](CONFIGURATION.md).
 
 QAXON separates the **ROS 2 middleware contract** from **transport policy**:
 
-```
-   rcl / rclcpp / rclpy / ros2 CLI / RViz / Gazebo
-                      |
-                      v
-   +-------------------------------------------+
-   |  rmw_qaxon (C++)  — ROS-facing rmw_* API     |
-   |  FastCDR type support, handle lifecycle    |
-   +-------------------------------------------+
-                      |  extern "C" FFI (qaxon_session_*)
-                      v
-   +-------------------------------------------+
-   |  qaxon_core (Rust) — transport and policy    |
-   |  SHM rings | sessions | graph | QoS | QKD   |
-   +-------------------------------------------+
-          |                            |
-      POSIX SHM                  qaxon_broker
-   (same host)              one QUIC connection
-          |                    per remote host
-          |                            |
-          |                     QUIC/UDP data
-          |                            |
-   +-------------------------------------------+
-   |  qaxon_daemon — discovery, graph sync, QKD   |
-   +-------------------------------------------+
+```mermaid
+flowchart TB
+    subgraph APPS["ROS 2 applications and tools"]
+        APP["rcl / rclcpp / rclpy<br/>ros2 CLI / RViz / Gazebo"]
+    end
+
+    subgraph ADAPTER["rmw_qaxon (C++ RMW adapter)"]
+        RMW["rmw_* API<br/>FastCDR serialization<br/>entity and node lifecycle"]
+    end
+
+    FFI["C FFI boundary<br/>qaxon_session_* ↔ c_bridge*.rs"]
+
+    subgraph HOST_A["Host A - qaxon_core (Rust)"]
+        SESSION["Session layer<br/>publishers, subscriptions, services<br/>QoS, graph cache, wait sets"]
+        SHM["POSIX SHM topic/service rings<br/>same-host data plane"]
+        SECURITY_A["Security layer<br/>classic: hybrid X25519+ML-KEM-768<br/>qkd: external PSK + messages10 envelope"]
+        REGISTRY["Local SHM state<br/>discovery registry, host records,<br/>broker wake word"]
+        DAEMON["qaxon_daemon<br/>discovery, graph sync, XML-RPC,<br/>QKD bootstrap, broker supervisor"]
+        BROKER["qaxon_broker<br/>relay planner, ring bridge,<br/>outbound queues, host links"]
+    end
+
+    subgraph HOST_B["Host B - qaxon_core (Rust)"]
+        SESSION_B["Sessions + SHM rings"]
+        DAEMON_B["qaxon_daemon"]
+        BROKER_B["qaxon_broker"]
+        DAEMON_B -.->|"supervises"| BROKER_B
+        BROKER_B <-->|"relay"| SESSION_B
+    end
+
+    KME["ETSI GS QKD 014 KME<br/>(QKD mode only)"]
+
+    APP --> RMW
+    RMW --> FFI
+    FFI --> SESSION
+    SESSION <-->|"publish / take"| SHM
+    SESSION --> SECURITY_A
+    SESSION <--> REGISTRY
+    DAEMON <--> REGISTRY
+    BROKER <--> REGISTRY
+    DAEMON -.->|"supervises"| BROKER
+    SESSION -.->|"broker wake"| BROKER
+    BROKER <-->|"attach rings / inject frames"| SHM
+    BROKER --> SECURITY_A
+
+    DAEMON <-->|"QUIC control<br/>discovery + graph sync"| DAEMON_B
+    BROKER <-->|"data link: QUIC/UDP or TCP/TLS<br/>one connection per remote host<br/>plus optional QUIC bulk link"| BROKER_B
+
+    DAEMON <-->|"HTTPS"| KME
+    BROKER -.->|"HTTPS"| KME
 ```
 
-The C++ layer contains no networking logic. The Rust layer never links against
-ROS 2 headers. The FFI boundary is the only coupling point, which keeps the
-transport testable in isolation (`cargo test --locked`) without a ROS
-installation.
+The diagram shows gateway mode (`QAXON_GATEWAY=1`); legacy per-process mode is
+described below. The C++ layer contains no networking logic. The Rust layer
+never links against ROS 2 headers. The FFI boundary is the only coupling point,
+which keeps the transport testable in isolation (`cargo test --locked`) without
+a ROS installation.
 
 Two session backends exist:
 
@@ -97,11 +123,11 @@ graph synchronization.
 | `benchmarks/` | Two-container Qaxon vs CycloneDDS harness |
 | `.github/workflows/` | CI: Rust suite plus one job per ROS 2 distro |
 | `.github/scripts/functional_test.sh` | End-to-end functional test used by every CI job |
-| `docs/` | This documentation |
+| `docs/` | Documentation index, reference, security, development, and historical design records |
 
 ## The Rust core, file by file
 
-Module declarations live in [`qaxon_core/src/lib.rs`](../qaxon_core/src/lib.rs).
+Module declarations live in [`qaxon_core/src/lib.rs`](../../qaxon_core/src/lib.rs).
 The tables describe ownership, not strict layering: several modules cooperate on
 one path.
 
@@ -275,19 +301,20 @@ adds broker relay diagnostics on stderr.
 ## Data path: publishing a message
 
 1. The application calls `rclcpp::Publisher::publish`, which reaches
-   `rmw_publish` in [`rmw_qaxon/src/pubsub.cpp`](../rmw_qaxon/src/pubsub.cpp).
+   `rmw_publish` in [`rmw_qaxon/src/pubsub.cpp`](../../rmw_qaxon/src/pubsub.cpp).
 2. The C++ layer serializes the message with FastCDR
-   ([`serialization.cpp`](../rmw_qaxon/src/serialization.cpp)) and calls the FFI
-   publish entry point in [`c_bridge.rs`](../qaxon_core/src/c_bridge.rs).
-3. [`session/publish.rs`](../qaxon_core/src/session/publish.rs) writes the
+   ([`serialization.cpp`](../../rmw_qaxon/src/serialization.cpp)) and calls the FFI
+   publish entry point in [`c_bridge.rs`](../../qaxon_core/src/c_bridge.rs).
+3. [`session/publish.rs`](../../qaxon_core/src/session/publish.rs) writes the
    payload into the topic's SHM ring
-   ([`local.rs`](../qaxon_core/src/local.rs)) and signals subscriber eventfds.
+   ([`local.rs`](../../qaxon_core/src/local.rs)) and signals subscriber eventfds.
    In gateway mode it also increments the broker wake word
-   ([`broker/wake.rs`](../qaxon_core/src/broker/wake.rs)) so the broker relays
-   the sample immediately. When the broker transport is TCP and the topic has
-   remote subscribers but no local subscriber, a frame at or above
+   ([`broker/wake.rs`](../../qaxon_core/src/broker/wake.rs)) so the broker relays
+   the sample immediately. When the broker transport is TCP, the legacy direct
+   bulk path is enabled (`QAXON_BROKER_QUIC_BULK=0`), and the topic has remote
+   subscribers but no local subscriber, a frame at or above
    `QAXON_DIRECT_BULK_THRESHOLD` instead goes over the persisted direct
-   connection in [`session/direct.rs`](../qaxon_core/src/session/direct.rs),
+   connection in [`session/direct.rs`](../../qaxon_core/src/session/direct.rs),
    bypassing the local ring and broker queue. With `QAXON_DIRECT_SESSION=1`, a
    TCP or QUIC publisher instead connects to the remote subscriber session's
    advertised listener when that host has no local publisher for the topic; multiple
@@ -307,13 +334,13 @@ adds broker relay diagnostics on stderr.
 5. **Gateway mode (cross-host).** The daemon's graph tells the broker which
    local topics have QoS-compatible remote subscribers, or local subscriptions
    that may need inbound injection
-   ([`broker/planner.rs`](../qaxon_core/src/broker/planner.rs)). The broker's
+   ([`broker/planner.rs`](../../qaxon_core/src/broker/planner.rs)). The broker's
    ring bridge drains newly published samples into a bounded FIFO per
    `(host, domain, topic)` for reliable topics, or a newest-wins slot for
    best-effort topics
-   ([`broker/outbound.rs`](../qaxon_core/src/broker/outbound.rs)), optionally
+   ([`broker/outbound.rs`](../../qaxon_core/src/broker/outbound.rs)), optionally
    zstd-compresses and QKD-seals the payload, and writes one domain-tagged frame
-   on the host link ([`broker/link.rs`](../qaxon_core/src/broker/link.rs)). The
+   on the host link ([`broker/link.rs`](../../qaxon_core/src/broker/link.rs)). The
    remote broker opens the frame (verifying and decrypting the QKD envelope in
    `messages10` mode), decompresses it, and injects the payload into its local
    ring. For an uncompressed classic-mode TCP or QUIC frame, the broker
@@ -323,9 +350,9 @@ adds broker relay diagnostics on stderr.
    needed. A local eventfd wakes the waiting subscription.
 6. **Legacy per-process mode (`QAXON_GATEWAY=0`).** The session routes the
    payload through its own QUIC sender
-   ([`quic_transport.rs`](../qaxon_core/src/quic_transport.rs)); the receiver
+   ([`quic_transport.rs`](../../qaxon_core/src/quic_transport.rs)); the receiver
    opens/decrypts/decompresses it into a subscriber queue
-   ([`subscriber_queue.rs`](../qaxon_core/src/subscriber_queue.rs)) and signals
+   ([`subscriber_queue.rs`](../../qaxon_core/src/subscriber_queue.rs)) and signals
    the subscription eventfd.
 7. In QKD `messages10` mode every remote sample is additionally wrapped in an
    `AXQKD001` AEAD envelope. In gateway mode the broker applies that envelope
@@ -363,11 +390,11 @@ transport.
    `127.0.0.1:<port>` for local XML-RPC graph queries. TCP is intentionally
    loopback-only: it serves local CLI tools, not remote peers
    (`bind_daemon_endpoints` in
-   [`bin/qaxon_daemon.rs`](../qaxon_core/src/bin/qaxon_daemon.rs)).
+   [`bin/qaxon_daemon.rs`](../../qaxon_core/src/bin/qaxon_daemon.rs)).
 3. HELLO datagrams are multicast to `239.255.0.2:7403`
    (`QAXON_DAEMON_MULTICAST_PORT`), with a broadcast fallback on every
    non-loopback IPv4 interface
-   ([`daemon/peer_discovery.rs`](../qaxon_core/src/daemon/peer_discovery.rs)).
+   ([`daemon/peer_discovery.rs`](../../qaxon_core/src/daemon/peer_discovery.rs)).
    `QAXON_DAEMON_PEERS` adds unicast HELLO targets; the configured port is
    accepted but HELLO is sent to the daemon control port. The daemon also
    advertises `_qaxon._udp.local.` and browses the same service through
@@ -379,14 +406,14 @@ transport.
    port.
 4. The daemon rejects peers with a different security mode or gateway version
    (logged), then connects over QUIC and exchanges graph state with the sync
-   protocol in [`daemon/peer_sync.rs`](../qaxon_core/src/daemon/peer_sync.rs).
+   protocol in [`daemon/peer_sync.rs`](../../qaxon_core/src/daemon/peer_sync.rs).
    A cipher mismatch is rejected by the QUIC/TLS handshake instead, because the
    cipher is not carried in the HELLO.
 5. Local sessions publish their entities into the SHM registry
-   ([`daemon/discovery_shm.rs`](../qaxon_core/src/daemon/discovery_shm.rs)); the
+   ([`daemon/discovery_shm.rs`](../../qaxon_core/src/daemon/discovery_shm.rs)); the
    daemon merges local and remote views and answers introspection queries.
 6. The daemon records peer broker endpoints in
-   [`broker/registry.rs`](../qaxon_core/src/broker/registry.rs) and the local
+   [`broker/registry.rs`](../../qaxon_core/src/broker/registry.rs) and the local
    broker publishes its own endpoint there. Each broker dials the peers it
    discovers, so network address changes and broker restarts are handled by
    reconnection. A daemon restart is handled by the session watchdog and the
@@ -406,13 +433,13 @@ owns none. Sessions are identified by an integer used across the FFI, so one
 process can hold several.
 
 Topics are identified by a 64-bit `TopicHash` (`fxhash` over the topic name in
-[`types.rs`](../qaxon_core/src/types.rs)). SHM object names include the ROS
+[`types.rs`](../../qaxon_core/src/types.rs)). SHM object names include the ROS
 domain, so `ROS_DOMAIN_ID` isolation is enforced at the operating-system object
 level rather than by filtering.
 
 Services map to **two internal topics**, one for requests and one for responses,
 with type-bounded allocation
-([`session/service.rs`](../qaxon_core/src/session/service.rs)). Actions build on
+([`session/service.rs`](../../qaxon_core/src/session/service.rs)). Actions build on
 services and topics and need no separate transport.
 
 Known limitation: endpoints created by several nodes in one process are
@@ -420,9 +447,11 @@ attributed to the most recently created node, so `ros2 topic info -v` can
 misattribute endpoints of component containers.
 
 QAXON implements the statically typed RMW paths exercised by its supported ROS 2
-distributions. Jazzy-era dynamic-message take and serialization-support APIs
-explicitly return `RMW_RET_UNSUPPORTED`. QAXON also uses its own discovery and
-QUIC protocols, so it is not DDS/RTPS wire-compatible with DDS-based RMWs.
+distributions. On Jazzy and newer it also provides dynamic-message takes and
+serialization-support initialization through `rmw_take_dynamic_message`,
+`rmw_take_dynamic_message_with_info`, and `rmw_serialization_support_init`;
+Humble has no dynamic RMW API. QAXON also uses its own discovery and QUIC
+protocols, so it is not DDS/RTPS wire-compatible with DDS-based RMWs.
 
 The core exposes an internal zero-copy byte-slot API, but those buffers contain
 serialized CDR data and are not initialized ROS message objects. The C++ RMW
@@ -518,7 +547,7 @@ the per-slot size. Loaned payloads can therefore span slots too.
 
 ## Wait sets and file descriptors
 
-[`wait.rs`](../qaxon_core/src/wait.rs) builds a Linux `epoll` set over the
+[`wait.rs`](../../qaxon_core/src/wait.rs) builds a Linux `epoll` set over the
 eventfds of subscriptions, services, clients, and guard conditions, plus an
 optional timerfd. `QAXON_WAIT_POLL_MS` bounds the epoll slice before QAXON polls
 SHM readiness directly; it defaults to 100 ms. The `SCM_RIGHTS` eventfd hub
@@ -533,10 +562,12 @@ descriptors, and long-running RViz/Gazebo sessions can expose leaks that short
 tests do not. `QAXON_TRACE_FDS` enables descriptor tracing.
 
 On-new message/request/response callbacks are invoked when `rmw_wait` marks
-the endpoint ready, with a 200 us fallback dispatcher for event-only executors.
-Known limitation: QoS events (deadline, liveliness, incompatibility) are only
-observable by polling `rmw_take_event`; they do not wake wait sets, so
-`rmw_event_set_callback` remains a no-op.
+the endpoint ready, with a 1 ms fallback dispatcher for event-only executors
+(`QAXON_EVENT_CALLBACK_POLL_US`, default `1000`). QoS events (deadline,
+liveliness, incompatibility) are observable by polling `rmw_take_event` and
+through `rmw_event_set_callback`; callbacks are invoked from `rmw_wait` when
+the event is ready, or by the fallback dispatcher when it is not included in a
+wait set.
 
 ## Known limitations
 
@@ -579,7 +610,7 @@ observable by polling `rmw_take_event`; they do not wake wait sets, so
   same process cannot overwrite each other's unread samples.
 - Classic mode does not authenticate peer identity. QKD `psk_ke` has no
   independent Diffie-Hellman forward secrecy. Local SHM payloads are not
-  encrypted. See [`CRYPTOGRAPHY.md`](CRYPTOGRAPHY.md).
+  encrypted. See [`CRYPTOGRAPHY.md`](../security/CRYPTOGRAPHY.md).
 - A daemon crash is recovered without restarting ROS nodes, but deleting the
   discovery segment (`/dev/shm/qaxon_*`) while nodes are live still leaves
   those sessions mapped to the old object; restart them to re-register.
@@ -647,10 +678,10 @@ cargo test --locked --manifest-path qaxon_core/Cargo.toml --test broker_integrat
 
 ### Functional and CI tests
 
-[`.github/scripts/functional_test.sh`](../.github/scripts/functional_test.sh)
+[`.github/scripts/functional_test.sh`](../../.github/scripts/functional_test.sh)
 exercises the real ROS 2 stack: publish/subscribe, an AddTwoInts service round
 trip, and graph introspection. It is shared by every per-distro CI workflow in
-[`.github/workflows/`](../.github/workflows) and can be run locally after
+[`.github/workflows/`](../../.github/workflows) and can be run locally after
 sourcing the workspace.
 
 Setting `QAXON_TWO_HOST_FUNCTIONAL=1` adds a cross-host pass that creates two

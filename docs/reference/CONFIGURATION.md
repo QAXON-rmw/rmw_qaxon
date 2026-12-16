@@ -74,7 +74,7 @@ restarts `qaxon_broker` automatically when its domain set changes.
 | `QAXON_RELIABLE_BACKPRESSURE_MS` | `100` | Bounded wait before a reliable publisher or broker injection overwrites an unread KEEP_LAST ring slot, clamped to 0-5000 ms. Reliable non-stream topics wait at every size, and a full non-stream broker queue leaves the sample in the ring so the publisher sees the pressure. The wait tracks every live reader cursor and takes the slowest one; entries idle for five seconds are reaped. Best-effort and frame-sized stream topics never wait. Set `0` to restore overwrite-only behavior. |
 | `QAXON_STREAM_FRAME_BYTES` | `4096` | Frame-size threshold for latest-wins stream behavior. Reliable non-stream topics wait for ring room at every size; frame-sized payloads on a short KEEP_LAST stream never wait, so a slow display or YOLO node cannot throttle a camera regardless of message type. |
 | `QAXON_SENSOR_LATEST_WINS` | `1` | A KEEP_LAST frame-stream subscriber (depth at most `QAXON_STREAM_MAX_DEPTH` and samples at least `QAXON_STREAM_FRAME_BYTES`) jumps to the newest retained sample when the oldest one exceeds `QAXON_STALE_BACKLOG_MS`, instead of replaying a stale backlog. Deep and small-message histories (for example `/tf`, bond and state topics) stay sequential. Set `0` to keep sequential reads for recorders. |
-| `QAXON_EVENT_CALLBACK_POLL_US` | `200` | Fallback polling interval for on-new message/request/response callbacks when an executor does not wait on the endpoint, clamped to 50-1,000,000 us. The normal `rmw_wait` path claims and invokes the callback without polling. |
+| `QAXON_EVENT_CALLBACK_POLL_US` | `1000` | Fallback polling interval for on-new message/request/response and QoS event callbacks when an executor does not wait on the endpoint, clamped to 50-1,000,000 us. The normal `rmw_wait` path claims and invokes the callback without polling; the dispatcher sleeps 100 ms when idle. |
 | `QAXON_TRACE` | `0` | Set to `1` for per-event Rust tracing on stderr and ROS-level trace lines in the C++ layer. |
 | `QAXON_TRACE_FDS` | `0` | Set to `1` to trace C++ file-descriptor creation and destruction. |
 
@@ -253,7 +253,7 @@ complete KME/SAE set.
 | `QAXON_QKD_MAX_IN_FLIGHT` | `4` | Maximum concurrent KME requests per process, clamped to 1-32. Set to `1` for low-rate simulators. |
 | `QAXON_QKD_ALLOW_INSECURE_HTTP` | `false` | Allows HTTP only for isolated local tests. `https` normally requires the CA, client certificate, and client key. |
 
-See [`QKD.md`](QKD.md) for deployment and [`CRYPTOGRAPHY.md`](CRYPTOGRAPHY.md)
+See [`QKD.md`](../security/QKD.md) for deployment and [`CRYPTOGRAPHY.md`](../security/CRYPTOGRAPHY.md)
 for the trust boundaries.
 
 ## Advanced and test overrides
@@ -290,7 +290,7 @@ Qaxon vendors the pinned `qaxon-rustls` fork under
 `third_party/qaxon-rustls/rustls`. A normal Qaxon clone includes it; no second
 clone, SSH key, or `CARGO_NET_GIT_FETCH_WITH_CLI` setting is required. The
 exact fork revision and update procedure are documented in
-[`THIRD_PARTY_RUSTLS.md`](THIRD_PARTY_RUSTLS.md).
+[`THIRD_PARTY_RUSTLS.md`](../development/THIRD_PARTY_RUSTLS.md).
 
 ## Docker networking
 
@@ -311,4 +311,4 @@ forwarded; an ephemeral broker port cannot be published reliably.
 
 `benchmarks/` under the repository root contains a two-container harness that
 compares Qaxon's non-shared-memory path against `rmw_cyclonedds_cpp`. See
-[`../benchmarks/README.md`](../benchmarks/README.md).
+[`../benchmarks/README.md`](../../benchmarks/README.md).
