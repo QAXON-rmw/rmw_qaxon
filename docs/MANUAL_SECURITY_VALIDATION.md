@@ -8,9 +8,10 @@ visible in the terminal.
 
 For `classic`, a successful two-host run shows:
 
-- `axon_daemon: security mode classic`;
+- `qaxon_daemon: security mode classic`;
 - discovery of the remote QAXON daemon;
 - a successful daemon-to-daemon QUIC connection;
+- the daemon spawning `qaxon_broker` (gateway mode is the default);
 - ROS messages arriving at the remote listener.
 
 For `qkd`, it additionally shows:
@@ -18,18 +19,24 @@ For `qkd`, it additionally shows:
 - the installed SAE role;
 - successful mutual-TLS authentication to the QuKayDee KME;
 - `QKD session ... established` or `imported QKD key`;
-- a successful QUIC connection after QKD key negotiation.
+- a successful QUIC connection after QKD key negotiation;
+- the broker relaying the remote data path.
 
 Receiving messages on one PC alone is not proof of the remote security path:
 same-host QAXON traffic uses shared memory. Use two physical hosts for the
 end-to-end checks below.
+
+Gateway mode is the default. If you need to compare with the legacy path,
+`QAXON_GATEWAY=0` selects per-process QUIC endpoints, but gateway-on and
+gateway-off hosts do not interoperate. Rebuild/restart both endpoints with the
+same choice before running the test.
 
 ## 1. Build the required variant
 
 ### Normal classic build
 
 ```bash
-cd "$HOME/axon_ws"
+cd "$HOME/qaxon_ws"
 colcon build --packages-select rmw_qaxon
 ```
 
@@ -38,17 +45,17 @@ This installs no SAE identity. `classic` is QAXON's runtime default.
 ### QKD host 1
 
 ```bash
-cd "$HOME/axon_ws"
+cd "$HOME/qaxon_ws"
 colcon build --packages-select rmw_qaxon \
-  --cmake-args -DAXON_QKD_ROLE=1
+  --cmake-args -DQAXON_QKD_ROLE=1
 ```
 
 ### QKD host 2
 
 ```bash
-cd "$HOME/axon_ws"
+cd "$HOME/qaxon_ws"
 colcon build --packages-select rmw_qaxon \
-  --cmake-args -DAXON_QKD_ROLE=2
+  --cmake-args -DQAXON_QKD_ROLE=2
 ```
 
 ## 2. Prepare both terminals
@@ -57,8 +64,8 @@ Run this on both machines:
 
 ```bash
 source /opt/ros/humble/setup.bash
-source "$HOME/axon_ws/install/setup.bash"
-cd "$HOME/axon_ws/src/rmw_qaxon"
+source "$HOME/qaxon_ws/install/setup.bash"
+cd "$HOME/qaxon_ws/src/rmw_qaxon"
 ```
 
 If the repository itself is the colcon workspace (for example
@@ -78,12 +85,15 @@ refuse to kill or reuse an existing daemon. Before those checks, stop your
 current ROS nodes and then stop that daemon:
 
 ```bash
-pgrep -a axon_daemon
-pkill -x axon_daemon
+pgrep -a qaxon_daemon
+pkill -x qaxon_daemon
+pkill -x qaxon_broker
 ```
 
-`pkill` stops every QAXON daemon owned by the current user, so run it only after
-closing other QAXON work.
+`pkill` stops every QAXON daemon/broker owned by the current user, so run it only
+after closing other QAXON work. A broker is normally killed automatically when
+its daemon exits; the explicit `pkill` handles a leftover process after an
+unclean shutdown.
 
 ## 3. Run talker and listener together on one machine
 
@@ -106,7 +116,8 @@ On a QKD build, use the installed role:
 
 The QKD demo also verifies the installed profile and KME mutual TLS. The ROS
 messages themselves use shared memory because both nodes are on one host, so
-this local command is not proof of remote QKD transport.
+this local command is not proof of remote QKD transport or of the broker data
+path.
 
 ## 4. Optional daemon-only startup checks
 
@@ -120,7 +131,7 @@ Expected evidence:
 
 ```text
 [ OK ] Normal installation contains no SAE profile
-axon_daemon: security mode classic
+qaxon_daemon: security mode classic
 == STARTUP CHECK PASSED ==
 ```
 
@@ -141,8 +152,8 @@ Expected QKD evidence includes:
 ```text
 [ OK ] Installed profile: SAE 1
 [ OK ] KME accepted the SAE certificate over mutual TLS
-axon_daemon: QKD mode enabled for SAE sae-1
-axon_daemon: security mode qkd
+qaxon_daemon: QKD mode enabled for SAE sae-1
+qaxon_daemon: security mode qkd
 == STARTUP CHECK PASSED ==
 ```
 
@@ -171,15 +182,25 @@ The listener must finish with:
 == END-TO-END classic TEST PASSED ==
 ```
 
+In the daemon log, the default gateway path also shows a supervised broker:
+
+```text
+qaxon_daemon: spawned qaxon_broker
+qaxon_broker: daemon <id> listening on 0.0.0.0:<port>
+```
+
+The broker's UDP port is ephemeral unless `QAXON_BROKER_PORT` is set, so allow
+it through the firewall or set a fixed port on both hosts.
+
 ## 6. End-to-end QKD test
 
-The first host must have been built with `AXON_QKD_ROLE=1`; run:
+The first host must have been built with `QAXON_QKD_ROLE=1`; run:
 
 ```bash
 ./scripts/validate_security_mode.sh qkd listener 1
 ```
 
-Within 60 seconds, on the host built with `AXON_QKD_ROLE=2`, run:
+Within 60 seconds, on the host built with `QAXON_QKD_ROLE=2`, run:
 
 ```bash
 ./scripts/validate_security_mode.sh qkd talker 2
@@ -195,16 +216,20 @@ Both terminals must show:
 == END-TO-END qkd TEST PASSED ==
 ```
 
+The message itself still crosses the `qaxon_broker` data connection. In
+`messages10` mode the broker also seals and opens the per-message QKD envelope;
+in `session` mode QUIC carries the payload with no extra envelope.
+
 The daemon log also contains one side of the key exchange:
 
 ```text
-axon_daemon: QKD session ... established with daemon ...
+qaxon_daemon: QKD session ... established with daemon ...
 ```
 
 or:
 
 ```text
-axon_daemon: imported QKD key ... for daemon ...
+qaxon_daemon: imported QKD key ... for daemon ...
 ```
 
 Only the public `key_ID` is printed; the QKD key itself is never logged.
@@ -213,19 +238,25 @@ Only the public `key_ID` is printed; the QKD key itself is never logged.
 
 By default, QAXON uses multicast `239.255.0.2:7403` and daemon UDP port `7402`.
 If multicast is blocked, specify the other host's reachable IP on both
-machines.
+machines. `QAXON_DAEMON_PEERS` requires a `host:port` entry, but the port is only
+used by the parser: HELLO is sent to `QAXON_DAEMON_MULTICAST_PORT` (default
+`7403`). The daemon then uses the QUIC port advertised in the HELLO.
+
+Also allow the broker's UDP port in gateway mode. It is ephemeral unless you
+set `QAXON_BROKER_PORT`; set the same fixed port on both hosts for a firewalled
+or NATed deployment.
 
 First host, where the second host is `192.168.1.22`:
 
 ```bash
-AXON_TEST_PEER=192.168.1.22:7402 \
+QAXON_TEST_PEER=192.168.1.22:7403 \
   ./scripts/validate_security_mode.sh qkd listener 1
 ```
 
 Second host, where the first host is `192.168.1.21`:
 
 ```bash
-AXON_TEST_PEER=192.168.1.21:7402 \
+QAXON_TEST_PEER=192.168.1.21:7403 \
   ./scripts/validate_security_mode.sh qkd talker 2
 ```
 
@@ -249,7 +280,7 @@ On a normal build with no SAE:
 Expected result:
 
 ```text
-[FAIL] No installed QKD profile. Run: cd ... && colcon build --packages-select rmw_qaxon --cmake-args -DAXON_QKD_ROLE=1
+[FAIL] No installed QKD profile. Run: cd ... && colcon build --packages-select rmw_qaxon --cmake-args -DQAXON_QKD_ROLE=1
 ```
 
 ### Wrong SAE selected
@@ -282,12 +313,18 @@ Each run prints the directory containing its complete logs, for example:
 /tmp/qaxon-security-qkd.ABC123/listener.log
 ```
 
+The broker inherits the daemon's stderr, so its `spawned qaxon_broker` and
+`qaxon_broker: daemon ... listening` lines appear in `daemon.log`. For more
+detail set `QAXON_BROKER_DEBUG=1` and keep the daemon in `--foreground` mode.
+
 Common causes of failure:
 
 - the workspace was not sourced after rebuilding;
 - both hosts were built with the same SAE;
-- an old `axon_daemon` is still running;
+- an old `qaxon_daemon` is still running;
 - different `ROS_DOMAIN_ID` values are in use;
 - UDP ports `7402` or `7403` are blocked;
-- multicast is unavailable and `AXON_TEST_PEER` was not set;
+- the broker's UDP port is blocked (set `QAXON_BROKER_PORT` and allow it);
+- multicast is unavailable and `QAXON_TEST_PEER` was not set;
+- one host runs `QAXON_GATEWAY=0` and the other uses the default gateway mode;
 - the QuKayDee account, certificates, or key stream have expired.

@@ -5,22 +5,22 @@
 **A purpose-built ROS 2 middleware (RMW) that pairs a high-performance Rust transport core with a C++ ROS 2 adapter** — shared-memory ring buffers on the same host, QUIC between hosts, daemon-based discovery, ROS 2 graph introspection, service routing over internal topics, and selectable ML-KEM or QKD key establishment.
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/license/apache-2-0)
-[![Code Size](https://img.shields.io/github/languages/code-size/mgonzs13/rmw_qaxon.svg)](https://github.com/mgonzs13/rmw_qaxon)
-[![Last Commit](https://img.shields.io/github/last-commit/mgonzs13/rmw_qaxon.svg)](https://github.com/mgonzs13/rmw_qaxon/commits/main)
-[![GitHub issues](https://img.shields.io/github/issues/mgonzs13/rmw_qaxon)](https://github.com/mgonzs13/rmw_qaxon/issues)
-[![GitHub pull requests](https://img.shields.io/github/issues-pr/mgonzs13/rmw_qaxon)](https://github.com/mgonzs13/rmw_qaxon/pulls)
-[![Contributors](https://img.shields.io/github/contributors/mgonzs13/rmw_qaxon.svg)](https://github.com/mgonzs13/rmw_qaxon/graphs/contributors)
-[![Rust](https://github.com/mgonzs13/rmw_qaxon/actions/workflows/rust.yml/badge.svg?branch=main)](https://github.com/mgonzs13/rmw_qaxon/actions/workflows/rust.yml)
-[![Docs](https://github.com/mgonzs13/rmw_qaxon/actions/workflows/docs.yml/badge.svg?branch=main)](https://mgonzs13.github.io/rmw_qaxon/)
+[![Code Size](https://img.shields.io/github/languages/code-size/QAXON-rmw/rmw_qaxon.svg)](https://github.com/QAXON-rmw/rmw_qaxon)
+[![Last Commit](https://img.shields.io/github/last-commit/QAXON-rmw/rmw_qaxon.svg)](https://github.com/QAXON-rmw/rmw_qaxon/commits/main)
+[![GitHub issues](https://img.shields.io/github/issues/QAXON-rmw/rmw_qaxon)](https://github.com/QAXON-rmw/rmw_qaxon/issues)
+[![GitHub pull requests](https://img.shields.io/github/issues-pr/QAXON-rmw/rmw_qaxon)](https://github.com/QAXON-rmw/rmw_qaxon/pulls)
+[![Contributors](https://img.shields.io/github/contributors/QAXON-rmw/rmw_qaxon.svg)](https://github.com/QAXON-rmw/rmw_qaxon/graphs/contributors)
+[![Rust](https://github.com/QAXON-rmw/rmw_qaxon/actions/workflows/rust.yml/badge.svg?branch=main)](https://github.com/QAXON-rmw/rmw_qaxon/actions/workflows/rust.yml)
+[![Docs](https://github.com/QAXON-rmw/rmw_qaxon/actions/workflows/docs.yml/badge.svg?branch=main)](https://QAXON-rmw.github.io/rmw_qaxon/)
 
-| ROS 2 Distro |                                                                                                  Build and Test                                                                                                   |
-| :----------: | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------: |
-|  **Humble**  |  [![Humble Build and Test](https://github.com/mgonzs13/rmw_qaxon/actions/workflows/humble-build-test.yml/badge.svg?branch=main)](https://github.com/mgonzs13/rmw_qaxon/actions/workflows/humble-build-test.yml)   |
-|   **Iron**   |     [![Iron Build and Test](https://github.com/mgonzs13/rmw_qaxon/actions/workflows/iron-build-test.yml/badge.svg?branch=main)](https://github.com/mgonzs13/rmw_qaxon/actions/workflows/iron-build-test.yml)      |
-|  **Jazzy**   |    [![Jazzy Build and Test](https://github.com/mgonzs13/rmw_qaxon/actions/workflows/jazzy-build-test.yml/badge.svg?branch=main)](https://github.com/mgonzs13/rmw_qaxon/actions/workflows/jazzy-build-test.yml)    |
-|  **Kilted**  |  [![Kilted Build and Test](https://github.com/mgonzs13/rmw_qaxon/actions/workflows/kilted-build-test.yml/badge.svg?branch=main)](https://github.com/mgonzs13/rmw_qaxon/actions/workflows/kilted-build-test.yml)   |
-| **Lyrical**  | [![Lyrical Build and Test](https://github.com/mgonzs13/rmw_qaxon/actions/workflows/lyrical-build-test.yml/badge.svg?branch=main)](https://github.com/mgonzs13/rmw_qaxon/actions/workflows/lyrical-build-test.yml) |
-| **Rolling**  | [![Rolling Build and Test](https://github.com/mgonzs13/rmw_qaxon/actions/workflows/rolling-build-test.yml/badge.svg?branch=main)](https://github.com/mgonzs13/rmw_qaxon/actions/workflows/rolling-build-test.yml) |
+| ROS 2 Distro |                                                                                                   Build and Test                                                                                                    |
+| :----------: | :-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------: |
+|  **Humble**  |  [![Humble Build and Test](https://github.com/QAXON-rmw/rmw_qaxon/actions/workflows/humble-build-test.yml/badge.svg?branch=main)](https://github.com/QAXON-rmw/rmw_qaxon/actions/workflows/humble-build-test.yml)   |
+|   **Iron**   |     [![Iron Build and Test](https://github.com/QAXON-rmw/rmw_qaxon/actions/workflows/iron-build-test.yml/badge.svg?branch=main)](https://github.com/QAXON-rmw/rmw_qaxon/actions/workflows/iron-build-test.yml)      |
+|  **Jazzy**   |    [![Jazzy Build and Test](https://github.com/QAXON-rmw/rmw_qaxon/actions/workflows/jazzy-build-test.yml/badge.svg?branch=main)](https://github.com/QAXON-rmw/rmw_qaxon/actions/workflows/jazzy-build-test.yml)    |
+|  **Kilted**  |  [![Kilted Build and Test](https://github.com/QAXON-rmw/rmw_qaxon/actions/workflows/kilted-build-test.yml/badge.svg?branch=main)](https://github.com/QAXON-rmw/rmw_qaxon/actions/workflows/kilted-build-test.yml)   |
+| **Lyrical**  | [![Lyrical Build and Test](https://github.com/QAXON-rmw/rmw_qaxon/actions/workflows/lyrical-build-test.yml/badge.svg?branch=main)](https://github.com/QAXON-rmw/rmw_qaxon/actions/workflows/lyrical-build-test.yml) |
+| **Rolling**  | [![Rolling Build and Test](https://github.com/QAXON-rmw/rmw_qaxon/actions/workflows/rolling-build-test.yml/badge.svg?branch=main)](https://github.com/QAXON-rmw/rmw_qaxon/actions/workflows/rolling-build-test.yml) |
 
 </div>
 
@@ -57,7 +57,7 @@ installed on the machine.
 source /opt/ros/humble/setup.bash
 
 mkdir -p ~/qaxon_ws/src
-git clone https://github.com/mgonzs13/rmw_qaxon.git ~/qaxon_ws/src/rmw_qaxon
+git clone https://github.com/QAXON-rmw/rmw_qaxon.git ~/qaxon_ws/src/rmw_qaxon
 
 cd ~/qaxon_ws
 rosdep install --from-paths src --ignore-src -r -y
@@ -303,7 +303,7 @@ stress runs and are not part of the CI baseline.
 - [Manual security validation](docs/MANUAL_SECURITY_VALIDATION.md)
 - [SROS2 and authentication roadmap](docs/SECURITY_ROADMAP.md)
 - [Validation baseline](docs/VALIDATION.md)
-- [Generated Rust API](https://mgonzs13.github.io/rmw_qaxon/)
+- [Generated Rust API](https://QAXON-rmw.github.io/rmw_qaxon/)
 
 ## License
 

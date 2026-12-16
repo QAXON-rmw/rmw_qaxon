@@ -6,68 +6,288 @@ Normal same-host and LAN use requires only:
 export RMW_IMPLEMENTATION=rmw_qaxon
 ```
 
-All other settings are optional. Restart QAXON nodes and `axon_daemon` after
-changing transport or security settings.
+All other settings are optional. Restart Qaxon nodes and `qaxon_daemon` after
+changing transport or security settings. In gateway mode the daemon also
+restarts `qaxon_broker` automatically when its domain set changes.
 
 ## Runtime variables
 
-| Variable                       | Default                                | Description                                                                                                                                        |
-| ------------------------------ | -------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `RMW_IMPLEMENTATION`           | —                                      | Set to `rmw_qaxon` to select QAXON.                                                                                                                |
-| `AXON_DAEMON_PATH`             | automatic                              | Path to `axon_daemon`; QAXON otherwise searches the installation, `PATH`, and local build outputs.                                                 |
-| `AXON_DAEMON_PORT`             | `7402`, then `7404-7420`               | TCP/UDP port for graph queries and daemon synchronization.                                                                                         |
-| `AXON_DAEMON_PORT_RANGE`       | —                                      | Inclusive alternative daemon port range, such as `7500-7520`.                                                                                      |
-| `AXON_DAEMON_PEERS`            | —                                      | Comma-separated static daemon peers (`host:port`) when multicast is blocked.                                                                       |
-| `AXON_DAEMON_PID_FILE`         | `/tmp/axon_daemon.pid`                 | Daemon PID file.                                                                                                                                   |
-| `AXON_ADVERTISE_ADDRS`         | automatic                              | Comma-separated IPv4 addresses advertised to peers; useful behind NAT.                                                                             |
-| `AXON_QUIC_PORT`               | `0`                                    | Fixed session QUIC UDP port; `0` lets the OS choose.                                                                                               |
-| `AXON_QUIC_PORT_RANGE`         | —                                      | Inclusive QUIC UDP range, such as `17500-17599`.                                                                                                   |
-| `AXON_MAX_MESSAGE_SIZE`        | selected by type                       | Maximum serialized message size. Defaults include Image 8 MB, CompressedImage 4 MB, PointCloud2 16 MB, OccupancyGrid 4 MB, and other topics 64 KB. |
-| `AXON_RING_BUFFER_SIZE_MB`     | `256`                                  | Maximum shared-memory data budget per topic ring.                                                                                                  |
-| `AXON_COMPRESSION`             | enabled                                | zstd compression for remote payloads over 1 KiB; use `0`, `false`, `no`, or `off` to disable.                                                      |
-| `AXON_COMPRESSION_LEVEL`       | `1`                                    | zstd compression level.                                                                                                                            |
-| `AXON_SECURITY_MODE`           | `classic`                              | Strictly `classic` or `qkd`; peers with different modes do not connect.                                                                            |
-| `AXON_QUIC_CIPHER`             | `chacha20`                             | `chacha20` or `aes256` for QUIC 1-RTT traffic.                                                                                                     |
-| `AXON_ACL_PUBLISH`             | —                                      | Comma-separated allowed publish globs; unset means unrestricted.                                                                                   |
-| `AXON_ACL_SUBSCRIBE`           | —                                      | Comma-separated allowed subscribe globs; unset means unrestricted.                                                                                 |
-| `AXON_QUIC_SEND_WINDOW`        | `16777216`                             | QUIC connection send window in bytes.                                                                                                              |
-| `AXON_QUIC_STREAM_WINDOW`      | `67108864`                             | Per-stream QUIC receive window in bytes.                                                                                                           |
-| `AXON_QUIC_MAX_UDP_PAYLOAD`    | `1200`                                 | Maximum QUIC UDP payload; the default avoids common Wi-Fi fragmentation.                                                                           |
-| `AXON_GRAPH_DISCOVERY_WAIT_MS` | `1500`                                 | First graph-query wait for short-lived ROS CLI commands; `0` disables it.                                                                          |
-| `AXON_WAIT_POLL_MS`            | services/clients `10`, otherwise `100` | Maximum epoll slice before polling shared-memory readiness.                                                                                        |
+| Variable | Default | Description |
+| --- | --- | --- |
+| `RMW_IMPLEMENTATION` | — | Set to `rmw_qaxon` to select Qaxon. |
+| `QAXON_DAEMON_PATH` | automatic | Path to `qaxon_daemon`; Qaxon otherwise searches the installation, `PATH`, and local build outputs. |
+| `QAXON_DAEMON_PORT` | `7402`, then `7404-7420` | TCP/UDP port for the daemon QUIC control connection and local graph queries. The default candidate list skips ports that are already bound and skips the multicast port; an explicitly set port is used as-is. |
+| `QAXON_DAEMON_PORT_RANGE` | — | Inclusive alternative daemon port range, such as `7500-7520`; used when `QAXON_DAEMON_PORT` is unset. |
+| `QAXON_DAEMON_MULTICAST_PORT` | `7403` | UDP port for daemon HELLO and QKD bootstrap control messages. |
+| `QAXON_DAEMON_PEERS` | — | Comma/semicolon/whitespace-separated static `host:port` peers when multicast is blocked. Hostnames are resolved; only the host is used for the HELLO destination; HELLO goes to `QAXON_DAEMON_MULTICAST_PORT`. The port component is required by the parser. |
+| `QAXON_DAEMON_PEERS_FILE` | — | File with one `host:port` peer per line (`#` comments allowed), merged with `QAXON_DAEMON_PEERS`. Useful for long 16-host lists. |
+| `QAXON_MDNS` | `1` | Advertise and browse the `_qaxon._udp.local.` mDNS/DNS-SD service. Discovered peers are fed into the same unicast HELLO list as `QAXON_DAEMON_PEERS`. Set `0` where UDP 5353 is blocked or another responder owns the name. AP client isolation still requires a seed/relay. |
+| `QAXON_DAEMON_PEER_CACHE` | `/tmp/qaxon_daemon-<uid>.peers` | Peer cache written after a successful HELLO and reused at daemon startup when no static peers are configured. Set to `off` to disable. |
+| `QAXON_DAEMON_PID_FILE` | `/tmp/qaxon_daemon.pid` | Daemon PID file. |
+| `QAXON_ADVERTISE_ADDRS` | automatic | Comma-separated IPv4 addresses advertised to peers by per-process QUIC sessions and by `qaxon_broker`. When unset, static `QAXON_DAEMON_PEERS`/`QAXON_DAEMON_PEERS_FILE` are used to select the local source address the kernel routes to each peer, so a multi-homed host does not advertise its Ethernet/Docker/bridge addresses. Set explicitly behind NAT or when the route is ambiguous. |
+| `QAXON_GATEWAY` | `1` | Any value other than `0` routes cross-host data through `qaxon_broker`; `0` selects the legacy per-process QUIC endpoints. |
+| `QAXON_BROKER_TRANSPORT` | `quic` | Broker data-plane transport: `quic` (default), `tcp_tls` (TLS 1.3 over one TCP connection per host), or `tcp_plain` (unencrypted TCP; requires `QAXON_ALLOW_INSECURE_BROKER=1`). Every communicating host must use the same value; mismatches are logged and ignored. `tcp_tls`/`tcp_plain` require `QAXON_SECURITY_MODE=classic` and use `QAXON_BROKER_PORT`/`QAXON_ADVERTISE_ADDRS` like QUIC. |
+| `QAXON_ALLOW_INSECURE_BROKER` | unset | Must be `1` to enable `tcp_plain`. This mode has no confidentiality, integrity, authentication, or MITM protection; use only on a trusted isolated network or as a benchmark diagnostic. |
+| `QAXON_DIRECT_BULK` | `1` | Legacy large-frame path for TCP brokers: send frames at or above `QAXON_DIRECT_BULK_THRESHOLD` directly from the publisher session to the remote broker. It is ignored while `QAXON_BROKER_QUIC_BULK=1` (the default) because the broker-level QUIC bulk link is loss-tolerant even when control is TCP. Set `QAXON_BROKER_QUIC_BULK=0` to use the legacy path. |
+| `QAXON_DIRECT_BULK_THRESHOLD` | `262144` | Minimum payload bytes for the direct large-frame path. |
+| `QAXON_DIRECT_BULK_RELIABLE` | `0` | Allow the direct TCP path when any matching remote subscription requests RELIABLE QoS. The direct path has no acknowledgment or retry, so a full remote ring can drop a frame even on a reliable subscription. Leave `0` unless that tradeoff is acceptable. Applies to both broker-direct and session-direct delivery. |
+| `QAXON_DIRECT_SESSION` | `0` | Enable the subscriber-session direct listener for TCP and QUIC transports. Each session advertises an ephemeral TCP or UDP listener through discovery, and publishers send directly to a remote subscriber process when that host has no local publisher for the topic. This also enables the direct service request/response path with broker fallback. Off by default because it opens a listener and bypasses the broker hop. Keep every host on the same value, and make the advertised address/port reachable when a firewall or NAT sits between hosts. |
+| `QAXON_DIRECT_SERVICE` | follows `QAXON_DIRECT_SESSION` | Enable direct service request/response delivery over the session listener even when the legacy large-frame direct path is disabled. Applies to TCP, TLS, and QUIC. A request targets the lowest matching remote host (the same choice the broker makes); a response is sent to one direct session per matching client host, which shares the response ring with every client on that host. If any required host is not direct-capable, or a send fails, the whole call falls back to the SHM/broker path. Classic mode only; QKD and future mTLS profiles stay on the broker. `0` disables it. |
+| `QAXON_TCP_BULK_STREAMS` | `4` | Striped TCP/TLS bulk connections per host, clamped to 1-16. Large frames are split across these connections so image-sized traffic cannot block service/action frames on the control connection. Set to `1` to restore the old single-stream behavior. |
+| `QAXON_BROKER_PORT` | `0` | Broker data UDP (QUIC) or TCP (`tcp_tls`/`tcp_plain`) port; `0` picks an ephemeral port. Set a fixed port when a firewall or NAT must forward broker traffic. |
+| `QAXON_BROKER_QUIC_BULK` | `1` | Run a separate QUIC bulk endpoint/connection per peer alongside the control link. This is the preferred large-frame path and fixes TCP/TLS bulk delivery over lossy Wi-Fi. Set `0` to disable it and use the legacy direct-bulk path. |
+| `QAXON_BROKER_BULK_PORT` | `0` | UDP port for the QUIC bulk endpoint; `0` picks an ephemeral port. Advertised through the host registry and daemon HELLO. |
+| `QAXON_QUIC_BULK_THRESHOLD` | `262144` | Minimum frame bytes eligible for the QUIC bulk link on QUIC control links. On TCP/TLS control links, pub/sub frames below it also use the bulk link; service/action frames stay on control. |
+| `QAXON_QUIC_BULK_MIN_INTERVAL_MS` | `100` | A topic uses the bulk link only when its previous send was at least this long ago. High-rate camera/sensor streams stay on control and use persistent best-effort stripes; low-rate 1 MiB frames use bulk. |
+| `QAXON_QUIC_BEST_EFFORT_STRIPES` | `4` | Persistent QUIC streams per large best-effort `(domain, topic)`, clamped to 1-16. Whole frames are distributed round-robin so a lost packet on one stream cannot head-of-line block the rest. Set `1` to fall back to the older chunked bulk/single-stream behavior. Reliable topics always use one ordered stream. |
+| `QAXON_QUIC_BULK_MIN_BYTES` | `819200` | On TCP/TLS control links, large frames (at or above `QAXON_QUIC_BULK_THRESHOLD`) use the QUIC bulk link only when they also reach this size. Smaller large frames (for example a 691 KiB robot camera frame) stay on the lower-latency TCP control link. Frames that compress well also stay on control. Small pub/sub frames are not affected by this minimum. |
+| `QAXON_TCP_BULK_RTT_MS` | `10` | On TCP/TLS control links, a large frame also requires the TCP large-frame path's smoothed RTT plus variance to reach this value. Below it, the frame stays on the striped TCP path (about 1 ms for 1 MiB on a wired link). Above it, the QUIC bulk link avoids TCP collapse on shaped Wi-Fi. Unknown RTT prefers bulk. |
+| `QAXON_BROKER_PATH` | automatic | Path to the `qaxon_broker` binary; the daemon otherwise looks next to itself. |
+| `QAXON_BROKER_PEERS` | — | Comma-separated static `daemon-id=addr` broker peers, such as `2=10.0.0.2:5000`. Normally unnecessary because the daemon exchanges broker endpoints. |
+| `QAXON_BROKER_IDLE_TTL_SECS` | `30` | Seconds a daemon waits before reaping a broker with no compatible peer. |
+| `QAXON_QUIC_PORT` | `0` | Legacy `QAXON_GATEWAY=0` only: fixed session QUIC UDP port; `0` lets the OS choose. Ignored by gateway-mode sessions. |
+| `QAXON_QUIC_PORT_RANGE` | — | Legacy `QAXON_GATEWAY=0` only: inclusive session QUIC UDP range, such as `17500-17599`; used when `QAXON_QUIC_PORT` is unset. |
+| `QAXON_MAX_MESSAGE_SIZE` | QoS/default | Overrides the topic slot size. Messages larger than one slot span multiple slots up to the ring capacity. There is no per-type table: `QAXON_TOPIC_RING_MB` and the QoS history determine the ring depth. |
+| `QAXON_TOPIC_RING_MB` | `16` | Data budget used to derive a topic ring's slot size and depth. Shallow KEEP_LAST streams get larger slots (a 5-deep ring gets ~3.2 MiB slots) so camera frames usually fit one slot; deep histories keep the slot floor and more slots. A configured `max_message_size` below 64 KiB keeps the requested QoS depth instead. The first endpoint to create the ring owns its layout; endpoints with a different QoS depth attach to it. |
+| `QAXON_DIRECT_CDR` | `1` | Serialize directly into the contiguous payload span and deserialize directly from it, including multi-slot messages up to the ring capacity. Remote, transient-local, filtered, or lifespan subscriptions automatically use the copying path. Set `0` for an A/B comparison or to force the old path. |
+| `QAXON_STREAM_MAX_DEPTH` | `16` | Largest KEEP_LAST depth treated as a streaming QoS. Reliable streams in this class use a two-frame outbound queue and skip the backpressure wait for frame-sized payloads. |
+| `QAXON_STALE_BACKLOG_MS` | `100` | A KEEP_LAST **frame-stream** subscriber (depth at most `QAXON_STREAM_MAX_DEPTH` and samples at least `QAXON_STREAM_FRAME_BYTES`) that has more than one sample queued and whose oldest pending sample is older than this jumps to the newest retained sample. Deep histories such as `/tf` (depth 100) and small control/state messages keep sequential history, so tf2/AMCL see every retained transform. `0` disables the age guard. |
+| `QAXON_SERVICE_MAX_MESSAGE_SIZE` | selected by type | Overrides the service request/response slot capacity. Ordinary services default to 32 KiB, `rcl_interfaces` to 64 KiB, and known large map services to 4-16 MiB. Increase this for a custom service whose request or response exceeds those defaults. |
+| `QAXON_RING_BUFFER_SIZE_MB` | `256` | Maximum data budget per topic ring. The slot count is also capped at 4096 and by available storage. |
+| `QAXON_SHM_MAX_SLOT_MB` | automatic | Slots larger than this are stored file-backed even when `/dev/shm` has room. The automatic default is `8` on hosts with less than 1 GiB `/dev/shm`; on larger hosts it is disabled (`0`) so Gazebo/camera/point-cloud rings stay in RAM. Set to `0` or `off` to always disable the limit. |
+| `QAXON_SHM_MAX_RING_MB` | automatic | Total ring size above which a small-slot but deep ring is stored file-backed. Automatic default: `32` below 1 GiB `/dev/shm`, disabled on larger hosts. Set to `0` or `off` to disable this limit. |
+| `QAXON_SERVICE_RING_DEPTH` | `8` | Maximum request/response ring depth for services. rclcpp often requests depth 1000 for parameter services; honoring that creates a very large ring per service. Raise only if an application needs many concurrent service calls. |
+| `QAXON_SHM_FALLBACK_DIR` | `/tmp/qaxon_shm-<uid>` | Directory for file-backed rings and the discovery registry. Set to `off`, `none`, `0`, or `false` to disable the fallback. Every local QAXON process must use the same directory. |
+| `QAXON_COMPRESSION` | enabled | zstd compression for remote payloads over 1 KiB; use `0`, `false`, `no`, or `off` to disable. Large frames are probed with a 64 KiB prefix and sent uncompressed when the prefix is high-entropy, avoiding a full compression pass for raw camera/lidar data. |
+| `QAXON_COMPRESSION_LEVEL` | `1` | zstd compression level. |
+| `QAXON_SECURITY_MODE` | `classic` | Strictly `classic` or `qkd`; peers with different modes do not connect. |
+| `QAXON_QUIC_CIPHER` | `chacha20` | `chacha20` or `aes256` for QUIC 1-RTT traffic and the QKD `messages10` envelope. |
+| `QAXON_ACL_PUBLISH` | — | Comma-separated allowed publish globs; unset means unrestricted. |
+| `QAXON_ACL_SUBSCRIBE` | — | Comma-separated allowed subscribe globs; unset means unrestricted. |
+| `QAXON_QUIC_SEND_WINDOW` | `16777216` | QUIC connection send window in bytes, minimum 1 MiB. |
+| `QAXON_QUIC_STREAM_WINDOW` | `67108864` | Per-stream QUIC receive window in bytes, minimum 1 MiB. |
+| `QAXON_QUIC_MAX_UDP_PAYLOAD` | `1200` | Maximum QUIC UDP payload, clamped to 1200-65527; the default avoids common Wi-Fi fragmentation. Ignored by `QAXON_BROKER_TRANSPORT=tcp_tls`. |
+| `QAXON_QUIC_CONGESTION` | `no` | Congestion controller for QUIC data and control links: `no` (unthrottled local-link default), `bbr`, or `cubic`. Use BBR/Cubic on a shared or lossy uplink. |
+| `QAXON_TOPIC_WRITE_TIMEOUT_MS` | `30000` | Legacy `QAXON_GATEWAY=0` only: per-write timeout for the session QUIC pipelines, clamped to 100-600000 ms. The broker uses a fixed 10 s frame write timeout. |
+| `QAXON_GRAPH_DISCOVERY_WAIT_MS` | `3000` | Legacy `QAXON_GATEWAY=0` only: first graph-query wait for short-lived ROS CLI commands; `0` disables it. Gateway sessions use the daemon's local SHM graph directly. |
+| `QAXON_WAIT_POLL_MS` | `100` | Maximum epoll slice before polling shared-memory readiness, clamped to 0-1000 ms. The eventfd hub shares the owner descriptor across multiple handles in one process; this fallback only covers a genuinely missed wake, so it no longer dominates the unshaped 8-client service p50. |
+| `QAXON_RELIABLE_BACKPRESSURE_MS` | `100` | Bounded wait before a reliable publisher or broker injection overwrites an unread KEEP_LAST ring slot, clamped to 0-5000 ms. Reliable non-stream topics wait at every size, and a full non-stream broker queue leaves the sample in the ring so the publisher sees the pressure. The wait tracks every live reader cursor and takes the slowest one; entries idle for five seconds are reaped. Best-effort and frame-sized stream topics never wait. Set `0` to restore overwrite-only behavior. |
+| `QAXON_STREAM_FRAME_BYTES` | `4096` | Frame-size threshold for latest-wins stream behavior. Reliable non-stream topics wait for ring room at every size; frame-sized payloads on a short KEEP_LAST stream never wait, so a slow display or YOLO node cannot throttle a camera regardless of message type. |
+| `QAXON_SENSOR_LATEST_WINS` | `1` | A KEEP_LAST frame-stream subscriber (depth at most `QAXON_STREAM_MAX_DEPTH` and samples at least `QAXON_STREAM_FRAME_BYTES`) jumps to the newest retained sample when the oldest one exceeds `QAXON_STALE_BACKLOG_MS`, instead of replaying a stale backlog. Deep and small-message histories (for example `/tf`, bond and state topics) stay sequential. Set `0` to keep sequential reads for recorders. |
+| `QAXON_EVENT_CALLBACK_POLL_US` | `200` | Fallback polling interval for on-new message/request/response callbacks when an executor does not wait on the endpoint, clamped to 50-1,000,000 us. The normal `rmw_wait` path claims and invokes the callback without polling. |
+| `QAXON_TRACE` | `0` | Set to `1` for per-event Rust tracing on stderr and ROS-level trace lines in the C++ layer. |
+| `QAXON_TRACE_FDS` | `0` | Set to `1` to trace C++ file-descriptor creation and destruction. |
+
+`QAXON_GATEWAY=1` requires homogeneous broker versions across communicating
+hosts: a peer advertising a different gateway version is ignored and cross-host
+delivery fails closed. Keep every host on the same Qaxon release. `QAXON_GATEWAY=0`
+hosts are also incompatible with gateway-mode hosts, by design.
+
+`QAXON_BROKER_DAEMON_ID` and `QAXON_BROKER_DOMAINS` are injected by the daemon
+when it spawns the broker, so they are normally set only internally.
+
+### Broker transport
+
+The broker defaults to QUIC (`QAXON_BROKER_TRANSPORT=quic`): one connection per
+remote host with persistent per-topic streams and small best-effort datagrams.
+`QAXON_BROKER_TRANSPORT=tcp_tls` selects TLS 1.3 over one TCP connection per
+host, with length-prefixed topic frames multiplexed on that connection. TCP/TLS
+uses the same self-signed certificate policy and `QAXON_QUIC_CIPHER` suite
+selection as QUIC, but it has no streams or unreliable datagrams, so a large
+frame can head-of-line block smaller topics on the same host link.
+
+`QAXON_BROKER_TRANSPORT=tcp_plain` uses the same TCP framing without TLS and is
+intended for isolated benchmarks or trusted networks only. It requires the
+explicit `QAXON_ALLOW_INSECURE_BROKER=1` interlock and is rejected with QKD.
+
+Both TCP transports read an uncompressed classic-mode frame directly into the
+destination subscriber-ring slot on the receiving broker, avoiding an
+intermediate payload buffer. The publisher side can also bypass its local ring
+and broker queue with `QAXON_DIRECT_BULK`; the direct connection is opened only
+when the topic has remote subscribers and no local subscriber, and any failure
+falls back to the normal broker relay.
+
+Both sides must advertise the same transport in the daemon HELLO and broker
+registry; mismatches are logged and ignored, so a mixed-transport fleet does
+not silently fall back. TCP transports support `QAXON_SECURITY_MODE=classic`
+only. QKD's external-PSK handshake remains QUIC-only and TCP startup fails
+closed in QKD mode.
+
+### Shared-memory sizing
+
+A large Nav2/Gazebo/rtabmap launch creates a ring for every topic and every
+service, so `/dev/shm` can fill even when each individual ring looks small.
+Qaxon uses POSIX shared memory for normal control topics, services, and small
+rings. On a host with less than 1 GiB `/dev/shm`, slots larger than 8 MiB
+(`QAXON_SHM_MAX_SLOT_MB`) and rings larger than 32 MiB total
+(`QAXON_SHM_MAX_RING_MB`) are stored file-backed immediately, even if `/dev/shm`
+currently has room. The total-size limit catches small-slot/high-depth topics
+such as `/rosout`, while the slot limit catches large image, point-cloud,
+costmap, and rtabmap rings. Together they prevent a few topics from consuming
+all shared memory and making the many small service rings fail during bringup.
+
+On a host with at least 1 GiB `/dev/shm`, both limits are disabled by default
+so large sensor rings stay in RAM. This is the faster configuration for a
+single-host Gazebo/RViz workload. The limits remain available for constrained
+containers or for deliberately reserving shared memory for services.
+
+Service rings are additionally capped at depth 8 (`QAXON_SERVICE_RING_DEPTH`).
+rclcpp asks for depth 1000 on parameter services; at 64 KiB per slot that
+created a ~16 MiB request ring and a ~16 MiB response ring for every service on
+every node, which was a major source of the original exhaustion.
+
+If the daemon's discovery registry or a remaining small ring cannot be
+allocated in `/dev/shm`, it also switches that segment to a file-backed
+`MAP_SHARED` mapping in `QAXON_SHM_FALLBACK_DIR` (default
+`/tmp/qaxon_shm-<uid>`). Look for warnings like:
+
+```text
+[rmw_qaxon] 67108864 byte slots use file-backed storage in /tmp/qaxon_shm-1000
+(QAXON_SHM_MAX_SLOT_MB=8); increase it or set it to 0 to allow /dev/shm for
+large topics.
+
+[rmw_qaxon] /dev/shm is too small for a ring allocation (...); using
+file-backed shared memory in /tmp/qaxon_shm-1000. Increase the container
+--shm-size for best performance.
+```
+
+This keeps the launch working inside containers that still use Docker's 64 MiB
+default `/dev/shm`, at the cost of lower throughput for large image/point-cloud
+topics. For production and benchmarking, give the container more shared memory
+(`--shm-size=2g` or larger) and raise `QAXON_SHM_MAX_SLOT_MB` so the large
+topics stay in RAM.
+
+Before expecting the fallback path, make sure the launch shell actually loads a
+build that contains it. Rebuilding does not affect already-running nodes, and
+multiple workspaces can leave an older `librmw_qaxon.so` earlier in
+`LD_LIBRARY_PATH`. From the same shell/container that launches ROS:
+
+```bash
+source /opt/ros/<distro>/setup.bash
+source /path/to/the/new/install/setup.bash
+ros2 pkg prefix rmw_qaxon
+strings "$(ros2 pkg prefix rmw_qaxon)/lib/librmw_qaxon.so" | grep QAXON_SHM_FALLBACK_DIR
+```
+
+The `strings` command must print a line. If it prints nothing, that node is
+still using the pre-fallback library. Check every discovered copy:
+
+```bash
+find /home /opt -name librmw_qaxon.so -printf '%TY-%Tm-%Td %TH:%TM %p\n' 2>/dev/null
+```
+
+Restart every node after rebuilding; a running process keeps its old library
+mapped. Also verify that no earlier `source .../setup.bash` for another QAXON
+workspace comes later in the launch script and overrides the new prefix.
+
+If allocation still fails:
+
+- remove stale segments from a crashed run (`pkill -x qaxon_daemon`,
+  `pkill -x qaxon_broker`, `rm -f /dev/shm/qaxon_*`,
+  `rm -rf "/tmp/qaxon_shm-$(id -u)"`, `/tmp/qaxon_daemon.pid`);
+- check that the fallback directory and `/tmp` have free space; set
+  `QAXON_SHM_FALLBACK_DIR` to a larger filesystem if necessary;
+- lower `QAXON_RING_BUFFER_SIZE_MB` and/or `QAXON_SERVICE_MAX_MESSAGE_SIZE`;
+- only raise `QAXON_MAX_MESSAGE_SIZE` for topics that actually need huge
+  payloads; it no longer affects service rings.
+
+`rcl_interfaces` parameter services now use 64 KiB slots with a two-slot floor,
+and ordinary services use 32 KiB slots with a four-slot floor. Previously every
+parameter service could reserve about 4 MiB and every unknown service about
+16 MiB, which exhausted typical `/dev/shm` allocations during bringup.
+
+## Gateway and broker
+
+With the default `QAXON_GATEWAY=1`, sessions only touch shared memory. The
+daemon starts one `qaxon_broker` per host once a compatible peer appears, and
+the broker keeps one QUIC data connection per remote host. The daemon keeps its
+own QUIC connection for graph synchronization, so a host pair has one control
+connection and one data connection.
+
+Useful behavior to remember:
+
+- A local-only host never needs a broker.
+- Run the daemon at user login instead of paying the first-call startup cost:
+  install `share/rmw_qaxon/systemd/user/qaxon-daemon.service` under
+  `~/.config/systemd/user/`, put
+  `QAXON_DAEMON_PATH=/opt/ros/<distro>/lib/rmw_qaxon/qaxon_daemon` in
+  `~/.config/qaxon/daemon.env`, then `systemctl --user enable --now qaxon-daemon`.
+  The service is a convenience; session watchdogs still recover a daemon that
+  crashes outside systemd.
+- A crashed daemon is respawned by a session watchdog. The replacement reuses
+  the existing discovery segment, so live node registrations and topic/service
+  rings survive; a replacement broker reattaches those rings and peers update
+  the host's broker endpoint. Deleting the discovery segment while nodes are
+  live still requires restarting those nodes.
+- The broker attaches only to rings that a session already created; it never
+  creates or replaces a shared-memory segment.
+- `QAXON_BROKER_PORT=0` advertises an ephemeral port. For firewalled or NATed
+  deployments set a fixed port and allow it in both directions.
+- `QAXON_ADVERTISE_ADDRS` controls the addresses the broker advertises. The
+  daemon also learns the peer address from the HELLO source.
+- `QAXON_BROKER_PEERS` is only needed when daemon discovery cannot exchange
+  broker endpoints; `QAXON_DAEMON_PEERS` is usually sufficient.
+- The broker inherits `ROS_DOMAIN_ID`, `QAXON_SECURITY_MODE`,
+  `QAXON_QUIC_CIPHER`, `QAXON_QKD_KEY_MODE`, and the daemon's QKD profile.
 
 ## QKD variables
 
-A build made with `-DAXON_QKD_ROLE=1` or `2` installs the corresponding beta
+A build made with `-DQAXON_QKD_ROLE=1` or `2` installs the corresponding beta
 profile, so manual QKD variables are normally unnecessary for beta testing.
-Explicit values take precedence over the installed profile.
+Setting any of `QAXON_QKD_KME_BASE_URL`, `QAXON_QKD_LOCAL_SAE_ID`,
+`QAXON_QKD_CA_CERT`, `QAXON_QKD_CLIENT_CERT`, or `QAXON_QKD_CLIENT_KEY` disables
+profile lookup and selects the explicit configuration, which then requires the
+complete KME/SAE set.
 
-| Variable                       | Default          | Description                                                                                     |
-| ------------------------------ | ---------------- | ----------------------------------------------------------------------------------------------- |
-| `AXON_QKD_KME_BASE_URL`        | selected profile | Local KME URL ending at `/api/v1/keys`.                                                         |
-| `AXON_QKD_LOCAL_SAE_ID`        | selected profile | SAE identity represented by this host.                                                          |
-| `AXON_QKD_PEER_SAE_ID`         | discovered       | Remote SAE fallback for static-peer deployments.                                                |
-| `AXON_QKD_CA_CERT`             | selected profile | PEM CA certificate used to verify the KME.                                                      |
-| `AXON_QKD_CLIENT_CERT`         | selected profile | PEM client certificate for KME mutual TLS.                                                      |
-| `AXON_QKD_CLIENT_KEY`          | selected profile | Private key matching the KME client certificate.                                                |
-| `AXON_QKD_PROFILE_DIR`         | automatic        | Profile override; QAXON also checks `$HOME/.config/qaxon/qkd` and the ROS package installation. |
-| `AXON_QKD_REQUEST_TIMEOUT_MS`  | `3000`           | KME HTTPS timeout, clamped to 100-60000 ms.                                                     |
-| `AXON_QKD_ALLOW_INSECURE_HTTP` | `false`          | Allows HTTP only for isolated local tests.                                                      |
+| Variable | Default | Description |
+| --- | --- | --- |
+| `QAXON_QKD_KME_BASE_URL` | selected profile | Local KME URL ending at `/api/v1/keys`. |
+| `QAXON_QKD_LOCAL_SAE_ID` | selected profile | SAE identity represented by this host. |
+| `QAXON_QKD_PEER_SAE_ID` | discovered | Remote SAE fallback for static-peer deployments. |
+| `QAXON_QKD_CA_CERT` | selected profile | PEM CA certificate used to verify the KME. |
+| `QAXON_QKD_CLIENT_CERT` | selected profile | PEM client certificate for KME mutual TLS. |
+| `QAXON_QKD_CLIENT_KEY` | selected profile | Private key matching the KME client certificate. |
+| `QAXON_QKD_PROFILE_DIR` | automatic | Restricts profile lookup to this directory; Qaxon otherwise checks `$HOME/.config/qaxon/qkd`, the ROS package installation, and the daemon executable's prefix. |
+| `QAXON_QKD_KEY_MODE` | `messages10` | `session` uses the daemon-pair key for QUIC only; `messages10` also applies the per-message AEAD envelope and rotates the KME key every 10 outgoing messages. All hosts must agree. |
+| `QAXON_QKD_REQUEST_TIMEOUT_MS` | `3000` | KME HTTPS timeout, clamped to 100-60000 ms. |
+| `QAXON_QKD_MAX_IN_FLIGHT` | `4` | Maximum concurrent KME requests per process, clamped to 1-32. Set to `1` for low-rate simulators. |
+| `QAXON_QKD_ALLOW_INSECURE_HTTP` | `false` | Allows HTTP only for isolated local tests. `https` normally requires the CA, client certificate, and client key. |
 
 See [`QKD.md`](QKD.md) for deployment and [`CRYPTOGRAPHY.md`](CRYPTOGRAPHY.md)
 for the trust boundaries.
 
+## Advanced and test overrides
+
+These are intended for isolated tests and diagnostics. Changing them without
+matching every communicating host isolates that host.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `QAXON_DAEMON_SHM` | `/qaxon_daemon` | Discovery SHM object name. |
+| `QAXON_BROKER_HOSTS_SHM` | `/qaxon_broker_hosts` | Broker host-record SHM object name. |
+| `QAXON_BROKER_WAKE_SHM` | `/qaxon_broker_wake` | Broker futex wake-word SHM object name. |
+| `QAXON_BROKER_DEBUG` | `0` | Set to `1` for broker relay, peer, injection, and per-second send diagnostics on stderr. |
+| `QAXON_BROKER_DEBUG_TOPIC` | — | Decimal topic hash to probe in the per-second broker diagnostics; only used with `QAXON_BROKER_DEBUG=1`. |
+
+The daemon rejects the obsolete `QAXON_SECURITY_PROFILE`, `QAXON_ENCRYPTION_MODE`,
+and `QAXON_ENCRYPTION_KEY` variables at startup instead of silently ignoring
+them.
+
 ## Access-control example
 
 ```bash
-export AXON_ACL_PUBLISH="/robot1/*,/diagnostics"
-export AXON_ACL_SUBSCRIBE="/robot1/*"
+export QAXON_ACL_PUBLISH="/robot1/*,/diagnostics"
+export QAXON_ACL_SUBSCRIBE="/robot1/*"
 ```
+
+ACL globs match the ROS topic name, with a hex topic-hash fallback for topics
+whose names are not yet registered. Only allow rules exist; there is no deny
+list.
 
 ## Bundled rustls fork
 
-QAXON vendors the pinned `rustls-qaxon` fork under
-`third_party/rustls-qaxon/rustls`. A normal QAXON clone includes it; no second
+Qaxon vendors the pinned `qaxon-rustls` fork under
+`third_party/qaxon-rustls/rustls`. A normal Qaxon clone includes it; no second
 clone, SSH key, or `CARGO_NET_GIT_FETCH_WITH_CLI` setting is required. The
 exact fork revision and update procedure are documented in
 [`THIRD_PARTY_RUSTLS.md`](THIRD_PARTY_RUSTLS.md).
@@ -81,5 +301,14 @@ container communicates with another physical computer:
 docker run -it --rm --network host --shm-size=1g rmw_qaxon:humble
 ```
 
-When bridge/NAT networking is required, publish the daemon and QUIC ports and
-set `AXON_ADVERTISE_ADDRS` to an address reachable by the peer.
+When bridge/NAT networking is required, publish the daemon ports (UDP `7402`
+and `7403` by default) and the broker's UDP port, then set
+`QAXON_ADVERTISE_ADDRS` to an address reachable by the peer. Either use host
+networking or set a fixed `QAXON_BROKER_PORT` so the broker port can be
+forwarded; an ephemeral broker port cannot be published reliably.
+
+## Benchmark harness
+
+`benchmarks/` under the repository root contains a two-container harness that
+compares Qaxon's non-shared-memory path against `rmw_cyclonedds_cpp`. See
+[`../benchmarks/README.md`](../benchmarks/README.md).

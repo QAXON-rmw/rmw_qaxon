@@ -1,31 +1,109 @@
 # QAXON validation
 
-This document lists checks for the QAXON middleware itself. External robotics
+This document lists checks for the Qaxon middleware itself. External robotics
 applications, simulators, and private experiment logs are intentionally kept
 out of this repository.
 
 ## Automated baseline
 
 - Rust formatting, strict Clippy, and rustdoc pass with the pinned lockfile.
-- `cargo test --locked --all-targets` passes the QAXON unit and integration
-  suites; one timing-sensitive cross-session test remains explicitly ignored
-  unless an isolated live daemon is provided.
+- The Rust unit and deterministic integration suites pass. The CI integration
+  set covers SHM, daemon discovery, daemon-restart registration recovery,
+  session APIs, external-PSK QKD, QUIC transport, stall recovery, and the
+  broker link/bridge/gateway/integration/lifecycle/registry paths.
+- One timing-sensitive cross-session test remains explicitly ignored unless an
+  isolated live daemon is provided.
+- The broker lifecycle suite exercises daemon spawn, crash respawn, idle reap,
+  and shutdown of `qaxon_broker`; it uses private SHM names and a private daemon
+  multicast port so it does not depend on a clean host.
 - The ROS 2 functional script covers pub/sub, an AddTwoInts service call, and
-  graph introspection through `rmw_qaxon`.
+  graph introspection through `rmw_qaxon`. With
+  `QAXON_TWO_HOST_FUNCTIONAL=1` it also runs an isolated two-host pass through
+  `qaxon_broker`; that pass needs `unshare`/`nsenter` and fails closed when the
+  namespaces cannot be created.
 - The QKD QUIC integration test exercises the external-PSK handshake and
   rejects missing or mismatched key material.
-- The Docker image builds with the bundled `rustls-qaxon` subtree and does not
+- The broker link suite includes a real 1 MiB striped-QUIC reassembly test,
+  and the `rcl_loaned` cell asserts 500/500 valid typed publisher loans on every
+  QAXON transport. Subscription take-loans are implemented but not exercised by
+  the current loaned-cell workload.
+- On-new callbacks are validated with `topic_bench --role cb_sub
+  --callback-take`: 400/400 published samples were taken through subscription
+  callbacks with no executor spin. `service_bench --role client --callback`
+  reported 201 callbacks for 200 measured calls (the extra is its warmup).
+  `topic_bench --role sub_two` delivered 400/400 to each of two subscriptions
+  on one topic in one process, exercising per-subscription reader tokens.
+  `topic_bench --role qos_event` fires the offered-deadline-missed callback
+  through `rmw_event_set_callback`.
+- mDNS discovery is validated with two isolated containers on a bridge
+  network and empty `QAXON_DAEMON_PEERS`: each daemon logs the other's
+  `_qaxon._udp.local.` address and completes the HELLO exchange.
+- The Jazzy image builds with the dynamic-message take and serialization
+  support paths. Humble does not expose those RMW APIs.
+- The separate QUIC bulk link is exercised by the 1 MiB Wi-Fi cell on all
+  five QAXON transports: **20/20 at ~459 ms**, versus 0-10% and multi-second
+  stalls before. The 30 Hz camera and daemon-restart checks keep high-rate
+  frames on control: 1782/1800 and 1776/1800 on QUIC, 1796/1800 and
+  1789/1800 on TLS/TCP over 60 s. On TCP control links, small pub/sub frames
+  also use the bulk link: the 64 B best-effort Wi-Fi cells moved from 92-95%
+  at 11.3-11.5 ms p50 to 97-98% at 8.6-9.1 ms, and reliable delivery stayed
+  at 100% at 8.6-9.6 ms.
+- A reliable 1 MiB camera topic with a stalled subscriber keeps the publisher
+  at 30 Hz (600 samples in 20 s) because frame-sized payloads on a short
+  KEEP_LAST stream are latest-wins; before that rule the publisher was
+  throttled to ~10 Hz (207 samples). Reliable non-stream topics keep the
+  bounded wait at every size. The 64 B reliable Wi-Fi cells remain at 100%.
+- TCP 1 MiB keeps the wired path at 1.0-1.5 ms p50 (TLS/plain and both session
+  variants) and remains 30/30 at ~459 ms on the Wi-Fi and CPU+Wi-Fi profiles;
+  the `net` profile stays at ~183 ms. The RTT gate uses
+  `QAXON_TCP_BULK_RTT_MS` (default 10 ms).
+- The QAXON-only communication matrix (five transports x fourteen scenarios x
+  five stress profiles) is rerun after transport or wait-set changes. The
+  eventfd-hub fix moved the unshaped 8-client service p50 from 0.78-0.91 ms to
+  0.31 ms on every QAXON transport; reliable 64 B Wi-Fi topic delivery moved from
+  89-96% to 100% after consumer-watermark backpressure; the 16-container
+  fanout/mesh suites and the camera resilience suite remain separate checks.
+- The fanout and mesh harnesses warm discovery for five seconds before the
+  measured stream, matching the communication matrix's publisher
+  `--start-delay`. With the warmup, all five QAXON transports deliver
+  99.9-100% on fanout and 99.8-99.9% on the heterogeneous mesh. The mesh
+  workload additionally waits for both its upstream publisher and downstream
+  subscriber to appear before starting. Without these guards, the cold-start
+  run loses the samples published before the first broker connects, and a
+  simultaneous 16-way join can leave a host whose subscription was not yet in
+  the remote graph snapshot with no inbound traffic; those are startup
+  conditions, not steady-state loss.
+
+
+- The Docker image builds with the bundled `qaxon-rustls` subtree and does not
   require an SSH agent or a second repository.
 
 ## Scope and limitations
 
 - Same-host ROS traffic uses POSIX shared memory and does not exercise remote
-  QUIC or KME message-key delivery.
+  QUIC, the broker, or KME message-key delivery.
+- In the default gateway mode, cross-host traffic goes through `qaxon_broker`.
+  A local talker/listener therefore proves only the SHM path; use two hosts or
+  two isolated IPC/mount/network namespaces to validate the broker.
 - QKD tests use the ETSI QKD 014 API and simulator credentials; they do not
   represent a physical QKD link.
+- The QKD soak suites (`qkd_soak`, `qkd_cross_process_soak`) are manual stress
+  runs, not part of the CI baseline.
 - Two-host QKD, Docker networking, and other ROS distributions require the
   procedures in [`MANUAL_SECURITY_VALIDATION.md`](MANUAL_SECURITY_VALIDATION.md)
   and should be reported with their exact environment.
+
+## Performance comparison
+
+The `benchmarks/` harness runs Qaxon, CycloneDDS, and Fast DDS in two IPC-isolated
+containers with static discovery peers; cross-container runs therefore exercise
+Qaxon's broker/QUIC path and the DDS UDP paths rather than shared memory. The
+latest generated report is
+[`benchmarks/results/report.md`](../benchmarks/results/report.md). The focused
+2026-11-20 rerun shows Qaxon winning cross-host reliable 64 B p50 against both
+DDS RMWs, matching both at 16 kHz lossless 64 KiB throughput, and remaining
+behind Fast DDS on best-effort small messages and 1 MiB p50. Transport changes
+that affect the hot path should be accompanied by a cross-placement run.
 
 ## Reproduce the core checks
 
@@ -33,12 +111,44 @@ out of this repository.
 cargo fmt --manifest-path qaxon_core/Cargo.toml -- --check
 cargo clippy --locked --manifest-path qaxon_core/Cargo.toml \
   --all-targets --all-features -- -D warnings
-cargo test --locked --manifest-path qaxon_core/Cargo.toml --all-targets
+cargo test --locked --manifest-path qaxon_core/Cargo.toml --lib --bins
 
+cargo test --locked --manifest-path qaxon_core/Cargo.toml \
+  --test cross_process_shm \
+  --test daemon_integration \
+  --test remote_integration \
+  --test qkd_quic_psk
+
+cargo test --locked --manifest-path qaxon_core/Cargo.toml \
+  --test quic_integration \
+  --test topic_stall_recovery \
+  --test broker_link \
+  --test broker_bridge \
+  --test broker_gateway \
+  --test broker_integration \
+  --test broker_lifecycle \
+  --test broker_registry
+
+RUSTDOCFLAGS="-D warnings" cargo doc --locked \
+  --manifest-path qaxon_core/Cargo.toml --no-deps
+```
+
+`cargo test --locked --all-targets` additionally runs the manual QKD soak
+suites, so it is not the CI baseline.
+
+Run the ROS functional test after building:
+
+```bash
 source /opt/ros/humble/setup.bash
 colcon build --packages-select rmw_qaxon
 source install/setup.bash
 .github/scripts/functional_test.sh
+```
+
+Add the isolated cross-host broker pass:
+
+```bash
+QAXON_TWO_HOST_FUNCTIONAL=1 .github/scripts/functional_test.sh
 ```
 
 Build the portable image with:

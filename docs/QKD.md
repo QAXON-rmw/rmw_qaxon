@@ -9,6 +9,12 @@ seals every remote ROS message in an AEAD envelope and rotates its KME key after
 10 outgoing messages. QKD bytes are never sent on the wire and are not used as
 a one-time pad.
 
+In the default gateway mode (`QAXON_GATEWAY=1`), the daemon establishes the
+bootstrap key and `qaxon_broker` applies the `messages10` envelope for cross-host
+data. In legacy `QAXON_GATEWAY=0` mode each session applies its own envelope.
+Both variants share the same `/qaxon_qkd_keys` store and the same KME/SAE
+configuration.
+
 ## Beta build for two hosts
 
 The repository includes the two QuKayDee identities used by the beta test, but
@@ -26,44 +32,46 @@ For a two-machine QKD beta test, compile the first host with:
 
 ```bash
 colcon build --packages-select rmw_qaxon \
-  --cmake-args -DAXON_QKD_ROLE=1
+  --cmake-args -DQAXON_QKD_ROLE=1
 ```
 
 Compile the second host with:
 
 ```bash
 colcon build --packages-select rmw_qaxon \
-  --cmake-args -DAXON_QKD_ROLE=2
+  --cmake-args -DQAXON_QKD_ROLE=2
 ```
 
 After sourcing each workspace, select QKD with:
 
 ```bash
 export RMW_IMPLEMENTATION=rmw_qaxon
-export AXON_SECURITY_MODE=qkd
-export AXON_QKD_KEY_MODE=messages10
+export QAXON_SECURITY_MODE=qkd
+export QAXON_QKD_KEY_MODE=messages10
 ```
 
 Or select the standard mode with:
 
 ```bash
 export RMW_IMPLEMENTATION=rmw_qaxon
-export AXON_SECURITY_MODE=classic
+export QAXON_SECURITY_MODE=classic
 ```
 
 Changing mode requires restarting the QAXON nodes and daemon. All communicating
-hosts must use the same mode, QKD key strategy, and traffic cipher.
+hosts must use the same mode, QKD key strategy, traffic cipher, and gateway
+version. There is no negotiation for the key strategy: a `messages10` sender
+wraps frames that a `session` receiver does not unwrap.
 
 On one ordinary host, all ROS processes share one QAXON daemon and local topic
 traffic uses the shared-memory ring. That path has no peer SAE and therefore
-does not consume a QKD message key. The QKD role (`AXON_QKD_ROLE=1` or `2`)
-identifies the SAE/KME profile used by a daemon when it talks to a _different_
+does not consume a QKD message key. The QKD role (`QAXON_QKD_ROLE=1` or `2`)
+identifies the SAE/KME profile used by a daemon when it talks to a *different*
 daemon. To exercise both roles on one physical machine, run two isolated
 containers/IPC namespaces (or two separate hosts) with one profile in each;
 two daemons cannot share the same QKD store.
 
 The selected build profile is installed under `share/rmw_qaxon/qkd`. QAXON
-discovers it from the sourced ROS/colcon prefix or from `AXON_DAEMON_PATH`;
+discovers it from the sourced ROS/colcon prefix or from `QAXON_DAEMON_PATH`;
 the daemon can also resolve it relative to its installed executable. No KME
 URL, SAE ID, or certificate-path variable is needed at runtime. The profiles
 are intentionally limited to `sae-1`/`kme-1` and `sae-2`/`kme-2` on the
@@ -77,27 +85,36 @@ whose authentication claim assumes an SAE private key known only to one host.
 
 Each host needs an ETSI GS QKD 014 KME endpoint, one SAE identity, the KME CA
 certificate, its SAE certificate and private key, and a key stream shared with
-the peer SAE. Explicit configuration overrides the bundled beta profile:
+the peer SAE. Setting any of the explicit KME/SAE variables below disables
+profile lookup and selects the complete explicit configuration:
 
 ```bash
-export AXON_SECURITY_MODE=qkd
-export AXON_QKD_KME_BASE_URL="https://kme-1.example/api/v1/keys"
-export AXON_QKD_LOCAL_SAE_ID="sae-1"
-export AXON_QKD_CA_CERT="$HOME/.config/qaxon/qkd/server-ca.crt"
-export AXON_QKD_CLIENT_CERT="$HOME/.config/qaxon/qkd/sae-1.crt"
-export AXON_QKD_CLIENT_KEY="$HOME/.config/qaxon/qkd/sae-1.key"
+export QAXON_SECURITY_MODE=qkd
+export QAXON_QKD_KME_BASE_URL="https://kme-1.example/api/v1/keys"
+export QAXON_QKD_LOCAL_SAE_ID="sae-1"
+export QAXON_QKD_CA_CERT="$HOME/.config/qaxon/qkd/server-ca.crt"
+export QAXON_QKD_CLIENT_CERT="$HOME/.config/qaxon/qkd/sae-1.crt"
+export QAXON_QKD_CLIENT_KEY="$HOME/.config/qaxon/qkd/sae-1.key"
 ```
 
-`AXON_QKD_MAX_IN_FLIGHT` limits simultaneous KME requests per process (default
+`QAXON_QKD_MAX_IN_FLIGHT` limits simultaneous KME requests per process (default
 `4`, range `1..32`). Set it to `1` for low-rate API simulators. Message-key
 rotation in `messages10` is fixed at 10 outgoing messages and is not
-configurable. Every message receives a fresh random AES-GCM nonce. Select one
-of the only two supported strategies with `AXON_QKD_KEY_MODE=session|messages10`;
-the default is `messages10`.
+configurable. Every message receives a fresh random nonce and uses the AEAD
+selected by `QAXON_QUIC_CIPHER` (ChaCha20-Poly1305 by default). Select one of the
+only two supported strategies with `QAXON_QKD_KEY_MODE=session|messages10`; the
+default is `messages10`.
 
-Alternatively, `AXON_QKD_PROFILE_DIR` may point to a directory containing
-`profile`, the KME CA, and the matching SAE certificate and key. Explicit
-`AXON_QKD_*` KME/SAE variables take precedence over every profile.
+Alternatively, `QAXON_QKD_PROFILE_DIR` may point to a directory containing
+`profile`, the KME CA, and the matching SAE certificate and key. Setting
+`QAXON_QKD_PROFILE_DIR` restricts lookup to that directory; if any explicit
+`QAXON_QKD_KME_BASE_URL`, `QAXON_QKD_LOCAL_SAE_ID`, or certificate/key variable is
+also set, the explicit configuration wins.
+
+For gateway-mode firewalls, allow the daemon control ports (UDP `7402`/`7403`)
+and the broker's UDP port. The broker uses an ephemeral port by default, so set
+`QAXON_BROKER_PORT` to a fixed value and forward/allow it on both hosts when the
+network is not flat.
 
 ## Establishment flow
 
@@ -151,8 +168,8 @@ X25519+ML-KEM-768.
 HTTP is accepted only when explicitly enabled:
 
 ```bash
-export AXON_QKD_ALLOW_INSECURE_HTTP=1
-export AXON_QKD_KME_BASE_URL="http://127.0.0.1:8080/api/v1/keys"
+export QAXON_QKD_ALLOW_INSECURE_HTTP=1
+export QAXON_QKD_KME_BASE_URL="http://127.0.0.1:8080/api/v1/keys"
 ```
 
 Use this solely for isolated automated tests. It does not represent a secure or

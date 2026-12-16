@@ -2,35 +2,48 @@
 
 ## Security model
 
-QAXON protects remote ROS 2 traffic inside QUIC. QKD supports either one KME
-bootstrap key per QUIC session or an additional application envelope whose KME
-key rotates every 10 outgoing messages. Local
-shared-memory traffic does not enter QUIC and is protected by the local Unix
-account and SHM permissions.
+QAXON protects remote ROS 2 traffic inside QUIC. In the default gateway mode,
+`qaxon_broker` owns the data connection to each remote host; in legacy
+`QAXON_GATEWAY=0` mode each ROS process owns its own connection. QKD supports
+either one KME bootstrap key per daemon pair or an additional application
+envelope whose KME key rotates every 10 outgoing messages. Local shared-memory
+traffic does not enter QUIC and is protected by the local Unix account and SHM
+permissions. When a ring or the discovery registry overflows to the file-backed
+fallback, the backing files are mode `0600` inside a mode `0700` per-user
+directory, but the contents are not encrypted at rest.
 
 QAXON supports exactly two key-establishment modes:
 
-| Mode      | TLS 1.3 key establishment                                   | Fallback |
-| --------- | ----------------------------------------------------------- | -------- |
-| `classic` | Hybrid X25519 + ML-KEM-768                                  | None     |
-| `qkd`     | ETSI QKD 014 key imported as an external PSK using `psk_ke` | None     |
+| Mode | TLS 1.3 key establishment | Fallback |
+| --- | --- | --- |
+| `classic` | Hybrid X25519 + ML-KEM-768 | None |
+| `qkd` | ETSI QKD 014 key imported as an external PSK using `psk_ke` | None |
 
 Both modes use normal QUIC 1-RTT packet protection. Select the traffic cipher
-with `AXON_QUIC_CIPHER=chacha20|aes256`. ChaCha20-Poly1305 is the default.
-AES-128-GCM is not offered as a TLS traffic suite.
+with `QAXON_QUIC_CIPHER=chacha20|aes256`. ChaCha20-Poly1305 is the default.
+The same setting selects the AEAD used by the QKD `messages10` application
+envelope. AES-128-GCM is not offered as a TLS traffic suite.
 
 The per-message QKD envelope applies only to remote QUIC traffic. Nodes on the
 same host use the shared-memory ring, so no QKD key is needed for that local
 path. A single-host test therefore validates QKD startup/profile handling but
 not the remote KME message-key exchange unless two isolated daemons are used.
 
+In gateway mode the broker, not the ROS process, applies the per-message
+envelope. This makes `messages10` protection host-level for cross-host traffic:
+one envelope covers a topic frame sent to all matching processes on the peer
+host, and the receiver's broker opens it once before injecting the payload into
+the local ring. In legacy per-process mode each session applies its own
+envelope. Both variants reuse the same daemon-pair bootstrap key and the same
+`/qaxon_qkd_keys` store.
+
 Key establishment, traffic encryption, and peer authentication are different
 properties:
 
-| Mode      | Key establishment                          | Traffic protection | Peer identity                                                                                        |
-| --------- | ------------------------------------------ | ------------------ | ---------------------------------------------------------------------------------------------------- |
-| `classic` | Hybrid X25519+ML-KEM-768                   | QUIC AEAD          | Not authenticated: the ephemeral self-signed certificate is accepted without a configured trust root |
-| `qkd`     | External PSK obtained through the KME flow | QUIC AEAD          | TLS binder authenticates possession of the same QKD-derived PSK                                      |
+| Mode | Key establishment | Traffic protection | Peer identity |
+| --- | --- | --- | --- |
+| `classic` | Hybrid X25519+ML-KEM-768 | QUIC AEAD | Not authenticated: the ephemeral self-signed certificate is accepted without a configured trust root |
+| `qkd` | External PSK obtained through the KME flow | QUIC AEAD | TLS binder authenticates possession of the same QKD-derived PSK |
 
 Consequently, `classic` supports a post-quantum confidentiality claim against
 passive capture under the ML-KEM assumptions, but not an authenticated-channel
@@ -45,8 +58,8 @@ be replaced by AES-256 or ChaCha20.
 ## Classic mode
 
 ```bash
-export AXON_SECURITY_MODE=classic
-export AXON_QUIC_CIPHER=chacha20
+export QAXON_SECURITY_MODE=classic
+export QAXON_QUIC_CIPHER=chacha20
 ```
 
 The rustls provider contains one key-exchange group:
@@ -68,19 +81,21 @@ establish separate encrypted sessions with each side.
 ## QKD mode
 
 ```bash
-export AXON_SECURITY_MODE=qkd
-export AXON_QUIC_CIPHER=chacha20
-export AXON_QKD_KEY_MODE=messages10  # or session
+export QAXON_SECURITY_MODE=qkd
+export QAXON_QUIC_CIPHER=chacha20
+export QAXON_QKD_KEY_MODE=messages10  # or session
 ```
 
 For the bundled two-host QuKayDee beta test, compile one workspace with
-`-DAXON_QKD_ROLE=1` and the other with `-DAXON_QKD_ROLE=2`. A normal build
+`-DQAXON_QKD_ROLE=1` and the other with `-DQAXON_QKD_ROLE=2`. A normal build
 selects neither SAE. See [`QKD.md`](QKD.md) for the exact `colcon` commands.
 
-The daemon obtains a 256-bit key from its KME. The peer obtains the matching
-key by its public `key_ID`. QAXON applies HKDF-SHA256 with the domain label
-`QAXON-QKD-TLS13-EXTERNAL-PSK-v1`, then gives the derived value and a namespaced
-identity to TLS 1.3.
+For the QUIC bootstrap, the daemon obtains a 256-bit key from its KME. The peer
+obtains the matching key by its public `key_ID`. QAXON applies HKDF-SHA256 with
+the domain label `QAXON-QKD-TLS13-EXTERNAL-PSK-v1`, then gives the derived value
+and a namespaced identity to TLS 1.3. In `messages10` mode, the broker (gateway
+mode) or each session (legacy mode) obtains additional KME keys for the
+application envelope; those keys are separate from the bootstrap key.
 
 The QKD TLS provider has an empty key-exchange group list. The client sends
 `psk_ke`, no `supported_groups`, and no `key_share`. The server selects the
@@ -94,11 +109,12 @@ the raw KME keys are never sent between QAXON peers. A spoofed announcement or
 ACK can cause retries, but it cannot create the TLS binder without the key.
 
 QKD mode intentionally uses TLS 1.3 `psk_ke`, so it has no independent
-Diffie-Hellman forward secrecy. Its security depends on the QKD session key
-remaining secret and being erased after the daemon session. Compromise of that
-key can expose captured traffic from the same session. Classic mode retains
-hybrid ephemeral key establishment through X25519+ML-KEM-768, but currently
-lacks peer-identity authentication.
+Diffie-Hellman forward secrecy. Gateway mode does not change this: the broker
+uses the same daemon-pair key as the daemon control connection. Its security
+depends on the QKD session key remaining secret and being erased after the
+daemon session. Compromise of that key can expose captured traffic from the
+same session. Classic mode retains hybrid ephemeral key establishment through
+X25519+ML-KEM-768, but currently lacks peer-identity authentication.
 
 The bundled QuKayDee credentials favor rapid simulator deployment. Because
 they are distributed as test fixtures, they do not provide production-grade
@@ -106,12 +122,15 @@ exclusive SAE identity; replace them before making that authentication claim.
 
 ## QKD message envelope
 
-The `messages10` strategy uses a small `AXQKD001` envelope around each remote topic, service, and
-action payload. It contains the wire context, a random nonce, sender SAE, and
-KME `key_ID`, followed by AES-256-GCM ciphertext. The receiver obtains the
-matching key from its KME and rejects context mismatches, authentication
-failures, and malformed envelopes. QUIC remains the authenticated transport
-and protects the envelope in transit; classic mode does not add this envelope.
+The `messages10` strategy uses a small `AXQKD001` envelope around each remote
+topic, service, and action payload. It contains the wire context, a random
+nonce, sender SAE, and KME `key_ID`, followed by AEAD ciphertext. The AEAD
+algorithm follows `QAXON_QUIC_CIPHER`: AES-256-GCM or ChaCha20-Poly1305. The
+associated data binds the message kind, topic hash, ROS domain, sender SAE, and
+key ID, so a frame cannot be replayed into another domain or topic context. The
+receiver obtains the matching key from its KME and rejects context mismatches,
+authentication failures, and malformed envelopes. QUIC remains the transport
+that protects the envelope in transit; classic mode does not add this envelope.
 Each KME key protects exactly 10 outgoing messages and each message uses an
 independent random nonce.
 
@@ -119,10 +138,10 @@ independent random nonce.
 
 Startup rejects:
 
-- any `AXON_SECURITY_MODE` other than `classic` or `qkd`;
-- any `AXON_QUIC_CIPHER` other than `chacha20` or `aes256`;
-- obsolete `AXON_SECURITY_PROFILE`, `AXON_ENCRYPTION_MODE`, or
-  `AXON_ENCRYPTION_KEY` variables;
+- any `QAXON_SECURITY_MODE` other than `classic` or `qkd`;
+- any `QAXON_QUIC_CIPHER` other than `chacha20` or `aes256`;
+- obsolete `QAXON_SECURITY_PROFILE`, `QAXON_ENCRYPTION_MODE`, or
+  `QAXON_ENCRYPTION_KEY` variables;
 - QKD mode without a complete KME/SAE configuration.
 
 Connection setup rejects:
@@ -139,7 +158,7 @@ protection against an active man-in-the-middle.
 ## rustls patch
 
 rustls 0.23.40 does not expose TLS 1.3 external PSKs through its public API.
-QAXON therefore vendors the `rustls-qaxon` fork, based on the official
+QAXON therefore vendors the `qaxon-rustls` fork, based on the official
 `v/0.23.40` tag and pinned to an immutable upstream commit. The fork adds a
 narrow API:
 
@@ -150,7 +169,7 @@ narrow API:
 
 The rest of TLS record and QUIC packet protection remains rustls/quinn code.
 The fork must be rebased and audited whenever the pinned rustls version changes.
-Its source is included under `third_party/rustls-qaxon`, so build and CI
+Its source is included under `third_party/qaxon-rustls`, so build and CI
 machines do not need access to a second repository.
 
 ## Test coverage
@@ -160,5 +179,8 @@ machines do not need access to a second repository.
   list, both allowed 256-bit traffic suites, and shutdown behavior.
 - `qkd_quic_psk` performs real QUIC round trips with an external QKD PSK using
   both traffic ciphers, and rejects missing or mismatched key material.
+- Broker HELLO/link tests reject mismatched security modes, ciphers, gateway
+  versions, and domains before relaying a sample; the broker
+  gateway/integration suites cover the ring-to-ring path.
 - Existing QUIC, service, daemon, SHM, graph, and ROS end-to-end suites validate
   the surrounding transport behavior.
