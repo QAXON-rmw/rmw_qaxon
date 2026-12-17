@@ -5,8 +5,9 @@ use std::time::Duration;
 use quinn::SendStream;
 
 use crate::daemon::discovery_shm::{
-    futex_wake, MatchEntry, NodeTableEntry, ShmDiscovery, TopicEntry, MAX_MATCHES,
-    MAX_NODE_NAME_LEN, MAX_NODE_NS_LEN, MAX_QUIC_ADDRS, MAX_TOPIC_NAME_LEN, MAX_TOPIC_TYPE_LEN,
+    futex_wake, node_published_topics, node_subscribed_topics, MatchEntry, NodeTableEntry,
+    ShmDiscovery, TopicEntry, MAX_MATCHES, MAX_NODE_NAME_LEN, MAX_NODE_NS_LEN, MAX_QUIC_ADDRS,
+    MAX_TOPICS_PER_NODE, MAX_TOPIC_NAME_LEN, MAX_TOPIC_TYPE_LEN,
 };
 
 pub const PEER_HEARTBEAT_MS: u64 = 10000;
@@ -78,143 +79,83 @@ impl PeerConnection {
     }
 }
 
+fn topic_entry_to_peer_info(
+    t: &TopicEntry,
+    default_node_name: &str,
+    default_node_namespace: &str,
+) -> PeerTopicInfo {
+    let name_end = t
+        .topic_name
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(MAX_TOPIC_NAME_LEN);
+    let type_end = t
+        .topic_type
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(MAX_TOPIC_TYPE_LEN);
+    let name = std::str::from_utf8(&t.topic_name[..name_end])
+        .unwrap_or("")
+        .to_string();
+    let topic_type = std::str::from_utf8(&t.topic_type[..type_end])
+        .unwrap_or("")
+        .to_string();
+    let node_name_end = t
+        .node_name
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(MAX_NODE_NAME_LEN);
+    let topic_node_name =
+        std::str::from_utf8(&t.node_name[..node_name_end]).unwrap_or(default_node_name);
+    let node_ns_end = t
+        .node_namespace
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(MAX_NODE_NS_LEN);
+    let topic_node_namespace =
+        std::str::from_utf8(&t.node_namespace[..node_ns_end]).unwrap_or(default_node_namespace);
+    PeerTopicInfo {
+        hash: t.hash,
+        type_hash: t.type_hash,
+        qos_reliability: t.qos_reliability,
+        qos_durability: t.qos_durability,
+        qos_history_kind: t.qos_history_kind,
+        qos_history_depth: t.qos_history_depth,
+        qos_deadline_sec: t.qos_deadline_sec,
+        qos_deadline_nsec: t.qos_deadline_nsec,
+        qos_lifespan_sec: t.qos_lifespan_sec,
+        qos_lifespan_nsec: t.qos_lifespan_nsec,
+        qos_liveliness: t.qos_liveliness,
+        qos_liveliness_lease_sec: t.qos_liveliness_lease_sec,
+        qos_liveliness_lease_nsec: t.qos_liveliness_lease_nsec,
+        name,
+        topic_type,
+        node_name: if topic_node_name.is_empty() {
+            default_node_name.to_string()
+        } else {
+            topic_node_name.to_string()
+        },
+        node_namespace: if topic_node_namespace.is_empty() {
+            default_node_namespace.to_string()
+        } else {
+            topic_node_namespace.to_string()
+        },
+    }
+}
+
 /// Build a NodeInfo from a NodeTableEntry for sync transmission
 pub fn node_entry_to_info(
     entry: &NodeTableEntry,
     node_name: &str,
     node_namespace: &str,
 ) -> PeerNodeInfo {
-    use crate::daemon::discovery_shm::{
-        MAX_NODE_NAME_LEN, MAX_NODE_NS_LEN, MAX_TOPIC_NAME_LEN, MAX_TOPIC_TYPE_LEN,
-    };
-
-    let published_topics: Vec<PeerTopicInfo> = entry.published_topics[..entry.pub_count as usize]
+    let published_topics: Vec<PeerTopicInfo> = entry.published_topics[..entry.inline_pub_count()]
         .iter()
-        .map(|t| {
-            let name_end = t
-                .topic_name
-                .iter()
-                .position(|&b| b == 0)
-                .unwrap_or(MAX_TOPIC_NAME_LEN);
-            let type_end = t
-                .topic_type
-                .iter()
-                .position(|&b| b == 0)
-                .unwrap_or(MAX_TOPIC_TYPE_LEN);
-            let name = std::str::from_utf8(&t.topic_name[..name_end])
-                .unwrap_or("")
-                .to_string();
-            let topic_type = std::str::from_utf8(&t.topic_type[..type_end])
-                .unwrap_or("")
-                .to_string();
-            let node_name_end = t
-                .node_name
-                .iter()
-                .position(|&b| b == 0)
-                .unwrap_or(MAX_NODE_NAME_LEN);
-            let topic_node_name = std::str::from_utf8(&t.node_name[..node_name_end])
-                .unwrap_or(node_name)
-                .to_string();
-            let node_ns_end = t
-                .node_namespace
-                .iter()
-                .position(|&b| b == 0)
-                .unwrap_or(MAX_NODE_NS_LEN);
-            let topic_node_namespace = std::str::from_utf8(&t.node_namespace[..node_ns_end])
-                .unwrap_or(node_namespace)
-                .to_string();
-            PeerTopicInfo {
-                hash: t.hash,
-                type_hash: t.type_hash,
-                qos_reliability: t.qos_reliability,
-                qos_durability: t.qos_durability,
-                qos_history_kind: t.qos_history_kind,
-                qos_history_depth: t.qos_history_depth,
-                qos_deadline_sec: t.qos_deadline_sec,
-                qos_deadline_nsec: t.qos_deadline_nsec,
-                qos_lifespan_sec: t.qos_lifespan_sec,
-                qos_lifespan_nsec: t.qos_lifespan_nsec,
-                qos_liveliness: t.qos_liveliness,
-                qos_liveliness_lease_sec: t.qos_liveliness_lease_sec,
-                qos_liveliness_lease_nsec: t.qos_liveliness_lease_nsec,
-                name,
-                topic_type,
-                node_name: if topic_node_name.is_empty() {
-                    node_name.to_string()
-                } else {
-                    topic_node_name
-                },
-                node_namespace: if topic_node_namespace.is_empty() {
-                    node_namespace.to_string()
-                } else {
-                    topic_node_namespace
-                },
-            }
-        })
+        .map(|t| topic_entry_to_peer_info(t, node_name, node_namespace))
         .collect();
-    let subscribed_topics: Vec<PeerTopicInfo> = entry.subscribed_topics[..entry.sub_count as usize]
+    let subscribed_topics: Vec<PeerTopicInfo> = entry.subscribed_topics[..entry.inline_sub_count()]
         .iter()
-        .map(|t| {
-            let name_end = t
-                .topic_name
-                .iter()
-                .position(|&b| b == 0)
-                .unwrap_or(MAX_TOPIC_NAME_LEN);
-            let type_end = t
-                .topic_type
-                .iter()
-                .position(|&b| b == 0)
-                .unwrap_or(MAX_TOPIC_TYPE_LEN);
-            let name = std::str::from_utf8(&t.topic_name[..name_end])
-                .unwrap_or("")
-                .to_string();
-            let topic_type = std::str::from_utf8(&t.topic_type[..type_end])
-                .unwrap_or("")
-                .to_string();
-            let node_name_end = t
-                .node_name
-                .iter()
-                .position(|&b| b == 0)
-                .unwrap_or(MAX_NODE_NAME_LEN);
-            let topic_node_name = std::str::from_utf8(&t.node_name[..node_name_end])
-                .unwrap_or(node_name)
-                .to_string();
-            let node_ns_end = t
-                .node_namespace
-                .iter()
-                .position(|&b| b == 0)
-                .unwrap_or(MAX_NODE_NS_LEN);
-            let topic_node_namespace = std::str::from_utf8(&t.node_namespace[..node_ns_end])
-                .unwrap_or(node_namespace)
-                .to_string();
-            PeerTopicInfo {
-                hash: t.hash,
-                type_hash: t.type_hash,
-                qos_reliability: t.qos_reliability,
-                qos_durability: t.qos_durability,
-                qos_history_kind: t.qos_history_kind,
-                qos_history_depth: t.qos_history_depth,
-                qos_deadline_sec: t.qos_deadline_sec,
-                qos_deadline_nsec: t.qos_deadline_nsec,
-                qos_lifespan_sec: t.qos_lifespan_sec,
-                qos_lifespan_nsec: t.qos_lifespan_nsec,
-                qos_liveliness: t.qos_liveliness,
-                qos_liveliness_lease_sec: t.qos_liveliness_lease_sec,
-                qos_liveliness_lease_nsec: t.qos_liveliness_lease_nsec,
-                name,
-                topic_type,
-                node_name: if topic_node_name.is_empty() {
-                    node_name.to_string()
-                } else {
-                    topic_node_name
-                },
-                node_namespace: if topic_node_namespace.is_empty() {
-                    node_namespace.to_string()
-                } else {
-                    topic_node_namespace
-                },
-            }
-        })
+        .map(|t| topic_entry_to_peer_info(t, node_name, node_namespace))
         .collect();
     PeerNodeInfo {
         node_id: entry.node_id,
@@ -232,10 +173,14 @@ pub fn node_entry_to_info(
 /// Collect all active nodes for a given domain from the SHM node table
 pub fn collect_domain_nodes(shm: &ShmDiscovery, domain_id: u32) -> Vec<PeerNodeInfo> {
     use crate::daemon::discovery_shm::{is_process_alive, MAX_NODE_NAME_LEN, MAX_NODE_NS_LEN};
+    let table = shm.node_table();
     let mut nodes = Vec::new();
-    for entry in shm.node_table().iter() {
+    for (idx, entry) in table.iter().enumerate() {
         let state = entry.state.load(Ordering::Acquire);
         if state != 2 {
+            continue;
+        }
+        if entry.is_overflow() {
             continue;
         }
         if entry.domain_id != domain_id {
@@ -259,7 +204,23 @@ pub fn collect_domain_nodes(shm: &ShmDiscovery, domain_id: u32) -> Vec<PeerNodeI
             .unwrap_or(MAX_NODE_NS_LEN);
         let name = std::str::from_utf8(&entry.node_name[..name_end]).unwrap_or("");
         let ns = std::str::from_utf8(&entry.node_namespace[..ns_end]).unwrap_or("/");
-        nodes.push(node_entry_to_info(entry, name, ns));
+        let published_topics = node_published_topics(table, idx)
+            .map(|t| topic_entry_to_peer_info(t, name, ns))
+            .collect();
+        let subscribed_topics = node_subscribed_topics(table, idx)
+            .map(|t| topic_entry_to_peer_info(t, name, ns))
+            .collect();
+        nodes.push(PeerNodeInfo {
+            node_id: entry.node_id,
+            domain_id: entry.domain_id,
+            published_topics,
+            subscribed_topics,
+            quic_port: entry.quic_port,
+            quic_addrs: entry.quic_addrs[..(entry.quic_addr_count as usize).min(MAX_QUIC_ADDRS)]
+                .to_vec(),
+            node_name: name.to_string(),
+            node_namespace: ns.to_string(),
+        });
     }
     nodes
 }
@@ -613,6 +574,39 @@ pub fn peer_node_endpoints_match(entry: &NodeTableEntry, node: &PeerNodeInfo) ->
             .all(|(current, incoming)| *current == topic_info_to_entry(incoming))
 }
 
+/// Compare a tracked primary node (including any overflow topic slots) against
+/// an incoming sync snapshot.
+pub fn peer_node_endpoints_match_in_table(
+    node_table: &[NodeTableEntry],
+    primary: usize,
+    node: &PeerNodeInfo,
+) -> bool {
+    let Some(entry) = node_table.get(primary) else {
+        return false;
+    };
+    if entry.domain_id != node.domain_id
+        || entry.quic_port != node.quic_port
+        || (entry.quic_addr_count as usize) != node.quic_addrs.len().min(MAX_QUIC_ADDRS)
+        || entry.quic_addrs[..(entry.quic_addr_count as usize).min(entry.quic_addrs.len())]
+            != node.quic_addrs[..node.quic_addrs.len().min(MAX_QUIC_ADDRS)]
+    {
+        return false;
+    }
+    let pub_count = node_published_topics(node_table, primary).count();
+    if pub_count != node.published_topics.len()
+        || !node_published_topics(node_table, primary)
+            .zip(node.published_topics.iter())
+            .all(|(current, incoming)| *current == topic_info_to_entry(incoming))
+    {
+        return false;
+    }
+    let sub_count = node_subscribed_topics(node_table, primary).count();
+    sub_count == node.subscribed_topics.len()
+        && node_subscribed_topics(node_table, primary)
+            .zip(node.subscribed_topics.iter())
+            .all(|(current, incoming)| *current == topic_info_to_entry(incoming))
+}
+
 fn clear_node_entry(entry: &mut NodeTableEntry) {
     entry.state.store(0, Ordering::Release);
     entry.node_id = 0;
@@ -628,6 +622,7 @@ fn clear_node_entry(entry: &mut NodeTableEntry) {
     entry.quic_addrs = [[0u8; 4]; MAX_QUIC_ADDRS];
     entry.daemon_origin = 0;
     entry.last_seen_secs = 0;
+    entry.overflow_of = 0;
     entry.node_name = [0u8; MAX_NODE_NAME_LEN];
     entry.node_namespace = [0u8; MAX_NODE_NS_LEN];
     for topic in entry.published_topics.iter_mut() {
@@ -724,10 +719,11 @@ pub fn merge_remote_nodes(
     }
 
     // Index existing remote entries once instead of scanning the 256-slot
-    // table for every incoming node.
+    // table for every incoming node. Overflow slots share their primary's
+    // identity, so only primary slots belong in this index.
     let mut existing_by_key: HashMap<(u64, u64, u32), usize> = HashMap::new();
     for (idx, entry) in node_table.iter().enumerate() {
-        if entry.state.load(Ordering::Acquire) != 0 {
+        if !entry.is_overflow() && entry.state.load(Ordering::Acquire) != 0 {
             existing_by_key
                 .entry((entry.node_id, entry.daemon_origin, entry.domain_id))
                 .or_insert(idx);
@@ -754,16 +750,56 @@ pub fn merge_remote_nodes(
         }
 
         let endpoints_changed = existing_idx
-            .map(|existing| !peer_node_endpoints_match(&node_table[existing], node))
+            .map(|existing| !peer_node_endpoints_match_in_table(node_table, existing, node))
             .unwrap_or(false);
         if endpoints_changed {
             remove_matches_for_node(node_table, node.node_id);
         }
-        let entry = &mut node_table[idx];
+
+        // Reuse or allocate overflow slots for topics beyond the inline cap.
+        let owner_tag = (idx + 1) as u32;
+        let mut existing_overflows: Vec<usize> = node_table
+            .iter()
+            .enumerate()
+            .filter(|(slot, entry)| {
+                *slot != idx
+                    && entry.overflow_of == owner_tag
+                    && entry.state.load(Ordering::Acquire) != 0
+                    && entry.node_id == node.node_id
+                    && entry.daemon_origin == daemon_origin
+                    && entry.domain_id == node.domain_id
+            })
+            .map(|(slot, _)| slot)
+            .collect();
+        existing_overflows.sort_unstable();
+        let pub_chunks_total = node.published_topics.len().div_ceil(MAX_TOPICS_PER_NODE);
+        let sub_chunks_total = node.subscribed_topics.len().div_ceil(MAX_TOPICS_PER_NODE);
+        let needed_overflow = pub_chunks_total.max(sub_chunks_total).saturating_sub(1);
+        let mut overflow_slots = Vec::with_capacity(needed_overflow);
+        for slot in existing_overflows {
+            if overflow_slots.len() < needed_overflow {
+                overflow_slots.push(slot);
+            } else {
+                clear_node_entry(&mut node_table[slot]);
+            }
+        }
+        while overflow_slots.len() < needed_overflow {
+            let Some(free) = node_table
+                .iter()
+                .enumerate()
+                .find(|(slot, entry)| *slot != idx && entry.state.load(Ordering::Acquire) == 0)
+                .map(|(slot, _)| slot)
+            else {
+                break;
+            };
+            overflow_slots.push(free);
+        }
+
         let is_new = existing_idx.is_none();
         if is_new {
-            clear_node_entry(entry);
+            clear_node_entry(&mut node_table[idx]);
         }
+        let entry = &mut node_table[idx];
         entry.node_id = node.node_id;
         entry.domain_id = node.domain_id;
         entry.pid = 0;
@@ -777,30 +813,73 @@ pub fn merge_remote_nodes(
         entry.quic_addr_count = addr_count as u32;
         entry.daemon_origin = daemon_origin;
         entry.last_seen_secs = now_secs;
+        entry.overflow_of = 0;
         copy_str::<MAX_NODE_NAME_LEN>(&mut entry.node_name, &node.node_name);
         copy_str::<MAX_NODE_NS_LEN>(&mut entry.node_namespace, &node.node_namespace);
+        entry.pub_count = 0;
+        entry.sub_count = 0;
 
-        let pub_count = node
+        for &slot in &overflow_slots {
+            clear_node_entry(&mut node_table[slot]);
+            let entry = &mut node_table[slot];
+            entry.node_id = node.node_id;
+            entry.domain_id = node.domain_id;
+            entry.pid = 0;
+            entry.proc_starttime = 0;
+            entry.quic_port = node.quic_port;
+            entry.quic_addrs = [[0u8; 4]; MAX_QUIC_ADDRS];
+            for (i, addr) in node.quic_addrs.iter().take(addr_count).enumerate() {
+                entry.quic_addrs[i] = *addr;
+            }
+            entry.quic_addr_count = addr_count as u32;
+            entry.daemon_origin = daemon_origin;
+            entry.last_seen_secs = now_secs;
+            entry.overflow_of = owner_tag;
+            copy_str::<MAX_NODE_NAME_LEN>(&mut entry.node_name, &node.node_name);
+            copy_str::<MAX_NODE_NS_LEN>(&mut entry.node_namespace, &node.node_namespace);
+        }
+
+        for (chunk_idx, chunk) in node
             .published_topics
-            .len()
-            .min(entry.published_topics.len());
-        entry.pub_count = pub_count as u32;
-        // Only the used prefix is read elsewhere; do not memset the full
-        // 256-entry array for every remote node on every sync.
-        for (i, topic) in node.published_topics.iter().take(pub_count).enumerate() {
-            entry.published_topics[i] = topic_info_to_entry(topic);
+            .chunks(MAX_TOPICS_PER_NODE)
+            .enumerate()
+        {
+            let Some(slot) = (if chunk_idx == 0 {
+                Some(idx)
+            } else {
+                overflow_slots.get(chunk_idx - 1).copied()
+            }) else {
+                break;
+            };
+            let entry = &mut node_table[slot];
+            entry.pub_count = chunk.len() as u32;
+            for (i, topic) in chunk.iter().enumerate() {
+                entry.published_topics[i] = topic_info_to_entry(topic);
+            }
         }
-
-        let sub_count = node
+        for (chunk_idx, chunk) in node
             .subscribed_topics
-            .len()
-            .min(entry.subscribed_topics.len());
-        entry.sub_count = sub_count as u32;
-        for (i, topic) in node.subscribed_topics.iter().take(sub_count).enumerate() {
-            entry.subscribed_topics[i] = topic_info_to_entry(topic);
+            .chunks(MAX_TOPICS_PER_NODE)
+            .enumerate()
+        {
+            let Some(slot) = (if chunk_idx == 0 {
+                Some(idx)
+            } else {
+                overflow_slots.get(chunk_idx - 1).copied()
+            }) else {
+                break;
+            };
+            let entry = &mut node_table[slot];
+            entry.sub_count = chunk.len() as u32;
+            for (i, topic) in chunk.iter().enumerate() {
+                entry.subscribed_topics[i] = topic_info_to_entry(topic);
+            }
         }
 
-        entry.state.store(2, Ordering::Release);
+        for &slot in &overflow_slots {
+            node_table[slot].state.store(2, Ordering::Release);
+        }
+        node_table[idx].state.store(2, Ordering::Release);
     }
 
     shm.header().generation.fetch_add(1, Ordering::Release);
@@ -1083,6 +1162,83 @@ mod tests {
 
         drop(shm);
         ShmDiscovery::destroy(&name).unwrap();
+    }
+
+    #[test]
+    fn sync_preserves_topics_beyond_the_per_node_cap() {
+        let name = format!("/qaxon_peer_overflow_test_{}", std::process::id());
+        let _ = ShmDiscovery::destroy(&name);
+        let shm = ShmDiscovery::create(&name, 8, 0).unwrap();
+        let daemon_origin = 0xabc;
+        let make_topic = |index: usize, prefix: &str| PeerTopicInfo {
+            hash: 0x1_0000 + index as u64,
+            type_hash: 0,
+            qos_reliability: 1,
+            qos_durability: 0,
+            qos_history_kind: 1,
+            qos_history_depth: 10,
+            qos_deadline_sec: 0,
+            qos_deadline_nsec: 0,
+            qos_lifespan_sec: 0,
+            qos_lifespan_nsec: 0,
+            qos_liveliness: 0,
+            qos_liveliness_lease_sec: 0,
+            qos_liveliness_lease_nsec: 0,
+            name: format!("/{prefix}_{index}"),
+            topic_type: "sensor_msgs/msg/Image".into(),
+            node_name: "robcraft".into(),
+            node_namespace: "/".into(),
+        };
+        let pub_total = MAX_TOPICS_PER_NODE + 5;
+        let sub_total = MAX_TOPICS_PER_NODE + 3;
+        let node = PeerNodeInfo {
+            node_id: 0x3001,
+            domain_id: 42,
+            published_topics: (0..pub_total).map(|i| make_topic(i, "pub")).collect(),
+            subscribed_topics: (0..sub_total).map(|i| make_topic(i, "sub")).collect(),
+            quic_port: 17400,
+            quic_addrs: vec![[192, 168, 1, 20]],
+            node_name: "robcraft".into(),
+            node_namespace: "/".into(),
+        };
+
+        let encoded = encode_sync_response(42, std::slice::from_ref(&node));
+        let (_, decoded) = decode_sync_response(&encoded).unwrap();
+        assert_eq!(decoded[0].published_topics.len(), pub_total);
+        assert_eq!(decoded[0].subscribed_topics.len(), sub_total);
+
+        merge_remote_nodes(&shm, daemon_origin, 42, std::slice::from_ref(&node));
+        let table = shm.node_table();
+        let slot = shm.find_slot_by_node_id(0x3001).unwrap();
+        assert!(!table[slot].is_overflow());
+        assert_eq!(
+            node_published_topics(table, slot).count(),
+            pub_total,
+            "all published topics must survive remote merge"
+        );
+        assert_eq!(
+            node_subscribed_topics(table, slot).count(),
+            sub_total,
+            "all subscribed topics must survive remote merge"
+        );
+        assert!(peer_node_endpoints_match_in_table(table, slot, &node));
+        assert!(
+            table
+                .iter()
+                .any(|entry| entry.is_overflow() && entry.state.load(Ordering::Acquire) == 2),
+            "overflow slot must be active"
+        );
+
+        merge_remote_nodes(&shm, daemon_origin, 42, &[]);
+        assert!(shm.find_slot_by_node_id(0x3001).is_none());
+        assert!(
+            shm.node_table()
+                .iter()
+                .all(|entry| entry.state.load(Ordering::Acquire) == 0),
+            "removing the remote node must release its overflow slots"
+        );
+
+        let _ = ShmDiscovery::destroy(&name);
     }
 
     #[test]

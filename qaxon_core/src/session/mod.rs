@@ -1196,6 +1196,7 @@ impl Session {
             entry.pub_count = 0;
             entry.sub_count = 0;
             entry.match_count = 0;
+            entry.overflow_of = 0;
             entry.last_seen_secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -1285,6 +1286,7 @@ impl Session {
             entry.pub_count = 0;
             entry.sub_count = 0;
             entry.match_count = 0;
+            entry.overflow_of = 0;
             entry.last_seen_secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()

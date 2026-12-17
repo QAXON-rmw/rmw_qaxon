@@ -6,7 +6,7 @@ use std::process::{Child, Command};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use qaxon_core::daemon::discovery_shm::{is_process_alive, ShmDiscovery};
+use qaxon_core::daemon::discovery_shm::{is_process_alive, ShmDiscovery, MAX_TOPICS_PER_NODE};
 use qaxon_core::session::Session;
 use qaxon_core::types::{fxhash, QosProfile};
 
@@ -326,6 +326,45 @@ fn test_daemon_discovers_topics_from_two_nodes() {
     assert_valid_response(&nodes);
     assert!(nodes.contains("<name>name</name>"), "{nodes}");
     assert!(nodes.contains("<name>namespace</name>"), "{nodes}");
+}
+
+#[test]
+fn overflow_topics_are_visible_through_daemon_xml_rpc() {
+    let _daemon = DaemonGuard::start();
+    let session = Session::with_daemon(0x20601, 206).expect("session with daemon");
+    session.set_node_name("robcraft", "/");
+    let qos = QosProfile::default_sensor();
+    let total = MAX_TOPICS_PER_NODE + 40;
+    for i in 0..total {
+        let topic = format!("/robot_wildboar_{i}/camera/image_raw");
+        session.register_published_topic_with_daemon(
+            fxhash(&topic),
+            &topic,
+            "sensor_msgs/msg/Image",
+            &qos,
+        );
+    }
+    std::thread::sleep(Duration::from_millis(300));
+
+    let request = br#"<?xml version="1.0"?>
+<methodCall>
+  <methodName>get_topic_names_and_types</methodName>
+  <params><param><value><boolean>0</boolean></value></param></params>
+</methodCall>"#;
+    let response = send_xmlrpc(daemon_port(), request);
+    assert_valid_response(&response);
+    for i in [
+        0usize,
+        MAX_TOPICS_PER_NODE - 1,
+        MAX_TOPICS_PER_NODE,
+        total - 1,
+    ] {
+        let topic = format!("/robot_wildboar_{i}/camera/image_raw");
+        assert!(
+            response.contains(&topic),
+            "daemon graph response must include {topic}"
+        );
+    }
 }
 
 #[test]

@@ -2,6 +2,17 @@ use super::Session;
 use crate::types::*;
 use std::sync::atomic::Ordering;
 
+/// Serialize this process's mutations of its discovery slot(s). Multiple ROS
+/// nodes created on one context thread may create or destroy endpoints
+/// concurrently; the discovery SHM itself has no cross-process lock.
+static DAEMON_REGISTRATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn lock_daemon_registration() -> std::sync::MutexGuard<'static, ()> {
+    DAEMON_REGISTRATION_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 impl Session {
     /// Synchronize daemon matches: read remote_matches from SHM, populate known_addrs,
     /// remote_routes, and initiate QUIC connections to peer nodes.
@@ -231,7 +242,9 @@ impl Session {
         &self,
         topic_hash: TopicHash,
     ) -> Vec<(u64, u64, Vec<std::net::SocketAddr>)> {
-        use crate::daemon::discovery_shm::topic_entry_qos_compatible;
+        use crate::daemon::discovery_shm::{
+            node_owned_slot_indices, node_subscribed_topics, topic_entry_qos_compatible,
+        };
         use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
         let shm = match self.daemon_shm.as_ref() {
@@ -246,17 +259,21 @@ impl Session {
             return Vec::new();
         }
 
-        let local_pub = local.published_topics
-            [..(local.pub_count as usize).min(local.published_topics.len())]
-            .iter()
+        let local_pub = node_owned_slot_indices(node_table, self.daemon_slot)
+            .into_iter()
+            .flat_map(|slot| {
+                let entry = &node_table[slot];
+                entry.published_topics[..entry.inline_pub_count()].iter()
+            })
             .find(|entry| entry.hash == topic_hash);
         let Some(local_pub) = local_pub else {
             return Vec::new();
         };
 
         let mut peers = Vec::new();
-        for remote in node_table {
-            if remote.state.load(Ordering::Acquire) != 2
+        for (remote_idx, remote) in node_table.iter().enumerate() {
+            if remote.is_overflow()
+                || remote.state.load(Ordering::Acquire) != 2
                 || remote.node_id == self.node_id
                 || remote.domain_id != local.domain_id
                 || remote.daemon_origin == 0
@@ -264,9 +281,7 @@ impl Session {
                 continue;
             }
 
-            let subscriptions = &remote.subscribed_topics
-                [..(remote.sub_count as usize).min(remote.subscribed_topics.len())];
-            if !subscriptions.iter().any(|subscription| {
+            if !node_subscribed_topics(node_table, remote_idx).any(|subscription| {
                 subscription.hash == topic_hash
                     && topic_entry_qos_compatible(local_pub, subscription)
             }) {
@@ -327,7 +342,9 @@ impl Session {
     /// Remote daemon ids with a QoS-compatible subscription to `topic_hash`,
     /// plus whether any matching subscription requested RELIABLE QoS.
     pub(crate) fn direct_remote_hosts(&self, topic_hash: TopicHash) -> (Vec<u64>, bool) {
-        use crate::daemon::discovery_shm::topic_entry_qos_compatible;
+        use crate::daemon::discovery_shm::{
+            node_published_topics, node_subscribed_topics, topic_entry_qos_compatible,
+        };
         use std::collections::BTreeSet;
 
         let Some(shm) = self.daemon_shm.as_ref() else {
@@ -338,25 +355,22 @@ impl Session {
         if local.state.load(Ordering::Acquire) != 2 {
             return (Vec::new(), false);
         }
-        let Some(local_pub) = local.published_topics
-            [..(local.pub_count as usize).min(local.published_topics.len())]
-            .iter()
+        let Some(local_pub) = node_published_topics(node_table, self.daemon_slot)
             .find(|entry| entry.hash == topic_hash)
         else {
             return (Vec::new(), false);
         };
         let mut hosts = BTreeSet::new();
         let mut reliable = false;
-        for remote in node_table {
-            if remote.state.load(Ordering::Acquire) != 2
+        for (remote_idx, remote) in node_table.iter().enumerate() {
+            if remote.is_overflow()
+                || remote.state.load(Ordering::Acquire) != 2
                 || remote.domain_id != local.domain_id
                 || remote.daemon_origin == 0
             {
                 continue;
             }
-            let subscriptions = &remote.subscribed_topics
-                [..(remote.sub_count as usize).min(remote.subscribed_topics.len())];
-            for subscription in subscriptions {
+            for subscription in node_subscribed_topics(node_table, remote_idx) {
                 if subscription.hash == topic_hash
                     && topic_entry_qos_compatible(local_pub, subscription)
                 {
@@ -378,7 +392,9 @@ impl Session {
         &self,
         topic_hash: TopicHash,
     ) -> (Vec<crate::session::direct::DirectPeer>, bool) {
-        use crate::daemon::discovery_shm::topic_entry_qos_compatible;
+        use crate::daemon::discovery_shm::{
+            node_published_topics, node_subscribed_topics, topic_entry_qos_compatible,
+        };
         use crate::session::direct::DirectPeer;
         use std::collections::HashSet;
 
@@ -390,22 +406,18 @@ impl Session {
         if local.state.load(Ordering::Acquire) != 2 {
             return (Vec::new(), false);
         }
-        let Some(local_pub) = local.published_topics
-            [..(local.pub_count as usize).min(local.published_topics.len())]
-            .iter()
+        let Some(local_pub) = node_published_topics(node_table, self.daemon_slot)
             .find(|entry| entry.hash == topic_hash)
         else {
             return (Vec::new(), false);
         };
 
         let mut publishing_hosts = HashSet::new();
-        for remote in node_table {
+        for (remote_idx, remote) in node_table.iter().enumerate() {
             if remote.state.load(Ordering::Acquire) == 2
                 && remote.daemon_origin != 0
                 && remote.domain_id == local.domain_id
-                && remote.published_topics
-                    [..(remote.pub_count as usize).min(remote.published_topics.len())]
-                    .iter()
+                && node_published_topics(node_table, remote_idx)
                     .any(|entry| entry.hash == topic_hash)
             {
                 publishing_hosts.insert(remote.daemon_origin);
@@ -414,28 +426,27 @@ impl Session {
 
         let mut peers = Vec::new();
         let mut reliable = false;
-        for remote in node_table {
-            if remote.state.load(Ordering::Acquire) != 2
+        for (remote_idx, remote) in node_table.iter().enumerate() {
+            if remote.is_overflow()
+                || remote.state.load(Ordering::Acquire) != 2
                 || remote.domain_id != local.domain_id
                 || remote.daemon_origin == 0
                 || publishing_hosts.contains(&remote.daemon_origin)
             {
                 continue;
             }
-            let subscriptions = &remote.subscribed_topics
-                [..(remote.sub_count as usize).min(remote.subscribed_topics.len())];
-            let matching = subscriptions.iter().any(|subscription| {
-                subscription.hash == topic_hash
+            let mut matching = false;
+            for subscription in node_subscribed_topics(node_table, remote_idx) {
+                if subscription.hash == topic_hash
                     && topic_entry_qos_compatible(local_pub, subscription)
-            });
+                {
+                    matching = true;
+                    reliable |= subscription.qos_reliability == 1;
+                }
+            }
             if !matching {
                 continue;
             }
-            reliable |= subscriptions.iter().any(|subscription| {
-                subscription.hash == topic_hash
-                    && subscription.qos_reliability == 1
-                    && topic_entry_qos_compatible(local_pub, subscription)
-            });
             peers.push(DirectPeer {
                 host: remote.daemon_origin,
                 node_id: remote.node_id,
@@ -519,7 +530,9 @@ impl Session {
         &self,
         topic_hash: TopicHash,
     ) -> Vec<(u64, std::net::SocketAddr)> {
-        use crate::daemon::discovery_shm::topic_entry_qos_compatible;
+        use crate::daemon::discovery_shm::{
+            node_published_topics, node_subscribed_topics, topic_entry_qos_compatible,
+        };
         use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
         let shm = match self.daemon_shm.as_ref() {
@@ -533,26 +546,23 @@ impl Session {
         if local.state.load(Ordering::Acquire) != 2 {
             return Vec::new();
         }
-        let local_pub = local.published_topics
-            [..(local.pub_count as usize).min(local.published_topics.len())]
-            .iter()
-            .find(|entry| entry.hash == topic_hash);
-        let Some(local_pub) = local_pub else {
+        let Some(local_pub) = node_published_topics(node_table, self.daemon_slot)
+            .find(|entry| entry.hash == topic_hash)
+        else {
             return Vec::new();
         };
 
         let mut routes: Vec<(u64, u64, SocketAddr)> = Vec::new();
-        for remote in node_table {
-            if remote.state.load(Ordering::Acquire) != 2
+        for (remote_idx, remote) in node_table.iter().enumerate() {
+            if remote.is_overflow()
+                || remote.state.load(Ordering::Acquire) != 2
                 || remote.node_id == self.node_id
                 || remote.domain_id != local.domain_id
                 || remote.daemon_origin == 0
             {
                 continue;
             }
-            let subscriptions = &remote.subscribed_topics
-                [..(remote.sub_count as usize).min(remote.subscribed_topics.len())];
-            if !subscriptions.iter().any(|subscription| {
+            if !node_subscribed_topics(node_table, remote_idx).any(|subscription| {
                 subscription.hash == topic_hash
                     && topic_entry_qos_compatible(local_pub, subscription)
             }) {
@@ -580,6 +590,154 @@ impl Session {
             .collect()
     }
 
+    fn daemon_topic_entry(
+        &self,
+        topic_hash: u64,
+        topic_name: &str,
+        topic_type: &str,
+        qos: &QosProfile,
+    ) -> crate::daemon::discovery_shm::TopicEntry {
+        use crate::daemon::discovery_shm::{
+            MAX_NODE_NAME_LEN, MAX_NODE_NS_LEN, MAX_TOPIC_NAME_LEN, MAX_TOPIC_TYPE_LEN,
+        };
+        let mut name_buf = [0u8; MAX_TOPIC_NAME_LEN];
+        let name_bytes = topic_name.as_bytes();
+        let copy_len = name_bytes.len().min(MAX_TOPIC_NAME_LEN - 1);
+        name_buf[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
+        let mut type_buf = [0u8; MAX_TOPIC_TYPE_LEN];
+        let type_bytes = topic_type.as_bytes();
+        let copy_len = type_bytes.len().min(MAX_TOPIC_TYPE_LEN - 1);
+        type_buf[..copy_len].copy_from_slice(&type_bytes[..copy_len]);
+        let owner_name = self.graph_cache.node_name.read().unwrap().clone();
+        let mut node_name_buf = [0u8; MAX_NODE_NAME_LEN];
+        let node_name_bytes = owner_name.as_bytes();
+        let copy_len = node_name_bytes.len().min(MAX_NODE_NAME_LEN - 1);
+        node_name_buf[..copy_len].copy_from_slice(&node_name_bytes[..copy_len]);
+        let owner_ns = self.graph_cache.node_namespace.read().unwrap().clone();
+        let mut node_ns_buf = [0u8; MAX_NODE_NS_LEN];
+        let node_ns_bytes = owner_ns.as_bytes();
+        let copy_len = node_ns_bytes.len().min(MAX_NODE_NS_LEN - 1);
+        node_ns_buf[..copy_len].copy_from_slice(&node_ns_bytes[..copy_len]);
+        let (
+            rel,
+            dur,
+            hist_kind,
+            hist_depth,
+            dl_sec,
+            dl_nsec,
+            ls_sec,
+            ls_nsec,
+            liv,
+            ll_sec,
+            ll_nsec,
+        ) = Self::qos_to_entry_fields(qos);
+        crate::daemon::discovery_shm::TopicEntry {
+            hash: topic_hash,
+            type_hash: 0,
+            qos_reliability: rel,
+            qos_durability: dur,
+            qos_history_kind: hist_kind,
+            qos_history_depth: hist_depth,
+            qos_deadline_sec: dl_sec,
+            qos_deadline_nsec: dl_nsec,
+            qos_lifespan_sec: ls_sec,
+            qos_lifespan_nsec: ls_nsec,
+            qos_liveliness: liv,
+            qos_liveliness_lease_sec: ll_sec,
+            qos_liveliness_lease_nsec: ll_nsec,
+            topic_name: name_buf,
+            topic_type: type_buf,
+            node_name: node_name_buf,
+            node_namespace: node_ns_buf,
+        }
+    }
+
+    /// Claim a spare node-table slot and initialize it as an overflow slot for
+    /// this session's primary slot. Returns its index, or None when the table
+    /// has no free slots.
+    fn claim_daemon_overflow_slot(
+        &self,
+        shm: &crate::daemon::discovery_shm::ShmDiscovery,
+    ) -> Option<usize> {
+        use crate::daemon::discovery_shm::SlotState;
+        let primary = self.daemon_slot;
+        let metadata = {
+            let table = shm.node_table();
+            let entry = table.get(primary)?;
+            (
+                entry.node_id,
+                entry.domain_id,
+                entry.pid,
+                entry.proc_starttime,
+                entry.quic_port,
+                entry.quic_addr_count,
+                entry.quic_addrs,
+                entry.daemon_origin,
+                entry.last_seen_secs,
+                entry.node_name,
+                entry.node_namespace,
+            )
+        };
+        let slot = shm.claim_free_slot()?;
+        {
+            let table = shm.node_table_mut();
+            let entry = &mut table[slot];
+            entry.clear();
+            let (
+                node_id,
+                domain_id,
+                pid,
+                proc_starttime,
+                quic_port,
+                quic_addr_count,
+                quic_addrs,
+                daemon_origin,
+                last_seen_secs,
+                node_name,
+                node_namespace,
+            ) = metadata;
+            entry.node_id = node_id;
+            entry.domain_id = domain_id;
+            entry.pid = pid;
+            entry.proc_starttime = proc_starttime;
+            entry.quic_port = quic_port;
+            entry.quic_addr_count = quic_addr_count;
+            entry.quic_addrs = quic_addrs;
+            entry.daemon_origin = daemon_origin;
+            entry.last_seen_secs = last_seen_secs;
+            entry.node_name = node_name;
+            entry.node_namespace = node_namespace;
+            entry.overflow_of = (primary + 1) as u32;
+            entry
+                .state
+                .store(SlotState::Active as u8, Ordering::Release);
+        }
+        Some(slot)
+    }
+
+    fn registration_slot_for(
+        &self,
+        shm: &crate::daemon::discovery_shm::ShmDiscovery,
+        published: bool,
+    ) -> Option<usize> {
+        use crate::daemon::discovery_shm::{node_owned_slot_indices, MAX_TOPICS_PER_NODE};
+        {
+            let table = shm.node_table();
+            for slot in node_owned_slot_indices(table, self.daemon_slot) {
+                let entry = &table[slot];
+                let count = if published {
+                    entry.pub_count
+                } else {
+                    entry.sub_count
+                } as usize;
+                if count < MAX_TOPICS_PER_NODE {
+                    return Some(slot);
+                }
+            }
+        }
+        self.claim_daemon_overflow_slot(shm)
+    }
+
     /// Register a published topic with the local discovery daemon.
     pub fn register_published_topic_with_daemon(
         &self,
@@ -588,70 +746,30 @@ impl Session {
         topic_type: &str,
         qos: &QosProfile,
     ) {
-        use crate::daemon::discovery_shm::futex_wake;
-        use crate::daemon::discovery_shm::{
-            MAX_NODE_NAME_LEN, MAX_NODE_NS_LEN, MAX_TOPIC_NAME_LEN, MAX_TOPIC_TYPE_LEN,
+        use crate::daemon::discovery_shm::{futex_wake, MAX_TOPICS_PER_NODE};
+        let _registration_guard = lock_daemon_registration();
+        let Some(ref shm) = self.daemon_shm else {
+            return;
         };
-
-        if let Some(ref shm) = self.daemon_shm {
-            let entry = &mut shm.node_table_mut()[self.daemon_slot];
-            let count = entry.pub_count as usize;
-            if count < crate::daemon::discovery_shm::MAX_TOPICS_PER_NODE {
-                let mut name_buf = [0u8; MAX_TOPIC_NAME_LEN];
-                let name_bytes = topic_name.as_bytes();
-                let copy_len = name_bytes.len().min(MAX_TOPIC_NAME_LEN - 1);
-                name_buf[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
-                let mut type_buf = [0u8; MAX_TOPIC_TYPE_LEN];
-                let type_bytes = topic_type.as_bytes();
-                let copy_len = type_bytes.len().min(MAX_TOPIC_TYPE_LEN - 1);
-                type_buf[..copy_len].copy_from_slice(&type_bytes[..copy_len]);
-                let owner_name = self.graph_cache.node_name.read().unwrap().clone();
-                let mut node_name_buf = [0u8; MAX_NODE_NAME_LEN];
-                let node_name_bytes = owner_name.as_bytes();
-                let copy_len = node_name_bytes.len().min(MAX_NODE_NAME_LEN - 1);
-                node_name_buf[..copy_len].copy_from_slice(&node_name_bytes[..copy_len]);
-                let owner_ns = self.graph_cache.node_namespace.read().unwrap().clone();
-                let mut node_ns_buf = [0u8; MAX_NODE_NS_LEN];
-                let node_ns_bytes = owner_ns.as_bytes();
-                let copy_len = node_ns_bytes.len().min(MAX_NODE_NS_LEN - 1);
-                node_ns_buf[..copy_len].copy_from_slice(&node_ns_bytes[..copy_len]);
-                let (
-                    rel,
-                    dur,
-                    hist_kind,
-                    hist_depth,
-                    dl_sec,
-                    dl_nsec,
-                    ls_sec,
-                    ls_nsec,
-                    liv,
-                    ll_sec,
-                    ll_nsec,
-                ) = Self::qos_to_entry_fields(qos);
-                entry.published_topics[count] = crate::daemon::discovery_shm::TopicEntry {
-                    hash: topic_hash,
-                    type_hash: 0,
-                    qos_reliability: rel,
-                    qos_durability: dur,
-                    qos_history_kind: hist_kind,
-                    qos_history_depth: hist_depth,
-                    qos_deadline_sec: dl_sec,
-                    qos_deadline_nsec: dl_nsec,
-                    qos_lifespan_sec: ls_sec,
-                    qos_lifespan_nsec: ls_nsec,
-                    qos_liveliness: liv,
-                    qos_liveliness_lease_sec: ll_sec,
-                    qos_liveliness_lease_nsec: ll_nsec,
-                    topic_name: name_buf,
-                    topic_type: type_buf,
-                    node_name: node_name_buf,
-                    node_namespace: node_ns_buf,
-                };
-                entry.pub_count = (count + 1) as u32;
-                shm.header().generation.fetch_add(1, Ordering::Release);
-                futex_wake(&shm.header().generation);
+        let Some(slot) = self.registration_slot_for(shm, true) else {
+            eprintln!(
+                "[rmw_qaxon] discovery node table is full; dropping published topic {topic_name}"
+            );
+            return;
+        };
+        let entry = self.daemon_topic_entry(topic_hash, topic_name, topic_type, qos);
+        {
+            let table = shm.node_table_mut();
+            let target = &mut table[slot];
+            let count = (target.pub_count as usize).min(MAX_TOPICS_PER_NODE);
+            if count >= MAX_TOPICS_PER_NODE {
+                return;
             }
+            target.published_topics[count] = entry;
+            target.pub_count = (count + 1) as u32;
         }
+        shm.header().generation.fetch_add(1, Ordering::Release);
+        futex_wake(&shm.header().generation);
     }
 
     /// Register a subscribed topic with the local discovery daemon.
@@ -662,122 +780,111 @@ impl Session {
         topic_type: &str,
         qos: &QosProfile,
     ) {
-        use crate::daemon::discovery_shm::futex_wake;
-        use crate::daemon::discovery_shm::{
-            MAX_NODE_NAME_LEN, MAX_NODE_NS_LEN, MAX_TOPIC_NAME_LEN, MAX_TOPIC_TYPE_LEN,
+        use crate::daemon::discovery_shm::{futex_wake, MAX_TOPICS_PER_NODE};
+        let _registration_guard = lock_daemon_registration();
+        let Some(ref shm) = self.daemon_shm else {
+            return;
         };
-
-        if let Some(ref shm) = self.daemon_shm {
-            let entry = &mut shm.node_table_mut()[self.daemon_slot];
-            let count = entry.sub_count as usize;
-            if count < crate::daemon::discovery_shm::MAX_TOPICS_PER_NODE {
-                let mut name_buf = [0u8; MAX_TOPIC_NAME_LEN];
-                let name_bytes = topic_name.as_bytes();
-                let copy_len = name_bytes.len().min(MAX_TOPIC_NAME_LEN - 1);
-                name_buf[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
-                let mut type_buf = [0u8; MAX_TOPIC_TYPE_LEN];
-                let type_bytes = topic_type.as_bytes();
-                let copy_len = type_bytes.len().min(MAX_TOPIC_TYPE_LEN - 1);
-                type_buf[..copy_len].copy_from_slice(&type_bytes[..copy_len]);
-                let owner_name = self.graph_cache.node_name.read().unwrap().clone();
-                let mut node_name_buf = [0u8; MAX_NODE_NAME_LEN];
-                let node_name_bytes = owner_name.as_bytes();
-                let copy_len = node_name_bytes.len().min(MAX_NODE_NAME_LEN - 1);
-                node_name_buf[..copy_len].copy_from_slice(&node_name_bytes[..copy_len]);
-                let owner_ns = self.graph_cache.node_namespace.read().unwrap().clone();
-                let mut node_ns_buf = [0u8; MAX_NODE_NS_LEN];
-                let node_ns_bytes = owner_ns.as_bytes();
-                let copy_len = node_ns_bytes.len().min(MAX_NODE_NS_LEN - 1);
-                node_ns_buf[..copy_len].copy_from_slice(&node_ns_bytes[..copy_len]);
-                let (
-                    rel,
-                    dur,
-                    hist_kind,
-                    hist_depth,
-                    dl_sec,
-                    dl_nsec,
-                    ls_sec,
-                    ls_nsec,
-                    liv,
-                    ll_sec,
-                    ll_nsec,
-                ) = Self::qos_to_entry_fields(qos);
-                entry.subscribed_topics[count] = crate::daemon::discovery_shm::TopicEntry {
-                    hash: topic_hash,
-                    type_hash: 0,
-                    qos_reliability: rel,
-                    qos_durability: dur,
-                    qos_history_kind: hist_kind,
-                    qos_history_depth: hist_depth,
-                    qos_deadline_sec: dl_sec,
-                    qos_deadline_nsec: dl_nsec,
-                    qos_lifespan_sec: ls_sec,
-                    qos_lifespan_nsec: ls_nsec,
-                    qos_liveliness: liv,
-                    qos_liveliness_lease_sec: ll_sec,
-                    qos_liveliness_lease_nsec: ll_nsec,
-                    topic_name: name_buf,
-                    topic_type: type_buf,
-                    node_name: node_name_buf,
-                    node_namespace: node_ns_buf,
-                };
-                entry.sub_count = (count + 1) as u32;
-                shm.header().generation.fetch_add(1, Ordering::Release);
-                futex_wake(&shm.header().generation);
+        let Some(slot) = self.registration_slot_for(shm, false) else {
+            eprintln!(
+                "[rmw_qaxon] discovery node table is full; dropping subscribed topic {topic_name}"
+            );
+            return;
+        };
+        let entry = self.daemon_topic_entry(topic_hash, topic_name, topic_type, qos);
+        {
+            let table = shm.node_table_mut();
+            let target = &mut table[slot];
+            let count = (target.sub_count as usize).min(MAX_TOPICS_PER_NODE);
+            if count >= MAX_TOPICS_PER_NODE {
+                return;
             }
+            target.subscribed_topics[count] = entry;
+            target.sub_count = (count + 1) as u32;
         }
+        shm.header().generation.fetch_add(1, Ordering::Release);
+        futex_wake(&shm.header().generation);
     }
 
     /// Unregister a published topic from the local discovery daemon.
     ///
-    /// Compacts the node entry so repeated create/destroy cycles do not
-    /// exhaust the per-node topic table or inflate publisher counts.
+    /// Compacts the slot so repeated create/destroy cycles do not exhaust the
+    /// topic table or inflate publisher counts. Empty overflow slots are
+    /// released back to the node table.
     pub fn unregister_published_topic_from_daemon(&self, topic_hash: u64) {
-        use crate::daemon::discovery_shm::futex_wake;
-        use crate::daemon::discovery_shm::TopicEntry;
-        if let Some(ref shm) = self.daemon_shm {
-            let entry = &mut shm.node_table_mut()[self.daemon_slot];
+        use crate::daemon::discovery_shm::{futex_wake, node_owned_slot_indices, TopicEntry};
+        let _registration_guard = lock_daemon_registration();
+        let Some(ref shm) = self.daemon_shm else {
+            return;
+        };
+        let slots = node_owned_slot_indices(shm.node_table(), self.daemon_slot);
+        let mut changed = false;
+        for slot in slots {
+            let table = shm.node_table_mut();
+            let entry = &mut table[slot];
             let count = (entry.pub_count as usize).min(entry.published_topics.len());
             if count == 0 {
-                return;
+                continue;
             }
-            let pos = entry.published_topics[..count]
+            let Some(pos) = entry.published_topics[..count]
                 .iter()
-                .position(|t| t.hash == topic_hash);
-            if let Some(pos) = pos {
-                for i in pos..count - 1 {
-                    entry.published_topics[i] = entry.published_topics[i + 1];
-                }
-                entry.published_topics[count - 1] = TopicEntry::default();
-                entry.pub_count = (count - 1) as u32;
-                shm.header().generation.fetch_add(1, Ordering::Release);
-                futex_wake(&shm.header().generation);
+                .position(|t| t.hash == topic_hash)
+            else {
+                continue;
+            };
+            for i in pos..count - 1 {
+                entry.published_topics[i] = entry.published_topics[i + 1];
             }
+            entry.published_topics[count - 1] = TopicEntry::default();
+            entry.pub_count = (count - 1) as u32;
+            if slot != self.daemon_slot && entry.pub_count == 0 && entry.sub_count == 0 {
+                entry.clear();
+            }
+            changed = true;
+            break;
+        }
+        if changed {
+            shm.header().generation.fetch_add(1, Ordering::Release);
+            futex_wake(&shm.header().generation);
         }
     }
 
     /// Unregister a subscribed topic from the local discovery daemon.
     pub fn unregister_subscribed_topic_from_daemon(&self, topic_hash: u64) {
-        use crate::daemon::discovery_shm::futex_wake;
-        use crate::daemon::discovery_shm::TopicEntry;
-        if let Some(ref shm) = self.daemon_shm {
-            let entry = &mut shm.node_table_mut()[self.daemon_slot];
+        use crate::daemon::discovery_shm::{futex_wake, node_owned_slot_indices, TopicEntry};
+        let _registration_guard = lock_daemon_registration();
+        let Some(ref shm) = self.daemon_shm else {
+            return;
+        };
+        let slots = node_owned_slot_indices(shm.node_table(), self.daemon_slot);
+        let mut changed = false;
+        for slot in slots {
+            let table = shm.node_table_mut();
+            let entry = &mut table[slot];
             let count = (entry.sub_count as usize).min(entry.subscribed_topics.len());
             if count == 0 {
-                return;
+                continue;
             }
-            let pos = entry.subscribed_topics[..count]
+            let Some(pos) = entry.subscribed_topics[..count]
                 .iter()
-                .position(|t| t.hash == topic_hash);
-            if let Some(pos) = pos {
-                for i in pos..count - 1 {
-                    entry.subscribed_topics[i] = entry.subscribed_topics[i + 1];
-                }
-                entry.subscribed_topics[count - 1] = TopicEntry::default();
-                entry.sub_count = (count - 1) as u32;
-                shm.header().generation.fetch_add(1, Ordering::Release);
-                futex_wake(&shm.header().generation);
+                .position(|t| t.hash == topic_hash)
+            else {
+                continue;
+            };
+            for i in pos..count - 1 {
+                entry.subscribed_topics[i] = entry.subscribed_topics[i + 1];
             }
+            entry.subscribed_topics[count - 1] = TopicEntry::default();
+            entry.sub_count = (count - 1) as u32;
+            if slot != self.daemon_slot && entry.pub_count == 0 && entry.sub_count == 0 {
+                entry.clear();
+            }
+            changed = true;
+            break;
+        }
+        if changed {
+            shm.header().generation.fetch_add(1, Ordering::Release);
+            futex_wake(&shm.header().generation);
         }
     }
 
@@ -928,9 +1035,17 @@ impl Session {
             return;
         }
         if let Some(ref shm) = self.daemon_shm {
-            let entry = &mut shm.node_table_mut()[self.daemon_slot];
-            entry.state.store(3, Ordering::Release); // Leaving
+            use crate::daemon::discovery_shm::{futex_wake, node_owned_slot_indices};
+            let _registration_guard = lock_daemon_registration();
+            let slots = node_owned_slot_indices(shm.node_table(), self.daemon_slot);
+            {
+                let table = shm.node_table_mut();
+                for slot in slots {
+                    table[slot].state.store(3, Ordering::Release); // Leaving
+                }
+            }
             shm.header().generation.fetch_add(1, Ordering::Release);
+            futex_wake(&shm.header().generation);
         }
     }
 
@@ -956,19 +1071,26 @@ impl Session {
         if self.owns_daemon_slot {
             if let Some(ref shm) = self.daemon_shm {
                 use crate::daemon::discovery_shm::{
-                    futex_wake, MAX_NODE_NAME_LEN, MAX_NODE_NS_LEN,
+                    futex_wake, node_owned_slot_indices, MAX_NODE_NAME_LEN, MAX_NODE_NS_LEN,
                 };
-                let entry = &mut shm.node_table_mut()[self.daemon_slot];
+                let _registration_guard = lock_daemon_registration();
+                let slots = node_owned_slot_indices(shm.node_table(), self.daemon_slot);
                 let mut name_buf = [0u8; MAX_NODE_NAME_LEN];
                 let name_bytes = name.as_bytes();
                 let copy = name_bytes.len().min(MAX_NODE_NAME_LEN - 1);
                 name_buf[..copy].copy_from_slice(&name_bytes[..copy]);
-                entry.node_name = name_buf;
                 let mut ns_buf = [0u8; MAX_NODE_NS_LEN];
                 let ns_bytes = ns.as_bytes();
                 let copy = ns_bytes.len().min(MAX_NODE_NS_LEN - 1);
                 ns_buf[..copy].copy_from_slice(&ns_bytes[..copy]);
-                entry.node_namespace = ns_buf;
+                {
+                    let table = shm.node_table_mut();
+                    for slot in slots {
+                        let entry = &mut table[slot];
+                        entry.node_name = name_buf;
+                        entry.node_namespace = ns_buf;
+                    }
+                }
                 shm.header().generation.fetch_add(1, Ordering::Release);
                 futex_wake(&shm.header().generation);
             }
@@ -1225,6 +1347,267 @@ mod tests {
             routes,
             vec![(200u64, SocketAddr::from(([127, 0, 0, 1], 47001)))]
         );
+
+        let _ = ShmDiscovery::destroy(&name);
+    }
+
+    #[test]
+    fn one_session_registers_more_than_max_topics_per_node() {
+        use crate::daemon::discovery_shm::MAX_TOPICS_PER_NODE;
+
+        let name = format!("/qaxon_topic_overflow_test_{}", std::process::id());
+        let _ = ShmDiscovery::destroy(&name);
+        let shm = ShmDiscovery::create(&name, 4, 0).expect("create overflow test shm");
+        {
+            let table = shm.node_table_mut();
+            let local = &mut table[0];
+            local.state.store(2, Ordering::Release);
+            local.domain_id = 42;
+            local.node_id = 100;
+            local.pid = std::process::id();
+            local.proc_starttime =
+                crate::daemon::discovery_shm::read_proc_starttime(local.pid).unwrap_or(0);
+        }
+        let mut session = Session::new(100, 42);
+        session.set_daemon_shm(shm, 0, false);
+        session.set_node_name("robcraft", "/");
+
+        let qos = crate::types::QosProfile::default_sensor();
+        let total = MAX_TOPICS_PER_NODE + 50;
+        for i in 0..total {
+            let topic = format!("/robot_wildboar_{i}/camera/image_raw");
+            session.register_published_topic_with_daemon(
+                crate::types::fxhash(&topic),
+                &topic,
+                "sensor_msgs/msg/Image",
+                &qos,
+            );
+        }
+
+        let topics = session.get_topic_names_and_types();
+        assert_eq!(
+            topics.len(),
+            total,
+            "every published topic must survive discovery registration"
+        );
+        let last = format!("/robot_wildboar_{}/camera/image_raw", total - 1);
+        assert!(
+            topics
+                .iter()
+                .any(|(topic, ty)| { topic == &last && ty == "sensor_msgs/msg/Image" }),
+            "topics beyond the old per-node cap must be queryable"
+        );
+
+        drop(session);
+        let _ = ShmDiscovery::destroy(&name);
+    }
+
+    #[test]
+    fn one_session_registers_more_than_max_topics_per_node_subscriptions() {
+        use crate::daemon::discovery_shm::MAX_TOPICS_PER_NODE;
+
+        let name = format!("/qaxon_sub_overflow_test_{}", std::process::id());
+        let _ = ShmDiscovery::destroy(&name);
+        let shm = ShmDiscovery::create(&name, 4, 0).expect("create overflow test shm");
+        {
+            let table = shm.node_table_mut();
+            let local = &mut table[0];
+            local.state.store(2, Ordering::Release);
+            local.domain_id = 42;
+            local.node_id = 101;
+            local.pid = std::process::id();
+            local.proc_starttime =
+                crate::daemon::discovery_shm::read_proc_starttime(local.pid).unwrap_or(0);
+        }
+        let mut session = Session::new(101, 42);
+        session.set_daemon_shm(shm, 0, false);
+        session.set_node_name("robcraft", "/");
+
+        let qos = crate::types::QosProfile::default_sensor();
+        let total = MAX_TOPICS_PER_NODE + 17;
+        for i in 0..total {
+            let topic = format!("/robot_wildboar_{i}/depth_camera/camera_info");
+            session.register_subscribed_topic_with_daemon(
+                crate::types::fxhash(&topic),
+                &topic,
+                "sensor_msgs/msg/CameraInfo",
+                &qos,
+            );
+        }
+
+        let topics = session.get_topic_names_and_types();
+        assert_eq!(
+            topics.len(),
+            total,
+            "every subscribed topic must survive discovery registration"
+        );
+        let last = format!("/robot_wildboar_{}/depth_camera/camera_info", total - 1);
+        assert!(topics
+            .iter()
+            .any(|(topic, ty)| { topic == &last && ty == "sensor_msgs/msg/CameraInfo" }));
+
+        drop(session);
+        let _ = ShmDiscovery::destroy(&name);
+    }
+
+    #[test]
+    fn overflow_slots_are_released_when_their_topics_are_removed() {
+        use crate::daemon::discovery_shm::MAX_TOPICS_PER_NODE;
+
+        let name = format!("/qaxon_overflow_release_test_{}", std::process::id());
+        let _ = ShmDiscovery::destroy(&name);
+        let shm = ShmDiscovery::create(&name, 4, 0).expect("create overflow release shm");
+        {
+            let table = shm.node_table_mut();
+            let local = &mut table[0];
+            local.state.store(2, Ordering::Release);
+            local.domain_id = 42;
+            local.node_id = 102;
+            local.pid = std::process::id();
+            local.proc_starttime =
+                crate::daemon::discovery_shm::read_proc_starttime(local.pid).unwrap_or(0);
+        }
+        let mut session = Session::new(102, 42);
+        session.set_daemon_shm(shm, 0, false);
+        session.set_node_name("robcraft", "/");
+
+        let qos = crate::types::QosProfile::default_sensor();
+        let total = MAX_TOPICS_PER_NODE + 3;
+        let mut hashes = Vec::new();
+        for i in 0..total {
+            let topic = format!("/overflow_release_{i}");
+            let hash = crate::types::fxhash(&topic);
+            hashes.push(hash);
+            session.register_published_topic_with_daemon(
+                hash,
+                &topic,
+                "sensor_msgs/msg/Image",
+                &qos,
+            );
+        }
+        assert_eq!(session.get_topic_names_and_types().len(), total);
+        for hash in &hashes[MAX_TOPICS_PER_NODE..] {
+            session.unregister_published_topic_from_daemon(*hash);
+        }
+        assert_eq!(
+            session.get_topic_names_and_types().len(),
+            MAX_TOPICS_PER_NODE
+        );
+        let observer = ShmDiscovery::open(&name).expect("reopen observer mapping");
+        let table = observer.node_table();
+        assert!(
+            table.iter().all(|entry| !entry.is_overflow()),
+            "empty overflow slot must be released"
+        );
+
+        let _ = ShmDiscovery::destroy(&name);
+    }
+
+    #[test]
+    fn overflow_topics_resolve_remote_routes() {
+        use crate::daemon::discovery_shm::MAX_TOPICS_PER_NODE;
+
+        let name = format!("/qaxon_overflow_route_test_{}", std::process::id());
+        let _ = ShmDiscovery::destroy(&name);
+        let shm = ShmDiscovery::create(&name, 4, 0).expect("create overflow route shm");
+        let local_pid = std::process::id();
+        let local_start = crate::daemon::discovery_shm::read_proc_starttime(local_pid).unwrap_or(0);
+        {
+            let table = shm.node_table_mut();
+            let local = &mut table[0];
+            local.state.store(2, Ordering::Release);
+            local.domain_id = 42;
+            local.node_id = 100;
+            local.pid = local_pid;
+            local.proc_starttime = local_start;
+            local.node_name = [0; 128];
+            let name = b"local";
+            local.node_name[..name.len()].copy_from_slice(name);
+            local.pub_count = MAX_TOPICS_PER_NODE as u32;
+            for (i, entry) in local
+                .published_topics
+                .iter_mut()
+                .take(MAX_TOPICS_PER_NODE)
+                .enumerate()
+            {
+                entry.hash = 0x1000_0000 + i as u64;
+                entry.qos_reliability = 1;
+            }
+
+            let remote = &mut table[1];
+            remote.state.store(2, Ordering::Release);
+            remote.domain_id = 42;
+            remote.node_id = 200;
+            remote.daemon_origin = 999;
+            remote.quic_port = 47002;
+            remote.quic_addr_count = 1;
+            remote.quic_addrs[0] = [127, 0, 0, 1];
+            remote.sub_count = MAX_TOPICS_PER_NODE as u32;
+            for (i, entry) in remote
+                .subscribed_topics
+                .iter_mut()
+                .take(MAX_TOPICS_PER_NODE)
+                .enumerate()
+            {
+                entry.hash = 0x2000_0000 + i as u64;
+                entry.qos_reliability = 1;
+            }
+
+            let local_overflow = &mut table[2];
+            local_overflow.state.store(2, Ordering::Release);
+            local_overflow.domain_id = 42;
+            local_overflow.node_id = 100;
+            local_overflow.pid = local_pid;
+            local_overflow.proc_starttime = local_start;
+            local_overflow.node_name = [0; 128];
+            local_overflow.node_name[..5].copy_from_slice(b"local");
+            local_overflow.overflow_of = 1;
+            local_overflow.pub_count = 1;
+            local_overflow.published_topics[0] = TopicEntry {
+                hash: ROUTE_TOPIC,
+                qos_reliability: 1,
+                ..Default::default()
+            };
+
+            let remote_overflow = &mut table[3];
+            remote_overflow.state.store(2, Ordering::Release);
+            remote_overflow.domain_id = 42;
+            remote_overflow.node_id = 200;
+            remote_overflow.daemon_origin = 999;
+            remote_overflow.quic_port = 47002;
+            remote_overflow.quic_addr_count = 1;
+            remote_overflow.quic_addrs[0] = [127, 0, 0, 1];
+            remote_overflow.overflow_of = 2;
+            remote_overflow.sub_count = 1;
+            remote_overflow.subscribed_topics[0] = TopicEntry {
+                hash: ROUTE_TOPIC,
+                qos_reliability: 1,
+                ..Default::default()
+            };
+        }
+        let mut session = Session::new(100, 42);
+        session.set_daemon_shm(shm, 0, false);
+
+        let peers = session.seed_remote_service_route(ROUTE_TOPIC);
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].0, 200);
+        assert_eq!(peers[0].1, 999);
+        assert_eq!(peers[0].2, vec![SocketAddr::from(([127, 0, 0, 1], 47002))]);
+
+        let (sessions, reliable) = session.direct_remote_sessions(ROUTE_TOPIC);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].node_id, 200);
+        assert!(reliable);
+
+        let routes = session.daemon_remote_topic_routes(ROUTE_TOPIC);
+        assert_eq!(
+            routes,
+            vec![(200u64, SocketAddr::from(([127, 0, 0, 1], 47002)))]
+        );
+
+        let (hosts, reliable) = session.direct_remote_hosts(ROUTE_TOPIC);
+        assert_eq!(hosts, vec![999]);
+        assert!(reliable);
 
         let _ = ShmDiscovery::destroy(&name);
     }

@@ -14,7 +14,9 @@ use ring::rand::{SecureRandom, SystemRandom};
 
 use qaxon_core::broker::transport::BrokerTransport;
 use qaxon_core::daemon::discovery_shm::topic_entry_qos_compatible;
-use qaxon_core::daemon::discovery_shm::{futex_wake, MatchEntry};
+use qaxon_core::daemon::discovery_shm::{
+    futex_wake, node_published_topics, node_subscribed_topics, MatchEntry, NodeTableEntry,
+};
 use qaxon_core::daemon::discovery_shm::{
     shm_name, ShmDiscovery, MAX_MATCHES, MAX_NODES, MAX_NODE_NAME_LEN, MAX_NODE_NS_LEN,
     MAX_QUIC_ADDRS, MAX_TOPICS_PER_NODE, MAX_TOPIC_NAME_LEN, MAX_TOPIC_TYPE_LEN,
@@ -956,6 +958,56 @@ fn push_match_for_all_addrs_dedup(
     }
 }
 
+#[derive(Clone, Copy)]
+struct EndpointMeta {
+    node_id: u64,
+    port: u16,
+    addr_count: usize,
+    addrs: [[u8; 4]; MAX_QUIC_ADDRS],
+}
+
+fn endpoint_meta(entry: &NodeTableEntry) -> EndpointMeta {
+    EndpointMeta {
+        node_id: entry.node_id,
+        port: entry.quic_port,
+        addr_count: (entry.quic_addr_count as usize).min(MAX_QUIC_ADDRS),
+        addrs: entry.quic_addrs,
+    }
+}
+
+fn add_remote_matches(
+    node_table: &mut [NodeTableEntry],
+    target_slot: usize,
+    source: &EndpointMeta,
+    topic_hash: u64,
+) -> usize {
+    let target = &mut node_table[target_slot];
+    let mut count = (target.match_count as usize).min(MAX_MATCHES);
+    let mut added = 0usize;
+    for &addr in source.addrs.iter().take(source.addr_count) {
+        if count >= MAX_MATCHES {
+            break;
+        }
+        let entry = MatchEntry {
+            node_id: source.node_id,
+            topic_hash,
+            port: source.port,
+            addr,
+        };
+        if !target.remote_matches[..count].iter().any(|m| {
+            m.node_id == entry.node_id && m.topic_hash == entry.topic_hash && m.addr == entry.addr
+        }) {
+            target.remote_matches[count] = entry;
+            count += 1;
+            added += 1;
+        }
+    }
+    if added > 0 {
+        target.match_count = count as u32;
+    }
+    added
+}
+
 fn process_pending_registrations(
     shm: &ShmDiscovery,
     topology_changed: &std::sync::atomic::AtomicBool,
@@ -969,17 +1021,24 @@ fn process_pending_registrations(
             node_table[i].state.store(2, Ordering::Release);
             topology_changed.store(true, Ordering::Release);
             activated = true;
+            if node_table[i].is_overflow() {
+                continue;
+            }
 
             let domain_id = node_table[i].domain_id;
-            let sub_count = node_table[i].sub_count;
-            let pub_count = node_table[i].pub_count;
-            let sub_entries: Vec<qaxon_core::daemon::discovery_shm::TopicEntry> =
-                node_table[i].subscribed_topics[..sub_count as usize].to_vec();
+            let i_subs: Vec<qaxon_core::daemon::discovery_shm::TopicEntry> =
+                node_subscribed_topics(node_table, i).cloned().collect();
+            let i_pubs: Vec<qaxon_core::daemon::discovery_shm::TopicEntry> =
+                node_published_topics(node_table, i).cloned().collect();
+            let i_meta = endpoint_meta(&node_table[i]);
 
             let mut my_matches: Vec<MatchEntry> = Vec::new();
 
             for j in 0..node_table.len() {
                 if i == j {
+                    continue;
+                }
+                if node_table[j].is_overflow() {
                     continue;
                 }
                 if node_table[j].state.load(Ordering::Acquire) != 2 {
@@ -988,90 +1047,55 @@ fn process_pending_registrations(
                 if node_table[j].domain_id != domain_id {
                     continue;
                 }
-
-                let j_pub_count = node_table[j].pub_count;
-                let j_sub_count = node_table[j].sub_count;
+                let j_meta = endpoint_meta(&node_table[j]);
 
                 // i subscribes to j's published topics → add match to i (pointing to j)
-                for pub_entry in &node_table[j].published_topics[..j_pub_count as usize] {
-                    if sub_entries.iter().any(|s| {
+                let j_pubs: Vec<qaxon_core::daemon::discovery_shm::TopicEntry> =
+                    node_published_topics(node_table, j).cloned().collect();
+                for pub_entry in &j_pubs {
+                    if i_subs.iter().any(|s| {
                         s.hash == pub_entry.hash && topic_entry_qos_compatible(pub_entry, s)
                     }) {
-                        let port = node_table[j].quic_port;
-                        let count = node_table[j].quic_addr_count;
-                        let addrs = &node_table[j].quic_addrs;
                         push_matches_for_all_addrs(
                             &mut my_matches,
-                            node_table[j].node_id,
+                            j_meta.node_id,
                             pub_entry.hash,
-                            port,
-                            addrs,
-                            count as usize,
+                            j_meta.port,
+                            &j_meta.addrs,
+                            j_meta.addr_count,
                         );
                     }
                 }
 
                 // j subscribes to i's published topics → add match to j (pointing to i)
                 // AND add match to i (pointing to j)
-                // Only the hashes are needed for the common miss. Copying full
-                // 288-byte TopicEntry values per (i, j) pair was a large
-                // discovery cost; look up the matching entry only on a hit.
-                let j_sub_hashes: std::collections::HashSet<u64> = node_table[j].subscribed_topics
-                    [..j_sub_count as usize]
-                    .iter()
-                    .map(|entry| entry.hash)
-                    .collect();
-                for pub_entry in &node_table[i].published_topics[..pub_count as usize] {
+                let j_sub_hashes: std::collections::HashSet<u64> =
+                    node_subscribed_topics(node_table, j)
+                        .map(|entry| entry.hash)
+                        .collect();
+                if j_sub_hashes.is_empty() {
+                    continue;
+                }
+                let j_subs: Vec<qaxon_core::daemon::discovery_shm::TopicEntry> =
+                    node_subscribed_topics(node_table, j).cloned().collect();
+                for pub_entry in &i_pubs {
                     if j_sub_hashes.contains(&pub_entry.hash)
-                        && node_table[j].subscribed_topics[..j_sub_count as usize]
-                            .iter()
-                            .any(|s| {
-                                s.hash == pub_entry.hash && topic_entry_qos_compatible(pub_entry, s)
-                            })
+                        && j_subs.iter().any(|s| {
+                            s.hash == pub_entry.hash && topic_entry_qos_compatible(pub_entry, s)
+                        })
                     {
-                        // Add match to j pointing to i (all IPs of i)
-                        {
-                            let i_port = node_table[i].quic_port;
-                            let i_count = node_table[i].quic_addr_count;
-                            let i_addrs = &node_table[i].quic_addrs;
-                            let limit = std::cmp::min(i_count as usize, MAX_QUIC_ADDRS);
-                            let j_cur = node_table[j].match_count as usize;
-                            let j_space = MAX_MATCHES.saturating_sub(j_cur);
-                            let to_add = std::cmp::min(limit, j_space);
-                            let mut added = 0usize;
-                            for &addr in i_addrs.iter().take(to_add) {
-                                let entry = MatchEntry {
-                                    node_id: node_table[i].node_id,
-                                    topic_hash: pub_entry.hash,
-                                    port: i_port,
-                                    addr,
-                                };
-                                if !node_table[j].remote_matches[..j_cur].iter().any(|m| {
-                                    m.node_id == entry.node_id
-                                        && m.topic_hash == entry.topic_hash
-                                        && m.addr == entry.addr
-                                }) {
-                                    node_table[j].remote_matches[j_cur + added] = entry;
-                                    added += 1;
-                                }
-                            }
-                            if added > 0 {
-                                node_table[j].match_count += added as u32;
-                                node_table[j].response_gen.fetch_add(1, Ordering::Release);
-                                futex_wake(&node_table[j].response_gen);
-                            }
+                        let added = add_remote_matches(node_table, j, &i_meta, pub_entry.hash);
+                        if added > 0 {
+                            node_table[j].response_gen.fetch_add(1, Ordering::Release);
+                            futex_wake(&node_table[j].response_gen);
                         }
-                        // Add match to i (my_matches) pointing to j
-                        let j_port = node_table[j].quic_port;
-                        let j_count = node_table[j].quic_addr_count;
-                        let j_addrs = &node_table[j].quic_addrs;
                         push_match_for_all_addrs_dedup(
                             &mut my_matches,
-                            node_table[j].node_id,
+                            j_meta.node_id,
                             pub_entry.hash,
-                            j_port,
-                            j_addrs,
-                            j_count as usize,
+                            j_meta.port,
+                            &j_meta.addrs,
+                            j_meta.addr_count,
                         );
                     }
                 }
@@ -1083,6 +1107,7 @@ fn process_pending_registrations(
                     shm.find_slot_by_node_id(m.node_id)
                         .is_some_and(|idx| node_table[idx].state.load(Ordering::Acquire) == 2)
                 })
+                .take(MAX_MATCHES)
                 .collect();
 
             for (k, m) in validated_matches.iter().enumerate() {
@@ -1100,104 +1125,60 @@ fn process_pending_registrations(
 
 fn process_topic_updates(shm: &ShmDiscovery, topology_changed: &std::sync::atomic::AtomicBool) {
     let node_table = shm.node_table_mut();
-    for i in 0..node_table.len() {
-        if node_table[i].state.load(Ordering::Acquire) != 2 {
+    let node_count = node_table.len();
+    let mut published: Vec<Vec<qaxon_core::daemon::discovery_shm::TopicEntry>> =
+        (0..node_count).map(|_| Vec::new()).collect();
+    let mut subscribed: Vec<Vec<qaxon_core::daemon::discovery_shm::TopicEntry>> =
+        (0..node_count).map(|_| Vec::new()).collect();
+    for slot in 0..node_count {
+        if node_table[slot].is_overflow() || node_table[slot].state.load(Ordering::Acquire) != 2 {
+            continue;
+        }
+        published[slot] = node_published_topics(node_table, slot).cloned().collect();
+        subscribed[slot] = node_subscribed_topics(node_table, slot).cloned().collect();
+    }
+
+    for i in 0..node_count {
+        if node_table[i].is_overflow()
+            || node_table[i].state.load(Ordering::Acquire) != 2
+            || published[i].is_empty()
+        {
             continue;
         }
         let domain_id = node_table[i].domain_id;
-        let pub_count = node_table[i].pub_count;
-        if pub_count == 0 {
-            continue;
-        }
+        let i_meta = endpoint_meta(&node_table[i]);
 
-        for j in 0..node_table.len() {
+        for j in 0..node_count {
             if i == j {
+                continue;
+            }
+            if node_table[j].is_overflow() {
                 continue;
             }
             if node_table[j].state.load(Ordering::Acquire) != 2 {
                 continue;
             }
-            if node_table[j].domain_id != domain_id {
+            if node_table[j].domain_id != domain_id || subscribed[j].is_empty() {
                 continue;
             }
-
-            let sub_count = node_table[j].sub_count;
-            if sub_count == 0 {
-                continue;
-            }
+            let j_meta = endpoint_meta(&node_table[j]);
 
             let mut j_changed = false;
             let mut i_changed = false;
-            for pub_entry in &node_table[i].published_topics[..pub_count as usize] {
-                let subscribed = node_table[j].subscribed_topics[..sub_count as usize]
+            for pub_entry in &published[i] {
+                let subscribed_j = subscribed[j]
                     .iter()
                     .any(|s| s.hash == pub_entry.hash && topic_entry_qos_compatible(pub_entry, s));
-                if !subscribed {
+                if !subscribed_j {
                     continue;
                 }
-
                 // Add matches to j (pointing to i) for all IPs of i
-                {
-                    let i_port = node_table[i].quic_port;
-                    let i_count = node_table[i].quic_addr_count;
-                    let i_addrs = &node_table[i].quic_addrs;
-                    let limit = std::cmp::min(i_count as usize, MAX_QUIC_ADDRS);
-                    let j_cur = node_table[j].match_count as usize;
-                    let j_space = MAX_MATCHES.saturating_sub(j_cur);
-                    let to_add = std::cmp::min(limit, j_space);
-                    let mut added = 0usize;
-                    for &addr in i_addrs.iter().take(to_add) {
-                        let entry = MatchEntry {
-                            node_id: node_table[i].node_id,
-                            topic_hash: pub_entry.hash,
-                            port: i_port,
-                            addr,
-                        };
-                        if !node_table[j].remote_matches[..j_cur].iter().any(|m| {
-                            m.node_id == entry.node_id
-                                && m.topic_hash == entry.topic_hash
-                                && m.addr == entry.addr
-                        }) {
-                            node_table[j].remote_matches[j_cur + added] = entry;
-                            added += 1;
-                        }
-                    }
-                    if added > 0 {
-                        node_table[j].match_count += added as u32;
-                        j_changed = true;
-                    }
+                if add_remote_matches(node_table, j, &i_meta, pub_entry.hash) > 0 {
+                    j_changed = true;
                 }
-
                 // Add matches to i (pointing to j) for all IPs of j
-                {
-                    let j_port = node_table[j].quic_port;
-                    let j_count = node_table[j].quic_addr_count;
-                    let j_addrs = &node_table[j].quic_addrs;
-                    let limit = std::cmp::min(j_count as usize, MAX_QUIC_ADDRS);
-                    let i_cur = node_table[i].match_count as usize;
-                    let i_space = MAX_MATCHES.saturating_sub(i_cur);
-                    let to_add = std::cmp::min(limit, i_space);
-                    let mut added = 0usize;
-                    for &addr in j_addrs.iter().take(to_add) {
-                        let entry = MatchEntry {
-                            node_id: node_table[j].node_id,
-                            topic_hash: pub_entry.hash,
-                            port: j_port,
-                            addr,
-                        };
-                        if !node_table[i].remote_matches[..i_cur].iter().any(|m| {
-                            m.node_id == entry.node_id
-                                && m.topic_hash == entry.topic_hash
-                                && m.addr == entry.addr
-                        }) {
-                            node_table[i].remote_matches[i_cur + added] = entry;
-                            added += 1;
-                        }
-                    }
-                    if added > 0 {
-                        node_table[i].match_count += added as u32;
-                        i_changed = true;
-                    }
+                if add_remote_matches(node_table, i, &j_meta, pub_entry.hash) > 0 {
+                    i_changed = true;
                 }
             }
 
@@ -1306,6 +1287,7 @@ fn clear_node_table_slot(
     entry.node_id = 0;
     entry.domain_id = 0;
     entry.pub_count = 0;
+    entry.overflow_of = 0;
     entry.sub_count = 0;
     entry.match_count = 0;
     entry.pid = 0;
@@ -1380,6 +1362,7 @@ fn process_departed_nodes_with_claim_reclaim(
             entry.node_id = 0;
             entry.domain_id = 0;
             entry.pub_count = 0;
+            entry.overflow_of = 0;
             entry.sub_count = 0;
             entry.match_count = 0;
             entry.pid = 0;
@@ -1492,6 +1475,7 @@ fn process_departed_nodes_with_claim_reclaim(
                 entry.node_id = 0;
                 entry.domain_id = 0;
                 entry.pub_count = 0;
+                entry.overflow_of = 0;
                 entry.sub_count = 0;
                 entry.match_count = 0;
                 entry.pid = 0;
@@ -1562,6 +1546,7 @@ fn process_departed_nodes_with_claim_reclaim(
                 entry.node_id = 0;
                 entry.domain_id = 0;
                 entry.pub_count = 0;
+                entry.overflow_of = 0;
                 entry.sub_count = 0;
                 entry.match_count = 0;
                 entry.pid = 0;
@@ -1637,6 +1622,7 @@ fn process_departed_nodes_with_claim_reclaim(
             entry.node_id = 0;
             entry.domain_id = 0;
             entry.pub_count = 0;
+            entry.overflow_of = 0;
             entry.sub_count = 0;
             entry.match_count = 0;
             entry.pid = 0;
@@ -1712,6 +1698,7 @@ fn process_departed_nodes_with_claim_reclaim(
             entry.node_id = 0;
             entry.domain_id = 0;
             entry.pub_count = 0;
+            entry.overflow_of = 0;
             entry.sub_count = 0;
             entry.match_count = 0;
             entry.pid = 0;
@@ -2787,521 +2774,12 @@ fn main() {
                                                                     dom
                                                                 );
                                                                 {
-                                                                    let node_table =
-                                                                        shm.node_table_mut();
-                                                                    let max = std::cmp::min(
-                                                                        MAX_NODES,
-                                                                        node_table.len()
+                                                                    qaxon_core::daemon::peer_sync::merge_remote_nodes(
+                                                                        &shm,
+                                                                        daemon_id_val,
+                                                                        dom,
+                                                                        &nodes,
                                                                     );
-                                                                    let mut cleared_node_ids: Vec<u64> =
-                                                                        Vec::new();
-                                                                    for entry in node_table.iter_mut() {
-                                                                        if
-                                                                            entry.state.load(
-                                                                                Ordering::Acquire
-                                                                            ) != 0 &&
-                                                                            entry.daemon_origin ==
-                                                                                daemon_id_val &&
-                                                                            // This exchange only covers one domain; never clear the
-                                                                            // peer's nodes in other shared domains, or they would flap
-                                                                            // and their routes would tear down on every sync round.
-                                                                            entry.domain_id ==
-                                                                                dom &&
-                                                                            !nodes
-                                                                                .iter()
-                                                                                .any(
-                                                                                    |node|
-                                                                                        node.node_id ==
-                                                                                        entry.node_id
-                                                                                )
-                                                                        {
-                                                                            let nid = entry.node_id;
-                                                                            entry.state.store(
-                                                                                0,
-                                                                                Ordering::Release
-                                                                            );
-                                                                            entry.node_id = 0;
-                                                                            entry.domain_id = 0;
-                                                                            entry.pub_count = 0;
-                                                                            entry.sub_count = 0;
-                                                                            entry.match_count = 0;
-                                                                            entry.daemon_origin = 0;
-                                                                            entry.pid = 0;
-                                                                            entry.last_seen_secs = 0;
-                                                                            entry.quic_addr_count = 0;
-                                                                            entry.response_gen.store(
-                                                                                0,
-                                                                                Ordering::Release
-                                                                            );
-                                                                            entry.node_name = [
-                                                                                0u8;
-                                                                                MAX_NODE_NAME_LEN
-                                                                            ];
-                                                                            entry.node_namespace = [
-                                                                                0u8;
-                                                                                MAX_NODE_NS_LEN
-                                                                            ];
-                                                                            for t in entry.published_topics.iter_mut() {
-                                                                                *t =
-                                                                                    qaxon_core::daemon::discovery_shm::TopicEntry {
-                                                                                        hash: 0,
-                                                                                        type_hash: 0,
-                                                                                        qos_reliability: 0,
-                                                                                        qos_durability: 0,
-                                                                                        qos_history_kind: 0,
-                                                                                        qos_history_depth: 0,
-                                                                                        qos_deadline_sec: 0,
-                                                                                        qos_deadline_nsec: 0,
-                                                                                        qos_lifespan_sec: 0,
-                                                                                        qos_lifespan_nsec: 0,
-                                                                                        qos_liveliness: 0,
-                                                                                        qos_liveliness_lease_sec: 0,
-                                                                                        qos_liveliness_lease_nsec: 0,
-                                                                                        topic_name: [
-                                                                                            0u8;
-                                                                                            MAX_TOPIC_NAME_LEN
-                                                                                        ],
-                                                                                        topic_type: [
-                                                                                            0u8;
-                                                                                            MAX_TOPIC_TYPE_LEN
-                                                                                        ],
-                                                                                        ..Default::default()
-                                                                                    };
-                                                                            }
-                                                                            for t in entry.subscribed_topics.iter_mut() {
-                                                                                *t =
-                                                                                    qaxon_core::daemon::discovery_shm::TopicEntry {
-                                                                                        hash: 0,
-                                                                                        type_hash: 0,
-                                                                                        qos_reliability: 0,
-                                                                                        qos_durability: 0,
-                                                                                        qos_history_kind: 0,
-                                                                                        qos_history_depth: 0,
-                                                                                        qos_deadline_sec: 0,
-                                                                                        qos_deadline_nsec: 0,
-                                                                                        qos_lifespan_sec: 0,
-                                                                                        qos_lifespan_nsec: 0,
-                                                                                        qos_liveliness: 0,
-                                                                                        qos_liveliness_lease_sec: 0,
-                                                                                        qos_liveliness_lease_nsec: 0,
-                                                                                        topic_name: [
-                                                                                            0u8;
-                                                                                            MAX_TOPIC_NAME_LEN
-                                                                                        ],
-                                                                                        topic_type: [
-                                                                                            0u8;
-                                                                                            MAX_TOPIC_TYPE_LEN
-                                                                                        ],
-                                                                                        ..Default::default()
-                                                                                    };
-                                                                            }
-                                                                            for m in entry.remote_matches.iter_mut() {
-                                                                                *m = MatchEntry {
-                                                                                    node_id: 0,
-                                                                                    topic_hash: 0,
-                                                                                    port: 0,
-                                                                                    addr: [0u8; 4],
-                                                                                };
-                                                                            }
-                                                                            if nid != 0 {
-                                                                                cleared_node_ids.push(
-                                                                                    nid
-                                                                                );
-                                                                            }
-                                                                        }
-                                                                    }
-                                                                    for nid in &cleared_node_ids {
-                                                                        remove_matches_for_node(
-                                                                            node_table,
-                                                                            *nid
-                                                                        );
-                                                                    }
-                                                                    for node in &nodes {
-                                                                        let existing_slot =
-                                                                            (0..max).find(|idx| {
-                                                                                let e =
-                                                                                    &node_table
-                                                                                        [*idx];
-                                                                                e.state.load(
-                                                                                    Ordering::Acquire
-                                                                                ) != 0 &&
-                                                                                    e.node_id ==
-                                                                                        node.node_id &&
-                                                                                    e.daemon_origin ==
-                                                                                        daemon_id_val &&
-                                                                                    e.domain_id ==
-                                                                                        node.domain_id
-                                                                            });
-                                                                        let slot =
-                                                                            existing_slot.or_else(||
-                                                                                (0..max).find(
-                                                                                    |idx| {
-                                                                                        node_table[
-                                                                                            *idx
-                                                                                        ].state.load(
-                                                                                            Ordering::Acquire
-                                                                                        ) == 0
-                                                                                    }
-                                                                                )
-                                                                            );
-                                                                        if let Some(idx) = slot {
-                                                                            let endpoints_changed =
-                                                                                existing_slot
-                                                                                    .map(
-                                                                                        |existing|
-                                                                                            !qaxon_core::daemon::peer_sync::peer_node_endpoints_match(
-                                                                                                &node_table[
-                                                                                                    existing
-                                                                                                ],
-                                                                                                node
-                                                                                            )
-                                                                                    )
-                                                                                    .unwrap_or(
-                                                                                        false
-                                                                                    );
-                                                                            if endpoints_changed {
-                                                                                remove_matches_for_node(
-                                                                                    node_table,
-                                                                                    node.node_id
-                                                                                );
-                                                                            }
-                                                                            let entry =
-                                                                                &mut node_table[
-                                                                                    idx
-                                                                                ];
-                                                                            let is_new =
-                                                                                existing_slot.is_none();
-                                                                            entry.node_id =
-                                                                                node.node_id;
-                                                                            entry.domain_id =
-                                                                                node.domain_id;
-                                                                            entry.pid = 0;
-                                                                            entry.quic_port =
-                                                                                node.quic_port;
-                                                                            let addr_count =
-                                                                                node.quic_addrs
-                                                                                    .len()
-                                                                                    .min(
-                                                                                        MAX_QUIC_ADDRS
-                                                                                    );
-                                                                            for (
-                                                                                k,
-                                                                                a,
-                                                                            ) in node.quic_addrs
-                                                                                .iter()
-                                                                                .take(addr_count)
-                                                                                .enumerate() {
-                                                                                entry.quic_addrs[
-                                                                                    k
-                                                                                ] = *a;
-                                                                            }
-                                                                            entry.quic_addr_count =
-                                                                                addr_count as u32;
-                                                                            entry.daemon_origin =
-                                                                                daemon_id_val;
-                                                                            entry.last_seen_secs =
-                                                                                std::time::SystemTime
-                                                                                    ::now()
-                                                                                    .duration_since(
-                                                                                        std::time::UNIX_EPOCH
-                                                                                    )
-                                                                                    .unwrap_or_default()
-                                                                                    .as_secs();
-                                                                            entry.pub_count =
-                                                                                std::cmp::min(
-                                                                                    node.published_topics.len() as u32,
-                                                                                    MAX_TOPICS_PER_NODE as u32
-                                                                                );
-                                                                            entry.sub_count =
-                                                                                std::cmp::min(
-                                                                                    node.subscribed_topics.len() as u32,
-                                                                                    MAX_TOPICS_PER_NODE as u32
-                                                                                );
-                                                                            for (
-                                                                                k,
-                                                                                topic,
-                                                                            ) in node.published_topics
-                                                                                .iter()
-                                                                                .take(
-                                                                                    MAX_TOPICS_PER_NODE
-                                                                                )
-                                                                                .enumerate() {
-                                                                                let mut name_buf = [
-                                                                                    0u8;
-                                                                                    MAX_TOPIC_NAME_LEN
-                                                                                ];
-                                                                                let name_bytes =
-                                                                                    topic.name.as_bytes();
-                                                                                let copy =
-                                                                                    name_bytes
-                                                                                        .len()
-                                                                                        .min(
-                                                                                            MAX_TOPIC_NAME_LEN -
-                                                                                                1
-                                                                                        );
-                                                                                name_buf[
-                                                                                    ..copy
-                                                                                ].copy_from_slice(
-                                                                                    &name_bytes
-                                                                                        [..copy]
-                                                                                );
-                                                                                let mut type_buf = [
-                                                                                    0u8;
-                                                                                    MAX_TOPIC_TYPE_LEN
-                                                                                ];
-                                                                                let type_bytes =
-                                                                                    topic.topic_type.as_bytes();
-                                                                                let copy =
-                                                                                    type_bytes
-                                                                                        .len()
-                                                                                        .min(
-                                                                                            MAX_TOPIC_TYPE_LEN -
-                                                                                                1
-                                                                                        );
-                                                                                type_buf[
-                                                                                    ..copy
-                                                                                ].copy_from_slice(
-                                                                                    &type_bytes
-                                                                                        [..copy]
-                                                                                );
-                                                                                let mut node_name_buf =
-                                                                                    [
-                                                                                        0u8;
-                                                                                        MAX_NODE_NAME_LEN
-                                                                                    ];
-                                                                                let node_name_bytes =
-                                                                                    topic.node_name.as_bytes();
-                                                                                let copy =
-                                                                                    node_name_bytes
-                                                                                        .len()
-                                                                                        .min(
-                                                                                            MAX_NODE_NAME_LEN -
-                                                                                                1
-                                                                                        );
-                                                                                node_name_buf[
-                                                                                    ..copy
-                                                                                ].copy_from_slice(
-                                                                                    &node_name_bytes
-                                                                                        [..copy]
-                                                                                );
-                                                                                let mut node_ns_buf =
-                                                                                    [
-                                                                                        0u8;
-                                                                                        MAX_NODE_NS_LEN
-                                                                                    ];
-                                                                                let node_ns_bytes =
-                                                                                    topic.node_namespace.as_bytes();
-                                                                                let copy =
-                                                                                    node_ns_bytes
-                                                                                        .len()
-                                                                                        .min(
-                                                                                            MAX_NODE_NS_LEN -
-                                                                                                1
-                                                                                        );
-                                                                                node_ns_buf[
-                                                                                    ..copy
-                                                                                ].copy_from_slice(
-                                                                                    &node_ns_bytes
-                                                                                        [..copy]
-                                                                                );
-                                                                                entry.published_topics[
-                                                                                    k
-                                                                                ] = qaxon_core::daemon::discovery_shm::TopicEntry {
-                                                                                    hash: topic.hash,
-                                                                                    type_hash: topic.type_hash,
-                                                                                    qos_reliability: topic.qos_reliability,
-                                                                                    qos_durability: topic.qos_durability,
-                                                                                    qos_history_kind: topic.qos_history_kind,
-                                                                                    qos_history_depth: topic.qos_history_depth,
-                                                                                    qos_deadline_sec: topic.qos_deadline_sec,
-                                                                                    qos_deadline_nsec: topic.qos_deadline_nsec,
-                                                                                    qos_lifespan_sec: topic.qos_lifespan_sec,
-                                                                                    qos_lifespan_nsec: topic.qos_lifespan_nsec,
-                                                                                    qos_liveliness: topic.qos_liveliness,
-                                                                                    qos_liveliness_lease_sec: topic.qos_liveliness_lease_sec,
-                                                                                    qos_liveliness_lease_nsec: topic.qos_liveliness_lease_nsec,
-                                                                                    topic_name: name_buf,
-                                                                                    topic_type: type_buf,
-                                                                                    node_name: node_name_buf,
-                                                                                    node_namespace: node_ns_buf,
-                                                                                };
-                                                                            }
-                                                                            for (
-                                                                                k,
-                                                                                topic,
-                                                                            ) in node.subscribed_topics
-                                                                                .iter()
-                                                                                .take(
-                                                                                    MAX_TOPICS_PER_NODE
-                                                                                )
-                                                                                .enumerate() {
-                                                                                let mut name_buf = [
-                                                                                    0u8;
-                                                                                    MAX_TOPIC_NAME_LEN
-                                                                                ];
-                                                                                let name_bytes =
-                                                                                    topic.name.as_bytes();
-                                                                                let copy =
-                                                                                    name_bytes
-                                                                                        .len()
-                                                                                        .min(
-                                                                                            MAX_TOPIC_NAME_LEN -
-                                                                                                1
-                                                                                        );
-                                                                                name_buf[
-                                                                                    ..copy
-                                                                                ].copy_from_slice(
-                                                                                    &name_bytes
-                                                                                        [..copy]
-                                                                                );
-                                                                                let mut type_buf = [
-                                                                                    0u8;
-                                                                                    MAX_TOPIC_TYPE_LEN
-                                                                                ];
-                                                                                let type_bytes =
-                                                                                    topic.topic_type.as_bytes();
-                                                                                let copy =
-                                                                                    type_bytes
-                                                                                        .len()
-                                                                                        .min(
-                                                                                            MAX_TOPIC_TYPE_LEN -
-                                                                                                1
-                                                                                        );
-                                                                                type_buf[
-                                                                                    ..copy
-                                                                                ].copy_from_slice(
-                                                                                    &type_bytes
-                                                                                        [..copy]
-                                                                                );
-                                                                                let mut node_name_buf =
-                                                                                    [
-                                                                                        0u8;
-                                                                                        MAX_NODE_NAME_LEN
-                                                                                    ];
-                                                                                let node_name_bytes =
-                                                                                    topic.node_name.as_bytes();
-                                                                                let copy =
-                                                                                    node_name_bytes
-                                                                                        .len()
-                                                                                        .min(
-                                                                                            MAX_NODE_NAME_LEN -
-                                                                                                1
-                                                                                        );
-                                                                                node_name_buf[
-                                                                                    ..copy
-                                                                                ].copy_from_slice(
-                                                                                    &node_name_bytes
-                                                                                        [..copy]
-                                                                                );
-                                                                                let mut node_ns_buf =
-                                                                                    [
-                                                                                        0u8;
-                                                                                        MAX_NODE_NS_LEN
-                                                                                    ];
-                                                                                let node_ns_bytes =
-                                                                                    topic.node_namespace.as_bytes();
-                                                                                let copy =
-                                                                                    node_ns_bytes
-                                                                                        .len()
-                                                                                        .min(
-                                                                                            MAX_NODE_NS_LEN -
-                                                                                                1
-                                                                                        );
-                                                                                node_ns_buf[
-                                                                                    ..copy
-                                                                                ].copy_from_slice(
-                                                                                    &node_ns_bytes
-                                                                                        [..copy]
-                                                                                );
-                                                                                entry.subscribed_topics[
-                                                                                    k
-                                                                                ] = qaxon_core::daemon::discovery_shm::TopicEntry {
-                                                                                    hash: topic.hash,
-                                                                                    type_hash: topic.type_hash,
-                                                                                    qos_reliability: topic.qos_reliability,
-                                                                                    qos_durability: topic.qos_durability,
-                                                                                    qos_history_kind: topic.qos_history_kind,
-                                                                                    qos_history_depth: topic.qos_history_depth,
-                                                                                    qos_deadline_sec: topic.qos_deadline_sec,
-                                                                                    qos_deadline_nsec: topic.qos_deadline_nsec,
-                                                                                    qos_lifespan_sec: topic.qos_lifespan_sec,
-                                                                                    qos_lifespan_nsec: topic.qos_lifespan_nsec,
-                                                                                    qos_liveliness: topic.qos_liveliness,
-                                                                                    qos_liveliness_lease_sec: topic.qos_liveliness_lease_sec,
-                                                                                    qos_liveliness_lease_nsec: topic.qos_liveliness_lease_nsec,
-                                                                                    topic_name: name_buf,
-                                                                                    topic_type: type_buf,
-                                                                                    node_name: node_name_buf,
-                                                                                    node_namespace: node_ns_buf,
-                                                                                };
-                                                                            }
-                                                                            {
-                                                                                let mut name_buf = [
-                                                                                    0u8;
-                                                                                    MAX_NODE_NAME_LEN
-                                                                                ];
-                                                                                let name_bytes =
-                                                                                    node.node_name.as_bytes();
-                                                                                let copy =
-                                                                                    name_bytes
-                                                                                        .len()
-                                                                                        .min(
-                                                                                            MAX_NODE_NAME_LEN -
-                                                                                                1
-                                                                                        );
-                                                                                name_buf[
-                                                                                    ..copy
-                                                                                ].copy_from_slice(
-                                                                                    &name_bytes
-                                                                                        [..copy]
-                                                                                );
-                                                                                entry.node_name =
-                                                                                    name_buf;
-                                                                            }
-                                                                            {
-                                                                                let mut ns_buf = [
-                                                                                    0u8;
-                                                                                    MAX_NODE_NS_LEN
-                                                                                ];
-                                                                                let ns_bytes =
-                                                                                    node.node_namespace.as_bytes();
-                                                                                let copy = ns_bytes
-                                                                                    .len()
-                                                                                    .min(
-                                                                                        MAX_NODE_NS_LEN -
-                                                                                            1
-                                                                                    );
-                                                                                ns_buf[
-                                                                                    ..copy
-                                                                                ].copy_from_slice(
-                                                                                    &ns_bytes
-                                                                                        [..copy]
-                                                                                );
-                                                                                entry.node_namespace =
-                                                                                    ns_buf;
-                                                                            }
-                                                                            if is_new {
-                                                                                entry.match_count = 0;
-                                                                                entry.response_gen.store(
-                                                                                    0,
-                                                                                    Ordering::Release
-                                                                                );
-                                                                            }
-                                                                            // Publish the active state only after every field
-                                                                            // is written so a concurrent reader cannot observe
-                                                                            // a partially populated node entry.
-                                                                            entry.state.store(
-                                                                                2,
-                                                                                Ordering::Release
-                                                                            );
-                                                                        }
-                                                                    }
-                                                                    let hdr = shm.header();
-                                                                    hdr.generation.fetch_add(
-                                                                        1,
-                                                                        Ordering::Release
-                                                                    );
-                                                                    futex_wake(&hdr.generation);
                                                                 }
                                                                 process_topic_updates(
                                                                     &shm,
@@ -3387,6 +2865,7 @@ fn main() {
                         entry.node_id = 0;
                         entry.domain_id = 0;
                         entry.pub_count = 0;
+                        entry.overflow_of = 0;
                         entry.sub_count = 0;
                         entry.match_count = 0;
                         entry.daemon_origin = 0;
@@ -3682,6 +3161,89 @@ mod tests {
         assert_ne!(role_one, role_two);
         assert_ne!(role_one, 0);
         assert_ne!(role_two, 0);
+    }
+
+    #[test]
+    fn overflow_published_topics_take_part_in_daemon_matching() {
+        let name = format!("/qaxon_daemon_overflow_test_{}", std::process::id());
+        let _ = ShmDiscovery::destroy(&name);
+        let shm = ShmDiscovery::create(&name, 8, 0).unwrap();
+        let target_hash = 0x4242u64;
+        {
+            let table = shm.node_table_mut();
+            let local_pid = std::process::id();
+            let local = &mut table[0];
+            local.state.store(1, Ordering::Release); // Pending
+            local.domain_id = 42;
+            local.node_id = 100;
+            local.pid = local_pid;
+            local.quic_port = 47001;
+            local.quic_addr_count = 1;
+            local.quic_addrs[0] = [127, 0, 0, 1];
+            local.pub_count = MAX_TOPICS_PER_NODE as u32;
+            for (i, entry) in local
+                .published_topics
+                .iter_mut()
+                .take(MAX_TOPICS_PER_NODE)
+                .enumerate()
+            {
+                entry.hash = 0x7000 + i as u64;
+                entry.qos_reliability = 1;
+            }
+            let overflow = &mut table[1];
+            overflow.state.store(2, Ordering::Release);
+            overflow.domain_id = 42;
+            overflow.node_id = 100;
+            overflow.pid = local_pid;
+            overflow.overflow_of = 1;
+            overflow.pub_count = 1;
+            overflow.published_topics[0] = qaxon_core::daemon::discovery_shm::TopicEntry {
+                hash: target_hash,
+                qos_reliability: 1,
+                ..Default::default()
+            };
+
+            let remote = &mut table[2];
+            remote.state.store(2, Ordering::Release);
+            remote.domain_id = 42;
+            remote.node_id = 200;
+            remote.daemon_origin = 999;
+            remote.quic_port = 47000;
+            remote.quic_addr_count = 1;
+            remote.quic_addrs[0] = [127, 0, 0, 1];
+            remote.sub_count = 1;
+            remote.subscribed_topics[0] = qaxon_core::daemon::discovery_shm::TopicEntry {
+                hash: target_hash,
+                qos_reliability: 1,
+                ..Default::default()
+            };
+        }
+        let topology_changed = AtomicBool::new(false);
+        assert!(process_pending_registrations(&shm, &topology_changed));
+        process_topic_updates(&shm, &topology_changed);
+
+        let table = shm.node_table();
+        let local = &table[0];
+        assert!(
+            local.remote_matches[..local.match_count as usize]
+                .iter()
+                .any(|m| m.node_id == 200 && m.topic_hash == target_hash),
+            "local primary must receive a route for its overflow topic"
+        );
+        let remote = &table[2];
+        assert!(
+            remote.remote_matches[..remote.match_count as usize]
+                .iter()
+                .any(|m| m.node_id == 100 && m.topic_hash == target_hash),
+            "remote node must receive a route to the local overflow topic"
+        );
+        assert_eq!(
+            table[1].match_count, 0,
+            "overflow slot does not own matches"
+        );
+
+        drop(shm);
+        let _ = ShmDiscovery::destroy(&name);
     }
 
     #[test]

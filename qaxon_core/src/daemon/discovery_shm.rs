@@ -135,6 +135,12 @@ pub struct NodeTableEntry {
     pub published_topics: [TopicEntry; MAX_TOPICS_PER_NODE],
     pub subscribed_topics: [TopicEntry; MAX_TOPICS_PER_NODE],
     pub remote_matches: [MatchEntry; MAX_MATCHES],
+    /// 0 for a primary node slot, otherwise the primary slot index + 1 when
+    /// this slot holds additional published/subscribed topics for a node that
+    /// exceeds [`MAX_TOPICS_PER_NODE`]. The slot inherited the primary's node
+    /// identity, endpoints and liveness fields, so readers can scan the table
+    /// for topics without treating it as a separate ROS node.
+    pub overflow_of: u32,
 }
 
 impl NodeTableEntry {
@@ -146,6 +152,76 @@ impl NodeTableEntry {
             std::ptr::write_bytes(self as *mut Self, 0, 1);
         }
     }
+
+    pub fn inline_pub_count(&self) -> usize {
+        (self.pub_count as usize).min(self.published_topics.len())
+    }
+
+    pub fn inline_sub_count(&self) -> usize {
+        (self.sub_count as usize).min(self.subscribed_topics.len())
+    }
+
+    pub fn is_overflow(&self) -> bool {
+        self.overflow_of != 0
+    }
+}
+
+/// Return the primary slot followed by every active overflow slot owned by it.
+///
+/// A node whose topic list exceeds `MAX_TOPICS_PER_NODE` spills the remaining
+/// entries into spare node-table slots. Ownership is checked against the
+/// primary's identity fields so a stale overflow slot from a recycled slot can
+/// never be confused with a live node.
+pub fn node_owned_slot_indices(node_table: &[NodeTableEntry], primary: usize) -> Vec<usize> {
+    let Some(primary_entry) = node_table.get(primary) else {
+        return Vec::new();
+    };
+    let owner_tag = (primary + 1) as u32;
+    let mut slots = Vec::with_capacity(1);
+    slots.push(primary);
+    for (idx, entry) in node_table.iter().enumerate() {
+        if idx == primary {
+            continue;
+        }
+        let state = entry.state.load(Ordering::Acquire);
+        if entry.overflow_of == owner_tag
+            && state != 0
+            && state != SlotState::Leaving as u8
+            && entry.node_id == primary_entry.node_id
+            && entry.domain_id == primary_entry.domain_id
+            && entry.daemon_origin == primary_entry.daemon_origin
+            && entry.pid == primary_entry.pid
+        {
+            slots.push(idx);
+        }
+    }
+    slots
+}
+
+/// Iterate every published topic entry owned by a primary node slot.
+pub fn node_published_topics<'a>(
+    node_table: &'a [NodeTableEntry],
+    primary: usize,
+) -> impl Iterator<Item = &'a TopicEntry> + 'a {
+    node_owned_slot_indices(node_table, primary)
+        .into_iter()
+        .flat_map(move |slot| {
+            let entry = &node_table[slot];
+            entry.published_topics[..entry.inline_pub_count()].iter()
+        })
+}
+
+/// Iterate every subscribed topic entry owned by a primary node slot.
+pub fn node_subscribed_topics<'a>(
+    node_table: &'a [NodeTableEntry],
+    primary: usize,
+) -> impl Iterator<Item = &'a TopicEntry> + 'a {
+    node_owned_slot_indices(node_table, primary)
+        .into_iter()
+        .flat_map(move |slot| {
+            let entry = &node_table[slot];
+            entry.subscribed_topics[..entry.inline_sub_count()].iter()
+        })
 }
 
 #[repr(C)]
@@ -161,6 +237,10 @@ pub struct ShmHeader {
     pub max_nodes: u32,
     pub max_topics: u32,
     pub max_matches: u32,
+    /// Size of one `NodeTableEntry` in bytes. This detects stale shared-memory
+    /// segments created by a build with a different entry layout instead of
+    /// interpreting the old table with new field offsets.
+    pub entry_size: u32,
 }
 
 pub struct ShmDiscovery {
@@ -332,6 +412,7 @@ impl ShmDiscovery {
                 max_nodes,
                 max_topics: MAX_TOPICS_PER_NODE as u32,
                 max_matches: MAX_MATCHES as u32,
+                entry_size: std::mem::size_of::<NodeTableEntry>() as u32,
             });
         }
 
@@ -412,7 +493,9 @@ impl ShmDiscovery {
                 "invalid max_nodes in header",
             ));
         }
-        if hdr.max_topics != (MAX_TOPICS_PER_NODE as u32) || hdr.max_matches != (MAX_MATCHES as u32)
+        if hdr.max_topics != (MAX_TOPICS_PER_NODE as u32)
+            || hdr.max_matches != (MAX_MATCHES as u32)
+            || hdr.entry_size != std::mem::size_of::<NodeTableEntry>() as u32
         {
             unsafe {
                 let _ = munmap(std::ptr::NonNull::new(hdr_ptr.as_ptr()).unwrap(), hdr_size);

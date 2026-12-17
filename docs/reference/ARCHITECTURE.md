@@ -105,25 +105,25 @@ graph synchronization.
 
 ## Repository layout
 
-| Path | Purpose |
-|---|---|
-| `qaxon_core/src/` | Rust transport core (library) |
-| `qaxon_core/src/bin/qaxon_daemon.rs` | Discovery daemon binary |
-| `qaxon_core/src/bin/qaxon_broker.rs` | Per-host cross-host data broker binary |
-| `qaxon_core/src/broker/` | Broker link, ring bridge, relay planner, host registry |
-| `qaxon_core/src/daemon/` | Daemon discovery, graph sync, XML-RPC server |
-| `qaxon_core/tests/` | Rust integration test suites |
-| `qaxon_core/build.rs` | Cargo build script |
-| `rmw_qaxon/src/*.cpp` | ROS 2 `rmw_*` C API implementation |
-| `rmw_qaxon/include/rmw_qaxon/` | C API header and internal C++ helpers |
-| `rmw_qaxon/CMakeLists.txt` | Builds Rust via cargo, links the shared library |
-| `rmw_qaxon/plugin_description.xml` | pluginlib export for `rmw_implementation` |
-| `qkd_beta_profiles/` | Optional bundled QuKayDee SAE profiles |
-| `docker/` | Dockerfile for per-distro images |
-| `benchmarks/` | Two-container Qaxon vs CycloneDDS harness |
-| `.github/workflows/` | CI: Rust suite plus one job per ROS 2 distro |
-| `.github/scripts/functional_test.sh` | End-to-end functional test used by every CI job |
-| `docs/` | Documentation index, reference, security, development, and historical design records |
+| Path                                 | Purpose                                                                              |
+| ------------------------------------ | ------------------------------------------------------------------------------------ |
+| `qaxon_core/src/`                    | Rust transport core (library)                                                        |
+| `qaxon_core/src/bin/qaxon_daemon.rs` | Discovery daemon binary                                                              |
+| `qaxon_core/src/bin/qaxon_broker.rs` | Per-host cross-host data broker binary                                               |
+| `qaxon_core/src/broker/`             | Broker link, ring bridge, relay planner, host registry                               |
+| `qaxon_core/src/daemon/`             | Daemon discovery, graph sync, XML-RPC server                                         |
+| `qaxon_core/tests/`                  | Rust integration test suites                                                         |
+| `qaxon_core/build.rs`                | Cargo build script                                                                   |
+| `rmw_qaxon/src/*.cpp`                | ROS 2 `rmw_*` C API implementation                                                   |
+| `rmw_qaxon/include/rmw_qaxon/`       | C API header and internal C++ helpers                                                |
+| `rmw_qaxon/CMakeLists.txt`           | Builds Rust via cargo, links the shared library                                      |
+| `rmw_qaxon/plugin_description.xml`   | pluginlib export for `rmw_implementation`                                            |
+| `qkd_beta_profiles/`                 | Optional bundled QuKayDee SAE profiles                                               |
+| `docker/`                            | Dockerfile for per-distro images                                                     |
+| `benchmarks/`                        | Two-container Qaxon vs CycloneDDS harness                                            |
+| `.github/workflows/`                 | CI: Rust suite plus one job per ROS 2 distro                                         |
+| `.github/scripts/functional_test.sh` | End-to-end functional test used by every CI job                                      |
+| `docs/`                              | Documentation index, reference, security, development, and historical design records |
 
 ## The Rust core, file by file
 
@@ -133,67 +133,67 @@ one path.
 
 ### Local data plane
 
-| File | Responsibility |
-|---|---|
-| `local.rs` | POSIX SHM ring buffers: `shm_open`/`mmap`, contiguous payload spans, publisher/subscriber cursors, `eventfd` signaling, non-wrapping multi-slot allocation, overwrite recovery. The same-host data plane. |
-| `subscriber_queue.rs` | Bounded per-subscriber receive queues for the legacy per-process QUIC path, with depth policies for large sensor types. |
-| `resource.rs` | Leaky-bucket rate limiter for optional per-topic bandwidth caps. |
-| `scm.rs` | `SCM_RIGHTS` file-descriptor passing over Unix sockets, used to hand eventfds between processes. |
-| `compress.rs` | zstd compression of remote payloads above 1 KiB. The wire format is a one-byte tag (`0` = raw, `1` = zstd plus the original length), not a flag in the topic frame. |
+| File                  | Responsibility                                                                                                                                                                                            |
+| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `local.rs`            | POSIX SHM ring buffers: `shm_open`/`mmap`, contiguous payload spans, publisher/subscriber cursors, `eventfd` signaling, non-wrapping multi-slot allocation, overwrite recovery. The same-host data plane. |
+| `subscriber_queue.rs` | Bounded per-subscriber receive queues for the legacy per-process QUIC path, with depth policies for large sensor types.                                                                                   |
+| `resource.rs`         | Leaky-bucket rate limiter for optional per-topic bandwidth caps.                                                                                                                                          |
+| `scm.rs`              | `SCM_RIGHTS` file-descriptor passing over Unix sockets, used to hand eventfds between processes.                                                                                                          |
+| `compress.rs`         | zstd compression of remote payloads above 1 KiB. The wire format is a one-byte tag (`0` = raw, `1` = zstd plus the original length), not a flag in the topic frame.                                       |
 
 ### Session and ROS semantics
 
-| File | Responsibility |
-|---|---|
-| `session/mod.rs` | Session lifecycle, entity registration (publishers, subscriptions, services), the central `Session` struct, and most session-level unit tests. |
-| `session/graph.rs` | Graph construction and introspection queries backing `ros2 topic/node/service`. |
-| `session/service.rs` | Service request/response routing, client/server reference counting, response ownership per client. |
-| `session/subscribe.rs` | Subscription take path, queue draining, QoS-aware delivery. |
-| `session/publish.rs` | Publish path: local ring write, broker wake signal, direct TCP/QUIC publish for topics with no local subscriber, and legacy remote fan-out of serialized payloads. |
-| `session/direct.rs` | Optional direct TCP and QUIC paths: publisher-to-remote-broker large frames, and an opt-in publisher-to-subscriber-session listener (`QAXON_DIRECT_SESSION`) that also carries service request/response envelopes (`QAXON_DIRECT_SERVICE`). QUIC reuses one unidirectional stream per peer and direction for successive frames; both transports use cached route selection and fall back to the broker on failure. |
-| `session/routing.rs` | Daemon match synchronization, gateway direct-host lookup, and legacy per-process QUIC route tables. In gateway mode the legacy tables remain for graph introspection; no QUIC endpoint is created. |
-| `session/events.rs` | Session-level event plumbing. |
-| `qos.rs` | QoS profile representation, policy defaults, and publisher/subscription compatibility checks. |
-| `events.rs` | Deadline and liveliness monitoring, QoS event bookkeeping. |
-| `filter.rs` | Content filtering for subscriptions. |
-| `graph_cache.rs` | Thin cache facade over daemon-provided graph data. |
-| `types.rs` | Core types: `NodeId`, `TopicHash`, `QosProfile`, entity metadata, `fxhash`. |
-| `serialize.rs` | CDR serialization helpers via the `cdr-encoding` crate. |
-| `wait.rs` | `epoll`-based wait set multiplexing subscription, service, and guard-condition eventfds, with optional timerfd polling. |
+| File                   | Responsibility                                                                                                                                                                                                                                                                                                                                                                                                     |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `session/mod.rs`       | Session lifecycle, entity registration (publishers, subscriptions, services), the central `Session` struct, and most session-level unit tests.                                                                                                                                                                                                                                                                     |
+| `session/graph.rs`     | Graph construction and introspection queries backing `ros2 topic/node/service`.                                                                                                                                                                                                                                                                                                                                    |
+| `session/service.rs`   | Service request/response routing, client/server reference counting, response ownership per client.                                                                                                                                                                                                                                                                                                                 |
+| `session/subscribe.rs` | Subscription take path, queue draining, QoS-aware delivery.                                                                                                                                                                                                                                                                                                                                                        |
+| `session/publish.rs`   | Publish path: local ring write, broker wake signal, direct TCP/QUIC publish for topics with no local subscriber, and legacy remote fan-out of serialized payloads.                                                                                                                                                                                                                                                 |
+| `session/direct.rs`    | Optional direct TCP and QUIC paths: publisher-to-remote-broker large frames, and an opt-in publisher-to-subscriber-session listener (`QAXON_DIRECT_SESSION`) that also carries service request/response envelopes (`QAXON_DIRECT_SERVICE`). QUIC reuses one unidirectional stream per peer and direction for successive frames; both transports use cached route selection and fall back to the broker on failure. |
+| `session/routing.rs`   | Daemon match synchronization, gateway direct-host lookup, and legacy per-process QUIC route tables. In gateway mode the legacy tables remain for graph introspection; no QUIC endpoint is created.                                                                                                                                                                                                                 |
+| `session/events.rs`    | Session-level event plumbing.                                                                                                                                                                                                                                                                                                                                                                                      |
+| `qos.rs`               | QoS profile representation, policy defaults, and publisher/subscription compatibility checks.                                                                                                                                                                                                                                                                                                                      |
+| `events.rs`            | Deadline and liveliness monitoring, QoS event bookkeeping.                                                                                                                                                                                                                                                                                                                                                         |
+| `filter.rs`            | Content filtering for subscriptions.                                                                                                                                                                                                                                                                                                                                                                               |
+| `graph_cache.rs`       | Thin cache facade over daemon-provided graph data.                                                                                                                                                                                                                                                                                                                                                                 |
+| `types.rs`             | Core types: `NodeId`, `TopicHash`, `QosProfile`, entity metadata, `fxhash`.                                                                                                                                                                                                                                                                                                                                        |
+| `serialize.rs`         | CDR serialization helpers via the `cdr-encoding` crate.                                                                                                                                                                                                                                                                                                                                                            |
+| `wait.rs`              | `epoll`-based wait set multiplexing subscription, service, and guard-condition eventfds, with optional timerfd polling.                                                                                                                                                                                                                                                                                            |
 
 ### Legacy per-process QUIC path
 
-| File | Responsibility |
-|---|---|
+| File                | Responsibility                                                                                                                                                                                                                                                                   |
+| ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `quic_transport.rs` | QUIC endpoints via `quinn`: mandatory hybrid ML-KEM classic mode, QKD external-PSK mode, 256-bit traffic cipher selection, connection pool, streams, and flow-control tuning. Used by `QAXON_GATEWAY=0` sessions, the daemon control connection, and the broker link primitives. |
 
 ### Discovery daemon
 
-| File | Responsibility |
-|---|---|
-| `bin/qaxon_daemon.rs` | Daemon entry point: argument parsing, daemonization, socket binding, peer accept loop, graph sync scheduling, QKD negotiation driving, broker supervision, security-profile enforcement. |
-| `daemon/peer_sync.rs` | Daemon-to-daemon graph sync protocol: request/response encoding, node merging, `handle_sync_payload`. |
-| `daemon/discovery_shm.rs` | Shared-memory registry that local sessions and the daemon use to exchange graph and match information. |
-| `daemon/rpc.rs` | XML-RPC server answering graph queries from local ROS CLI tools. |
-| `daemon/peer_discovery.rs` | UDP multicast/broadcast HELLO and QKD bootstrap control delivery, including advertised SAE ID, security mode, gateway version, and broker port. |
-| `daemon/handler.rs` | Per-connection request handling helpers. |
+| File                       | Responsibility                                                                                                                                                                           |
+| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `bin/qaxon_daemon.rs`      | Daemon entry point: argument parsing, daemonization, socket binding, peer accept loop, graph sync scheduling, QKD negotiation driving, broker supervision, security-profile enforcement. |
+| `daemon/peer_sync.rs`      | Daemon-to-daemon graph sync protocol: request/response encoding, node merging, `handle_sync_payload`.                                                                                    |
+| `daemon/discovery_shm.rs`  | Shared-memory registry that local sessions and the daemon use to exchange graph and match information.                                                                                   |
+| `daemon/rpc.rs`            | XML-RPC server answering graph queries from local ROS CLI tools.                                                                                                                         |
+| `daemon/peer_discovery.rs` | UDP multicast/broadcast HELLO and QKD bootstrap control delivery, including advertised SAE ID, security mode, gateway version, and broker port.                                          |
+| `daemon/handler.rs`        | Per-connection request handling helpers.                                                                                                                                                 |
 
 ### Host broker
 
-| File | Responsibility |
-|---|---|
-| `bin/qaxon_broker.rs` | Broker entry point: security configuration, QUIC or TCP/TLS listener, accept loop, relay planner/pump/flush loop, host-record heartbeat, and debug probes. |
-| `broker/mod.rs` | Module root; re-exports `BrokerHello`, `BrokerTransport`, `GATEWAY_VERSION`, and the transport env name. |
-| `broker/hello.rs` | `BROKER-HELLO` identity exchange: daemon id, gateway version, served domains, security mode, cipher, and optional TCP/TLS transport tag. QUIC keeps the original byte layout; TCP/TLS appends one byte. Sent on every new connection so both sides key it by peer `daemon_id`. |
-| `broker/link.rs` | `HostLinkManager`: exactly one QUIC connection per remote host, per-host async mutex coalescing concurrent dials, duplicate-connection arbitration, persistent per-topic send streams, small best-effort QUIC datagrams, up-to-four-stream striping for large best-effort frames, in-place ring reads, and reconnect/retry. |
-| `broker/tcp.rs` | `TcpLinkManager`: optional TLS 1.3 or guarded plaintext over one TCP connection per remote host, length-prefixed topic frames, the same identity/duplicate/reconnect rules as the QUIC manager, and classic-mode-only security. Inbound frames are read directly into a reserved subscriber-ring span, and compressed frames are decoded into that span. |
-| `broker/transport.rs` | `QAXON_BROKER_TRANSPORT` parsing (`quic` default, `tcp_tls`, guarded `tcp_plain`) and the wire tag shared by broker HELLOs and host records. |
-| `broker/wake.rs` | Host-wide futex wake word (`/qaxon_broker_wake`) so the broker reacts to a local publish immediately without stealing subscriber eventfds. |
-| `broker/wire.rs` | Domain-tagged, length-prefixed `TopicFrame` codec (`domain_id`, `topic_hash`, `len`, `data`) with bounded reads. |
-| `broker/bridge.rs` | `RingBridge`: attaches to existing SHM rings, drains local samples, injects inbound frames (including in-place reserved-span writes), and tracks injected sequences to prevent relay loops. |
-| `broker/registry.rs` | `ShmBrokerHosts`: shared host-record table holding the local broker endpoint, transport, and discovered peer endpoints. |
-| `broker/planner.rs` | Derives the relay interest set (domain, topic, ring parameters, kind, QoS-compatible candidate hosts) from the daemon discovery graph. |
-| `broker/outbound.rs` | Bounded FIFO queue per `(host, domain, topic)` for reliable topics and a newest-wins slot for best-effort topics, bounding broker memory while absorbing scheduling bursts. |
+| File                  | Responsibility                                                                                                                                                                                                                                                                                                                                           |
+| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `bin/qaxon_broker.rs` | Broker entry point: security configuration, QUIC or TCP/TLS listener, accept loop, relay planner/pump/flush loop, host-record heartbeat, and debug probes.                                                                                                                                                                                               |
+| `broker/mod.rs`       | Module root; re-exports `BrokerHello`, `BrokerTransport`, `GATEWAY_VERSION`, and the transport env name.                                                                                                                                                                                                                                                 |
+| `broker/hello.rs`     | `BROKER-HELLO` identity exchange: daemon id, gateway version, served domains, security mode, cipher, and optional TCP/TLS transport tag. QUIC keeps the original byte layout; TCP/TLS appends one byte. Sent on every new connection so both sides key it by peer `daemon_id`.                                                                           |
+| `broker/link.rs`      | `HostLinkManager`: exactly one QUIC connection per remote host, per-host async mutex coalescing concurrent dials, duplicate-connection arbitration, persistent per-topic send streams, small best-effort QUIC datagrams, up-to-four-stream striping for large best-effort frames, in-place ring reads, and reconnect/retry.                              |
+| `broker/tcp.rs`       | `TcpLinkManager`: optional TLS 1.3 or guarded plaintext over one TCP connection per remote host, length-prefixed topic frames, the same identity/duplicate/reconnect rules as the QUIC manager, and classic-mode-only security. Inbound frames are read directly into a reserved subscriber-ring span, and compressed frames are decoded into that span. |
+| `broker/transport.rs` | `QAXON_BROKER_TRANSPORT` parsing (`quic` default, `tcp_tls`, guarded `tcp_plain`) and the wire tag shared by broker HELLOs and host records.                                                                                                                                                                                                             |
+| `broker/wake.rs`      | Host-wide futex wake word (`/qaxon_broker_wake`) so the broker reacts to a local publish immediately without stealing subscriber eventfds.                                                                                                                                                                                                               |
+| `broker/wire.rs`      | Domain-tagged, length-prefixed `TopicFrame` codec (`domain_id`, `topic_hash`, `len`, `data`) with bounded reads.                                                                                                                                                                                                                                         |
+| `broker/bridge.rs`    | `RingBridge`: attaches to existing SHM rings, drains local samples, injects inbound frames (including in-place reserved-span writes), and tracks injected sequences to prevent relay loops.                                                                                                                                                              |
+| `broker/registry.rs`  | `ShmBrokerHosts`: shared host-record table holding the local broker endpoint, transport, and discovered peer endpoints.                                                                                                                                                                                                                                  |
+| `broker/planner.rs`   | Derives the relay interest set (domain, topic, ring parameters, kind, QoS-compatible candidate hosts) from the daemon discovery graph.                                                                                                                                                                                                                   |
+| `broker/outbound.rs`  | Bounded FIFO queue per `(host, domain, topic)` for reliable topics and a newest-wins slot for best-effort topics, bounding broker memory while absorbing scheduling bursts.                                                                                                                                                                              |
 
 Cross-host data uses **one QUIC connection per remote host by default, or one TCP connection with `QAXON_BROKER_TRANSPORT=tcp_tls` / guarded `tcp_plain`**. A dedicated
 `qaxon_broker` process owns that connection and the relay loop; the local
@@ -252,47 +252,47 @@ restore it.
 
 ### Security
 
-| File | Responsibility |
-|---|---|
-| `security.rs` | ACL engine, audit logging, pass-through classic helpers, the `AXQKD001` message envelope, and strict runtime validation. |
-| `qkd.rs` | ETSI GS QKD 014 KME client, daemon-pair key negotiation messages, and the user-only SHM key store. |
-| `security_mode.rs` | Strict `classic` / `qkd` mode parsing and ChaCha20/AES-256 traffic cipher selection. |
-| `third_party/qaxon-rustls` | Pinned vendored fork: rustls 0.23.40 plus the narrow TLS 1.3 external-PSK API used by QKD mode. |
+| File                       | Responsibility                                                                                                           |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `security.rs`              | ACL engine, audit logging, pass-through classic helpers, the `AXQKD001` message envelope, and strict runtime validation. |
+| `qkd.rs`                   | ETSI GS QKD 014 KME client, daemon-pair key negotiation messages, and the user-only SHM key store.                       |
+| `security_mode.rs`         | Strict `classic` / `qkd` mode parsing and ChaCha20/AES-256 traffic cipher selection.                                     |
+| `third_party/qaxon-rustls` | Pinned vendored fork: rustls 0.23.40 plus the narrow TLS 1.3 external-PSK API used by QKD mode.                          |
 
 ### FFI
 
-| File | Responsibility |
-|---|---|
-| `c_bridge.rs` | Core multi-session C API: `qaxon_session_create`, publish, take, ACL, configuration, and gateway/per-process backend selection. |
-| `c_bridge_graph.rs` | Graph introspection C API. |
-| `c_bridge_service.rs` | Service and client C API. |
+| File                  | Responsibility                                                                                                                  |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `c_bridge.rs`         | Core multi-session C API: `qaxon_session_create`, publish, take, ACL, configuration, and gateway/per-process backend selection. |
+| `c_bridge_graph.rs`   | Graph introspection C API.                                                                                                      |
+| `c_bridge_service.rs` | Service and client C API.                                                                                                       |
 
 ## The C++ RMW layer, file by file
 
-| File | Responsibility |
-|---|---|
-| `src/misc_stubs.cpp` | The long tail of the `rmw_*` surface: features that are no-ops, unsupported, or thin passthroughs. |
-| `src/pubsub.cpp` | `rmw_create_publisher`/`subscription`, publish, take. |
-| `src/service.cpp` | Services and clients. |
-| `src/wait.cpp` | `rmw_wait`, wait-set construction, event handling. |
-| `src/graph.cpp` | Graph introspection entry points. |
-| `src/guard_condition.cpp` | Guard conditions and their eventfds. |
-| `src/node.cpp` | Node creation and destruction. |
-| `src/serialization.cpp` | CDR serialization with FastCDR/Fast RTPS type-support callbacks. |
-| `src/init_shutdown.cpp` | `rmw_init` / `rmw_shutdown` and context setup. |
-| `include/rmw_qaxon/internal.hpp` | Internal helpers: FastCDR type-support selection, handle wrappers, conversions. |
-| `include/rmw_qaxon/rmw_qaxon.h` | The C API surface exposed by the Rust core. |
+| File                             | Responsibility                                                                                     |
+| -------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `src/misc_stubs.cpp`             | The long tail of the `rmw_*` surface: features that are no-ops, unsupported, or thin passthroughs. |
+| `src/pubsub.cpp`                 | `rmw_create_publisher`/`subscription`, publish, take.                                              |
+| `src/service.cpp`                | Services and clients.                                                                              |
+| `src/wait.cpp`                   | `rmw_wait`, wait-set construction, event handling.                                                 |
+| `src/graph.cpp`                  | Graph introspection entry points.                                                                  |
+| `src/guard_condition.cpp`        | Guard conditions and their eventfds.                                                               |
+| `src/node.cpp`                   | Node creation and destruction.                                                                     |
+| `src/serialization.cpp`          | CDR serialization with FastCDR/Fast RTPS type-support callbacks.                                   |
+| `src/init_shutdown.cpp`          | `rmw_init` / `rmw_shutdown` and context setup.                                                     |
+| `include/rmw_qaxon/internal.hpp` | Internal helpers: FastCDR type-support selection, handle wrappers, conversions.                    |
+| `include/rmw_qaxon/rmw_qaxon.h`  | The C API surface exposed by the Rust core.                                                        |
 
 ## Control plane vs data plane
 
 This distinction is the single most useful mental model when debugging QAXON.
 
-| | Control plane | Data plane |
-|---|---|---|
-| Owner | `qaxon_daemon` + `daemon/` | `local.rs` (SHM), `qaxon_broker` (cross-host) |
-| Transport | UDP multicast HELLO, QUIC control streams, SHM registry, XML-RPC, broker host registry | SHM rings, broker QUIC data streams |
-| Answers | "Which peers, endpoints, and brokers exist?" | "Move these bytes" |
-| Failure looks like | Topic missing from `ros2 topic list`, wrong type, wrong endpoint count | Topic listed but `echo` receives nothing, `hz` reports zero |
+|                    | Control plane                                                                          | Data plane                                                  |
+| ------------------ | -------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
+| Owner              | `qaxon_daemon` + `daemon/`                                                             | `local.rs` (SHM), `qaxon_broker` (cross-host)               |
+| Transport          | UDP multicast HELLO, QUIC control streams, SHM registry, XML-RPC, broker host registry | SHM rings, broker QUIC data streams                         |
+| Answers            | "Which peers, endpoints, and brokers exist?"                                           | "Move these bytes"                                          |
+| Failure looks like | Topic missing from `ros2 topic list`, wrong type, wrong endpoint count                 | Topic listed but `echo` receives nothing, `hz` reports zero |
 
 A graph can be correct while a route is unreachable, and a route can be healthy
 while a wait set fails to wake. Diagnose them separately. `QAXON_BROKER_DEBUG=1`
@@ -467,13 +467,13 @@ Objects created under `/dev/shm` (the discovery registry and topic/service
 rings may instead appear as file-backed mappings in `QAXON_SHM_FALLBACK_DIR`
 when `/dev/shm` is full):
 
-| Name pattern | Created by | Contents |
-|---|---|---|
-| `qaxon_domain_<domain>_topic_<hash>` | Sessions | Topic ring buffer: header, slot metadata array, contiguous payload region |
-| `qaxon_daemon` | Daemon | Local discovery/graph registry |
-| `qaxon_broker_hosts` | Daemon/broker | Host records: daemon id, gateway version, broker UDP port, addresses |
-| `qaxon_broker_wake` | Broker/publishers | Futex wake word for the broker relay loop |
-| `qaxon_qkd_keys` | Daemon (QKD mode) | Bootstrap daemon-pair keys plus the cross-process message-key cache and claim table, user-only permissions. KME key bytes never cross the network; peers exchange only public `key_ID` values. |
+| Name pattern                         | Created by        | Contents                                                                                                                                                                                       |
+| ------------------------------------ | ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `qaxon_domain_<domain>_topic_<hash>` | Sessions          | Topic ring buffer: header, slot metadata array, contiguous payload region                                                                                                                      |
+| `qaxon_daemon`                       | Daemon            | Local discovery/graph registry                                                                                                                                                                 |
+| `qaxon_broker_hosts`                 | Daemon/broker     | Host records: daemon id, gateway version, broker UDP port, addresses                                                                                                                           |
+| `qaxon_broker_wake`                  | Broker/publishers | Futex wake word for the broker relay loop                                                                                                                                                      |
+| `qaxon_qkd_keys`                     | Daemon (QKD mode) | Bootstrap daemon-pair keys plus the cross-process message-key cache and claim table, user-only permissions. KME key bytes never cross the network; peers exchange only public `key_ID` values. |
 
 `QAXON_DAEMON_SHM`, `QAXON_BROKER_HOSTS_SHM`, and `QAXON_BROKER_WAKE_SHM` override
 the corresponding names, primarily for isolated tests. The daemon start lock is
@@ -481,9 +481,14 @@ the corresponding names, primarily for isolated tests. The daemon start lock is
 `/tmp/qaxon_daemon.pid`.
 
 The discovery registry is about 77 MiB for the default 256-node table, which
-does not fit in Docker's 64 MiB `/dev/shm`. `discovery_shm.rs` reserves pages
-before zeroing the table; if the registry cannot fit it uses the same
-file-backed fallback as the rings, so the daemon survives a small container.
+does not fit in Docker's 64 MiB `/dev/shm`. Each node slot stores up to 256
+inline published and subscribed topic entries; a process that needs more claims
+spare node-table slots marked as overflow children of its primary slot, so a
+single simulation process can publish hundreds or thousands of topics without
+growing the fixed registry layout. The header records the node-entry size so a
+segment from a different layout is rejected instead of misread. `discovery_shm.rs`
+reserves pages before zeroing the table; if the registry cannot fit it uses the
+same file-backed fallback as the rings, so the daemon survives a small container.
 
 Ring sizing is bounded by `QAXON_RING_BUFFER_SIZE_MB` (default 256 MB per ring
 budget) and capped at 4096 slots. There is no per-type slot table: the slot
@@ -648,22 +653,22 @@ daemon/broker argument parsing.
 In `qaxon_core/tests/`, run with
 `cargo test --locked --manifest-path qaxon_core/Cargo.toml`:
 
-| Suite | Covers |
-|---|---|
-| `cross_process_shm.rs` | SHM ring across real process boundaries, including multi-slot spans |
-| `daemon_integration.rs` | Daemon startup, XML-RPC graph queries, SHM registration |
-| `remote_integration.rs` | Session APIs, compression, content filtering, counters |
-| `quic_integration.rs` | Legacy per-process QUIC connect, streams, service calls, shutdown |
-| `topic_stall_recovery.rs` | A stalled QUIC stream times out and the pipeline reconnects |
-| `qkd_quic_psk.rs` | Real QUIC external-PSK round trips with both traffic ciphers and fail-closed behavior |
-| `broker_link.rs` | Handshake coalescing, duplicate arbitration, profile/domain rejection, reconnect, host removal |
-| `broker_bridge.rs` | Topic frames over one connection, ordering, chunked large frames, cross-domain rejection |
-| `broker_gateway.rs` | Ring-to-ring relay through a loopback broker connection |
-| `broker_integration.rs` | Planner to queue to link to destination ring, pub/sub and single-host service routing |
-| `broker_lifecycle.rs` | Daemon spawn, respawn, idle reap, and shutdown of `qaxon_broker` |
-| `broker_registry.rs` | Cross-process host-record table |
-| `broker_wake_relay.rs` | Event-driven broker wakeup before the idle fallback |
-| `qkd_soak.rs`, `qkd_cross_process_soak.rs` | Manual QKD message-path stress runs, not part of CI |
+| Suite                                      | Covers                                                                                         |
+| ------------------------------------------ | ---------------------------------------------------------------------------------------------- |
+| `cross_process_shm.rs`                     | SHM ring across real process boundaries, including multi-slot spans                            |
+| `daemon_integration.rs`                    | Daemon startup, XML-RPC graph queries, SHM registration                                        |
+| `remote_integration.rs`                    | Session APIs, compression, content filtering, counters                                         |
+| `quic_integration.rs`                      | Legacy per-process QUIC connect, streams, service calls, shutdown                              |
+| `topic_stall_recovery.rs`                  | A stalled QUIC stream times out and the pipeline reconnects                                    |
+| `qkd_quic_psk.rs`                          | Real QUIC external-PSK round trips with both traffic ciphers and fail-closed behavior          |
+| `broker_link.rs`                           | Handshake coalescing, duplicate arbitration, profile/domain rejection, reconnect, host removal |
+| `broker_bridge.rs`                         | Topic frames over one connection, ordering, chunked large frames, cross-domain rejection       |
+| `broker_gateway.rs`                        | Ring-to-ring relay through a loopback broker connection                                        |
+| `broker_integration.rs`                    | Planner to queue to link to destination ring, pub/sub and single-host service routing          |
+| `broker_lifecycle.rs`                      | Daemon spawn, respawn, idle reap, and shutdown of `qaxon_broker`                               |
+| `broker_registry.rs`                       | Cross-process host-record table                                                                |
+| `broker_wake_relay.rs`                     | Event-driven broker wakeup before the idle fallback                                            |
+| `qkd_soak.rs`, `qkd_cross_process_soak.rs` | Manual QKD message-path stress runs, not part of CI                                            |
 
 `remote_integration.rs` has one `#[ignore]`d test that needs an isolated live
 daemon; run it with `--ignored` only when one is available.

@@ -6,7 +6,8 @@ use std::sync::atomic::Ordering;
 use crate::broker::bridge::TopicInterest;
 use crate::broker::outbound::RelayPolicy;
 use crate::daemon::discovery_shm::{
-    topic_entry_qos_compatible, ShmDiscovery, TopicEntry, MAX_TOPICS_PER_NODE,
+    node_published_topics, node_subscribed_topics, topic_entry_qos_compatible, ShmDiscovery,
+    TopicEntry,
 };
 
 /// Distinct remote daemon ids that subscribe to `topic_hash` in `domain_id`.
@@ -16,18 +17,16 @@ use crate::daemon::discovery_shm::{
 /// attract traffic.
 pub fn derive_remote_hosts(shm: &ShmDiscovery, topic_hash: u64, domain_id: u32) -> Vec<u64> {
     let mut hosts = BTreeSet::new();
-    for node in shm.node_table() {
-        if node.state.load(Ordering::Acquire) != 2
+    let table = shm.node_table();
+    for (node_idx, node) in table.iter().enumerate() {
+        if node.is_overflow()
+            || node.state.load(Ordering::Acquire) != 2
             || node.domain_id != domain_id
             || node.daemon_origin == 0
         {
             continue;
         }
-        let count = (node.sub_count as usize).min(MAX_TOPICS_PER_NODE);
-        if node.subscribed_topics[..count]
-            .iter()
-            .any(|entry| entry.hash == topic_hash)
-        {
+        if node_subscribed_topics(table, node_idx).any(|entry| entry.hash == topic_hash) {
             hosts.insert(node.daemon_origin);
         }
     }
@@ -41,18 +40,16 @@ pub fn derive_remote_hosts(shm: &ShmDiscovery, topic_hash: u64, domain_id: u32) 
 /// forward to.
 pub fn derive_remote_publishers(shm: &ShmDiscovery, topic_hash: u64, domain_id: u32) -> Vec<u64> {
     let mut hosts = BTreeSet::new();
-    for node in shm.node_table() {
-        if node.state.load(Ordering::Acquire) != 2
+    let table = shm.node_table();
+    for (node_idx, node) in table.iter().enumerate() {
+        if node.is_overflow()
+            || node.state.load(Ordering::Acquire) != 2
             || node.domain_id != domain_id
             || node.daemon_origin == 0
         {
             continue;
         }
-        let count = (node.pub_count as usize).min(MAX_TOPICS_PER_NODE);
-        if node.published_topics[..count]
-            .iter()
-            .any(|entry| entry.hash == topic_hash)
-        {
+        if node_published_topics(table, node_idx).any(|entry| entry.hash == topic_hash) {
             hosts.insert(node.daemon_origin);
         }
     }
@@ -71,16 +68,16 @@ pub fn derive_compatible_remote_hosts(
     publisher: &TopicEntry,
 ) -> Vec<u64> {
     let mut hosts = BTreeSet::new();
-    for node in shm.node_table() {
-        if node.state.load(Ordering::Acquire) != 2
+    let table = shm.node_table();
+    for (node_idx, node) in table.iter().enumerate() {
+        if node.is_overflow()
+            || node.state.load(Ordering::Acquire) != 2
             || node.domain_id != domain_id
             || node.daemon_origin == 0
         {
             continue;
         }
-        let count = (node.sub_count as usize).min(MAX_TOPICS_PER_NODE);
-        if node.subscribed_topics[..count]
-            .iter()
+        if node_subscribed_topics(table, node_idx)
             .any(|entry| entry.hash == topic_hash && topic_entry_qos_compatible(publisher, entry))
         {
             hosts.insert(node.daemon_origin);
@@ -115,22 +112,24 @@ pub fn derive_interests(shm: &ShmDiscovery, domain_id: u32) -> Vec<TopicInterest
     // which is the largest broker-side graph cost on a full robot.
     let mut remote_sub: HashMap<u64, Vec<(u64, &TopicEntry)>> = HashMap::new();
     let mut has_remote_nodes = false;
-    for node in shm.node_table() {
-        if node.state.load(Ordering::Acquire) != 2 || node.domain_id != domain_id {
+    let table = shm.node_table();
+    for (node_idx, node) in table.iter().enumerate() {
+        if node.is_overflow()
+            || node.state.load(Ordering::Acquire) != 2
+            || node.domain_id != domain_id
+        {
             continue;
         }
-        let sc = (node.sub_count as usize).min(MAX_TOPICS_PER_NODE);
         if node.daemon_origin == 0 {
-            let pc = (node.pub_count as usize).min(MAX_TOPICS_PER_NODE);
-            for entry in &node.published_topics[..pc] {
+            for entry in node_published_topics(table, node_idx) {
                 local_pub.entry(entry.hash).or_default().push(entry);
             }
-            for entry in &node.subscribed_topics[..sc] {
+            for entry in node_subscribed_topics(table, node_idx) {
                 local_sub.entry(entry.hash).or_insert(entry);
             }
         } else {
             has_remote_nodes = true;
-            for entry in &node.subscribed_topics[..sc] {
+            for entry in node_subscribed_topics(table, node_idx) {
                 remote_sub
                     .entry(entry.hash)
                     .or_default()
@@ -489,6 +488,74 @@ mod tests {
             };
         }
         assert!(derive_interests(&shm, 0).is_empty());
+        let _ = ShmDiscovery::destroy(&name);
+    }
+
+    #[test]
+    fn overflow_topics_drive_relay_interests() {
+        use crate::daemon::discovery_shm::MAX_TOPICS_PER_NODE;
+
+        let name = unique("overflow");
+        let _ = ShmDiscovery::destroy(&name);
+        let shm = ShmDiscovery::create(&name, 4, 0).unwrap();
+        {
+            let table = shm.node_table_mut();
+            let local = &mut table[0];
+            activate(local, 0, 0);
+            local.node_id = 100;
+            local.pub_count = MAX_TOPICS_PER_NODE as u32;
+            for (i, entry) in local
+                .published_topics
+                .iter_mut()
+                .take(MAX_TOPICS_PER_NODE)
+                .enumerate()
+            {
+                entry.hash = 0x1000 + i as u64;
+            }
+            let local_overflow = &mut table[1];
+            activate(local_overflow, 0, 0);
+            local_overflow.node_id = 100;
+            local_overflow.overflow_of = 1;
+            local_overflow.pub_count = 1;
+            local_overflow.published_topics[0] = with_name(
+                TopicEntry {
+                    hash: 0x88,
+                    qos_reliability: 1,
+                    ..Default::default()
+                },
+                "/overflow_camera",
+                "sensor_msgs/msg/Image",
+            );
+
+            let remote = &mut table[2];
+            activate(remote, 0, 5);
+            remote.node_id = 200;
+            remote.sub_count = MAX_TOPICS_PER_NODE as u32;
+            for (i, entry) in remote
+                .subscribed_topics
+                .iter_mut()
+                .take(MAX_TOPICS_PER_NODE)
+                .enumerate()
+            {
+                entry.hash = 0x2000 + i as u64;
+            }
+            let remote_overflow = &mut table[3];
+            activate(remote_overflow, 0, 5);
+            remote_overflow.node_id = 200;
+            remote_overflow.overflow_of = 3;
+            remote_overflow.sub_count = 1;
+            remote_overflow.subscribed_topics[0] = TopicEntry {
+                hash: 0x88,
+                qos_reliability: 1,
+                ..Default::default()
+            };
+        }
+        assert_eq!(derive_remote_hosts(&shm, 0x88, 0), vec![5]);
+        let interests = derive_interests(&shm, 0);
+        assert_eq!(interests.len(), 1);
+        assert_eq!(interests[0].topic_hash, 0x88);
+        assert_eq!(interests[0].hosts, vec![5]);
+
         let _ = ShmDiscovery::destroy(&name);
     }
 
