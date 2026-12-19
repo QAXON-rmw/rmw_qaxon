@@ -253,6 +253,8 @@ pub struct HostLinkManager {
     connect_attempts: AtomicUsize,
     /// Partially received large frames, keyed by (host, domain, topic, seq).
     bulk_reassembly: Mutex<HashMap<(HostId, u32, u64, u64), BulkAssembly>>,
+    /// Last TLS source fingerprint applied to the endpoint server config.
+    last_tls_fingerprint: Mutex<Option<Option<[u8; 32]>>>,
 }
 
 /// Fill a reserved ring span from a buffered prefix followed by a QUIC stream.
@@ -296,6 +298,8 @@ async fn write_inject_prefix_and_quic(
 
 impl HostLinkManager {
     pub fn new(endpoint: Endpoint, config: BrokerConfig) -> Arc<Self> {
+        let initial_fingerprint =
+            crate::security_config::tls_source_fingerprint(None).unwrap_or(None);
         Arc::new(Self {
             endpoint,
             config,
@@ -303,7 +307,17 @@ impl HostLinkManager {
             tombstones: Mutex::new(HashSet::new()),
             connect_attempts: AtomicUsize::new(0),
             bulk_reassembly: Mutex::new(HashMap::new()),
+            last_tls_fingerprint: Mutex::new(Some(initial_fingerprint)),
         })
+    }
+
+    /// Reload the server TLS configuration when trust material files change.
+    pub fn reload_server_tls(&self) -> Result<bool, String> {
+        let mut guard = self.last_tls_fingerprint.lock().unwrap();
+        let mut state = *guard;
+        let result = crate::security_config::reload_quic_server_tls(&self.endpoint, &mut state);
+        *guard = state;
+        result
     }
 
     fn link(&self, host: HostId) -> Arc<HostLink> {

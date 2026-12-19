@@ -6,9 +6,11 @@ Normal same-host and LAN use requires only:
 export RMW_IMPLEMENTATION=rmw_qaxon
 ```
 
-All other settings are optional. Restart Qaxon nodes and `qaxon_daemon` after
-changing transport or security settings. In gateway mode the daemon also
-restarts `qaxon_broker` automatically when its domain set changes.
+All other settings are optional. Restart Qaxon nodes after changing transport or
+security settings; `qaxon_daemon`/`qaxon_broker` listener TLS material and
+keystore permissions/certificates are also polled and hot-reloaded at runtime.
+In gateway mode the daemon restarts `qaxon_broker` automatically when its domain
+set changes.
 
 ## Runtime variables
 
@@ -62,17 +64,22 @@ restarts `qaxon_broker` automatically when its domain set changes.
 | `QAXON_COMPRESSION_LEVEL` | `1` | zstd compression level. |
 | `QAXON_SECURITY_MODE` | `classic` | Strictly `classic` or `qkd`; peers with different modes do not connect. |
 | `QAXON_QUIC_CIPHER` | `chacha20` | `chacha20` or `aes256` for QUIC 1-RTT traffic, the QKD `messages10` envelope, and local SHM payload AEAD. |
-| `ROS_SECURITY_KEYSTORE` | — | Standard SROS2 keystore root. Loads the selected enclave's `cert.pem`/`key.pem` for mutual TLS, verifies `enclaves/governance.xml` with `governance.p7s` and each enclave's `permissions.xml` with `permissions.p7s` using `public/permissions_ca.cert.pem`, enforces permissions at endpoint creation, graph queries, broker relay planning, and SHM ring attach. Malformed/missing/unsigned artifacts fail closed. |
+| `ROS_SECURITY_KEYSTORE` | — | Standard SROS2 keystore root. Loads the selected enclave's `cert.pem`/`key.pem` for mutual TLS and per-enclave SHM keys, verifies `enclaves/governance.xml` with `governance.p7s` and each enclave's `permissions.xml` with `permissions.p7s` using `public/permissions_ca.cert.pem`, and enforces permissions at endpoint creation, graph queries, broker relay planning, DDS partition criteria, and SHM ring attach. Artifacts are content-fingerprinted and hot-reloaded; malformed/missing/unsigned/tampered updates fail closed (including active policies) until restored. |
 | `ROS_SECURITY_ENCLAVE_OVERRIDE` | — | Selects the enclave path for the RMW session (and is propagated to `QAXON_TLS_ENCLAVE` for keystore TLS credentials) when a tool does not pass `--ros-args --enclave`. |
 | `QAXON_TLS_CA_FILE` | — | PEM CA bundle enabling mutual TLS on QUIC, TCP/TLS, broker, daemon, direct, and graph-sync connections. Requires `QAXON_TLS_CERT_FILE` and `QAXON_TLS_KEY_FILE`. |
 | `QAXON_TLS_CERT_FILE` | — | PEM certificate chain for this process/enclave when `QAXON_TLS_CA_FILE` or `QAXON_TLS_PINNED_SHA256` is set. In keystore mode the enclave `cert.pem` is used unless `QAXON_TLS_*` is explicit. |
-| `QAXON_TLS_KEY_FILE` | — | PEM private key matching `QAXON_TLS_CERT_FILE`. |
+| `QAXON_TLS_KEY_FILE` | — | PEM private key matching `QAXON_TLS_CERT_FILE`. Opened with `O_NOFOLLOW`; owner checks apply, world-writable keys are rejected, and group/other permission bits warn (or fail with `QAXON_STRICT_KEY_PERMISSIONS=1`). |
 | `QAXON_TLS_SERVER_NAME` | `qaxon` | Expected DNS SAN for certificate-validated peers. SROS2 enclave certificates (CN starting `/`, no DNS SAN) are accepted after chain validation when a CA is configured. |
 | `QAXON_TLS_PINNED_SHA256` | — | Comma/semicolon/whitespace-separated `sha256:<64 hex>` leaf-certificate fingerprint pins. With a CA, pins narrow trusted CA-issued certificates. Without a CA, requires cert/key and enables pinned-only mutual TLS. |
 | `QAXON_TLS_ENCLAVE` | — | Enclave path whose `cert.pem`/`key.pem` and `key.pem`-derived SHM key are used in keystore mode. `rmw_init` sets it from the selected enclave when unset. |
-| `QAXON_SHM_ENCRYPTION` | `1` | Encrypt local SHM payload slots with ChaCha20-Poly1305 or AES-256-GCM (`QAXON_QUIC_CIPHER`). `0`/`off`/`false`/`no`/`none` disables it for diagnostics. Ring headers and slot metadata remain unencrypted. Encrypted/plaintext rings are rejected when the mode mismatches. |
-| `QAXON_SHM_KEY_FILE` | `/tmp/qaxon_shm_key-<uid>` | Per-user 32-byte SHM key seed used outside keystore mode. Created atomically with mode `0600` and owner checks; symlinks and non-owned files are rejected. In keystore mode keys are derived from `enclaves/<enclave>/key.pem` instead. |
-| `QAXON_AUDIT_LOG` | — | Optional append-only audit log for peer rejections, graph-sync rejections, and permission denials. |
+| `QAXON_TLS_CRL_FILE` | — | PEM bundle or DER CRL enforced in every TLS verifier (CA, SROS2 CN-fallback, and pinned-only paths). Every non-root peer-chain certificate must be covered by a currently valid issuer-signed CRL; revoked/expired/missing/unrelated CRLs fail closed. |
+| `QAXON_TLS_OCSP_RESPONSE_FILE` | — | DER OCSP response stapled by a TLS server for its own leaf certificate. Validated at startup (signature, `GOOD` status, `thisUpdate`/`nextUpdate`) and checked by clients during handshakes. |
+| `QAXON_TLS_REQUIRE_OCSP` | unset | `1`/`true`/`yes`/`on` makes TLS clients reject servers that do not staple a valid OCSP response. |
+| `QAXON_STRICT_KEY_PERMISSIONS` | unset | `1` rejects private key files with any group/other permission bits (mode stricter than `0600`); without it, such files emit `insecure_key_permissions`. |
+| `QAXON_SECURITY_RELOAD_MS` | `250` | Poll interval in milliseconds (`0`-`60000`) for content-fingerprinting SROS2 keystore files in active policies. `qaxon_daemon`/`qaxon_broker` also check TLS listener files roughly once per second. Malformed or removed files fail closed until valid. |
+| `QAXON_SHM_ENCRYPTION` | `1` | Encrypt local SHM payload spans, creator enclave/direction metadata, and per-slot timestamps/source QoS/GIDs with ChaCha20-Poly1305 or AES-256-GCM (`QAXON_QUIC_CIPHER`) in layout v7. `0`/`off`/`false`/`no`/`none` disables it for diagnostics. Structural ring header fields, key id, and ring/topic names remain plaintext. Encrypted/plaintext or key-mismatched rings are rejected. |
+| `QAXON_SHM_KEY_FILE` | `/tmp/qaxon_shm_key-<uid>` | Per-user 32-byte SHM key seed used outside keystore mode. Created atomically with mode `0600` and owner checks; symlinks and non-owned files are rejected. In keystore mode per-enclave keys are derived from `enclaves/<enclave>/key.pem` and attaching endpoints discover the matching key by the ring header key id. |
+| `QAXON_AUDIT_LOG` | — | Optional append-only audit log for peer rejections, graph-sync rejections, failed TLS/keystore reloads, insecure key permissions, SHM/tamper/key denials, and permission denials. |
 | `QAXON_BROKER_QUEUE_MB` | `64` | Maximum queued bytes per broker `(host, domain, topic)` outbound queue, clamped to 1-4096 MiB. |
 | `QAXON_ACL_PUBLISH` | — | Comma-separated allowed publish globs; unset means unrestricted. |
 | `QAXON_ACL_SUBSCRIBE` | — | Comma-separated allowed subscribe globs; unset means unrestricted. |
@@ -130,21 +137,37 @@ services), on each publish/subscribe/take path, in graph queries, in broker
 relay planning on both local and remote endpoints, and for every local SHM ring
 creator and attacher. Legacy untagged rings are rejected. Actions use the same
 ROS action topics (`rt/...`, `rq/...Request`, `rr/...Reply`), so policies that
-allow them work without a special-case parser. Local SHM payload slots are
-encrypted using a key derived from the enclave `key.pem` via HKDF-SHA256.
+allow them work without a special-case parser. `<partitions>` criteria are
+enforced against QAXON's default DDS partition `""` (a pattern that does not
+match `""` denies that direction); `<data_tags>` and unsupported metadata
+criteria are rejected fail-closed. Keystore files are content-fingerprinted and
+hot-reloaded every `QAXON_SECURITY_RELOAD_MS`; malformed/tampered updates make
+active policies deny until valid files return.
+
+`QAXON_TLS_CRL_FILE` and `QAXON_TLS_OCSP_RESPONSE_FILE` add revocation checks:
+CRLs must cover every non-root peer-chain certificate, and server-stapled OCSP
+responses are validated on both sides (`QAXON_TLS_REQUIRE_OCSP=1` requires the
+staple on clients). `qaxon_daemon` and `qaxon_broker` listener TLS credentials
+and broker TCP/TLS link configurations reload when these files or CA/cert/key
+change; malformed or removed reloads disable new handshakes fail-closed. Signed
+discovery HELLOs are mandatory in classic mode whenever TLS is configured, and
+unsigned/tampered HELLOs are rejected and audited.
 
 ### Local SHM encryption and audit
 
 `local.rs` seals each message payload span in place with ChaCha20-Poly1305 or
 AES-256-GCM before publishing and authenticates ciphertext on read/peek/service
-access. The ring header records a 32-byte key identifier, and per-slot nonces
-and tags live in `SlotMeta`; payload sizes do not change. Keys are never written
-to the ring. Direct zero-copy views reject encrypted slots and fall back to an
-authenticated copying path; loaned messages are decrypted into per-take
-buffers. Set `QAXON_SHM_ENCRYPTION=0` only for diagnostics; rings created under
-one mode are rejected by the other. `QAXON_AUDIT_LOG` appends structured
-`peer_rejected`, `graph_sync_rejected`, and `permission_denied` events (also
-logged through tracing).
+access. Layout v7 also encrypts/authenticates the creator enclave/direction and
+each slot's logical metadata (timestamp, source QoS, publisher GID) with
+separate random nonces/tags; structural header fields, key id, and ring/topic
+names remain plaintext. Keys are never written to the ring, and payload sizes do
+not change. Direct zero-copy views reject encrypted slots and fall back to an
+authenticated copying path; loaned messages are decrypted into per-take buffers.
+Set `QAXON_SHM_ENCRYPTION=0` only for diagnostics; rings created under one mode
+(and legacy v6 layout) are rejected by v7. `QAXON_AUDIT_LOG` appends structured
+`peer_rejected`, `graph_sync_rejected`, `tls_reload_rejected`,
+`keystore_reload_rejected`, `insecure_key_permissions`, and `permission_denied`
+events (also logged through tracing).
 
 `QAXON_BROKER_DAEMON_ID` and `QAXON_BROKER_DOMAINS` are injected by the daemon
 when it spawns the broker, so they are normally set only internally.

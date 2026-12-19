@@ -2,15 +2,20 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use glob::Pattern;
 use openssl::asn1::Asn1Time;
+use openssl::hash::MessageDigest;
+use openssl::ocsp::{OcspCertId, OcspCertStatus, OcspFlag, OcspResponse, OcspResponseStatus};
 use openssl::pkcs7::{Pkcs7, Pkcs7Flags};
+use openssl::pkey::{PKey, Private};
+use openssl::sign::{Signer, Verifier};
 use openssl::stack::Stack;
 use openssl::x509::store::X509StoreBuilder;
-use openssl::x509::X509;
+use openssl::x509::{CrlStatus, X509Crl, X509NameRef, X509};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use ring::digest;
@@ -22,7 +27,9 @@ use rustls::{
     DigitallySignedStruct, DistinguishedName, Error as RustlsError, RootCertStore, SignatureScheme,
 };
 use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls_pki_types::{
+    CertificateDer, CertificateRevocationListDer, PrivateKeyDer, ServerName, UnixTime,
+};
 
 use crate::types::AclDirection;
 
@@ -189,10 +196,18 @@ fn parse_pins(value: &str) -> Result<Vec<[u8; 32]>, String> {
 /// Loaded TLS material plus verification policy.
 pub struct TlsCredentials {
     pub roots: Arc<RootCertStore>,
+    pub root_certs_der: Vec<Vec<u8>>,
     pub cert_chain: Vec<CertificateDer<'static>>,
     pub key: PrivateKeyDer<'static>,
+    pub signing_key: Option<PKey<Private>>,
     pub server_name: String,
     pub pins: Vec<[u8; 32]>,
+    /// DER-encoded CRLs from `QAXON_TLS_CRL_FILE`.
+    pub crls: Vec<Vec<u8>>,
+    /// DER-encoded stapled OCSP response for this process's certificate.
+    pub ocsp_response: Vec<u8>,
+    /// Reject peers that do not present a valid OCSP response.
+    pub require_ocsp: bool,
     /// SROS2 certificates carry the enclave in CN and no DNS SAN; permit a
     /// verified chain with a CN beginning `/` when normal name validation fails.
     pub allow_cn_fallback: bool,
@@ -225,6 +240,16 @@ impl TlsCredentials {
             None => None,
         };
 
+        let crls = env_nonempty("QAXON_TLS_CRL_FILE")
+            .map(|path| load_crls(Path::new(&path)))
+            .transpose()?
+            .unwrap_or_default();
+        let ocsp_response = env_nonempty("QAXON_TLS_OCSP_RESPONSE_FILE")
+            .map(|path| load_ocsp_response(Path::new(&path)))
+            .transpose()?
+            .unwrap_or_default();
+        let require_ocsp = env_flag("QAXON_TLS_REQUIRE_OCSP");
+
         if let Some(ca_path) = ca_file {
             let cert_path = cert_file.ok_or_else(|| {
                 "QAXON_TLS_CERT_FILE is required when QAXON_TLS_CA_FILE is set".to_string()
@@ -232,18 +257,26 @@ impl TlsCredentials {
             let key_path = key_file.ok_or_else(|| {
                 "QAXON_TLS_KEY_FILE is required when QAXON_TLS_CA_FILE is set".to_string()
             })?;
-            let roots = load_root_store(Path::new(&ca_path))?;
+            let (roots, root_certs_der) = load_root_store(Path::new(&ca_path))?;
             let cert_chain = load_cert_chain(Path::new(&cert_path))?;
+            let signing_key = Some(load_signing_key(Path::new(&key_path))?);
             let key = load_private_key(Path::new(&key_path))?;
-            return Ok(Some(Self {
+            let credentials = Self {
                 roots: Arc::new(roots),
+                root_certs_der,
                 cert_chain,
                 key,
+                signing_key,
                 server_name,
                 pins: pins.unwrap_or_default(),
+                crls,
+                ocsp_response,
+                require_ocsp,
                 allow_cn_fallback: false,
                 pinned_only: false,
-            }));
+            };
+            credentials.validate_stapled_ocsp()?;
+            return Ok(Some(credentials));
         }
 
         if let Some(keystore_path) = keystore {
@@ -280,18 +313,26 @@ impl TlsCredentials {
                     keystore_path.display()
                 )
             })?;
-            let roots = load_root_store(&ca_path)?;
+            let (roots, root_certs_der) = load_root_store(&ca_path)?;
             let cert_chain = load_cert_chain(&cert_path)?;
+            let signing_key = Some(load_signing_key(&key_path)?);
             let key = load_private_key(&key_path)?;
-            return Ok(Some(Self {
+            let credentials = Self {
                 roots: Arc::new(roots),
+                root_certs_der,
                 cert_chain,
                 key,
+                signing_key,
                 server_name,
                 pins: pins.unwrap_or_default(),
+                crls,
+                ocsp_response,
+                require_ocsp,
                 allow_cn_fallback: true,
                 pinned_only: false,
-            }));
+            };
+            credentials.validate_stapled_ocsp()?;
+            return Ok(Some(credentials));
         }
 
         if let Some(pins) = pins {
@@ -305,21 +346,35 @@ impl TlsCredentials {
             })?;
             let roots = RootCertStore::empty();
             let cert_chain = load_cert_chain(Path::new(&cert_path))?;
+            let signing_key = Some(load_signing_key(Path::new(&key_path))?);
             let key = load_private_key(Path::new(&key_path))?;
-            return Ok(Some(Self {
+            let credentials = Self {
                 roots: Arc::new(roots),
+                root_certs_der: Vec::new(),
                 cert_chain,
                 key,
+                signing_key,
                 server_name,
                 pins,
+                crls,
+                ocsp_response,
+                require_ocsp,
                 allow_cn_fallback: false,
                 pinned_only: true,
-            }));
+            };
+            credentials.validate_stapled_ocsp()?;
+            return Ok(Some(credentials));
         }
 
         if cert_file.is_some() || key_file.is_some() {
             return Err(
                 "QAXON_TLS_CA_FILE is required when QAXON_TLS_CERT_FILE or QAXON_TLS_KEY_FILE is set"
+                    .into(),
+            );
+        }
+        if !crls.is_empty() || !ocsp_response.is_empty() || require_ocsp {
+            return Err(
+                "QAXON_TLS_CRL_FILE, QAXON_TLS_OCSP_RESPONSE_FILE, and QAXON_TLS_REQUIRE_OCSP require configured TLS trust material (QAXON_TLS_CA_FILE/CERT_FILE/KEY_FILE, QAXON_TLS_PINNED_SHA256, or ROS_SECURITY_KEYSTORE)"
                     .into(),
             );
         }
@@ -350,9 +405,12 @@ impl TlsCredentials {
         Ok(Arc::new(QaxonServerVerifier {
             inner,
             roots: self.roots.clone(),
+            root_certs_der: self.root_certs_der.clone(),
             provider,
             expected_name: expected,
             pins: self.pins.clone(),
+            crls: self.crls.clone(),
+            require_ocsp: self.require_ocsp,
             allow_cn_fallback: self.allow_cn_fallback,
         }))
     }
@@ -377,10 +435,43 @@ impl TlsCredentials {
         };
         Ok(Arc::new(QaxonClientVerifier {
             inner,
+            root_certs_der: self.root_certs_der.clone(),
             provider,
             pins: self.pins.clone(),
+            crls: self.crls.clone(),
         }))
     }
+
+    fn validate_stapled_ocsp(&self) -> Result<(), String> {
+        if self.ocsp_response.is_empty() {
+            return Ok(());
+        }
+        let Some(leaf) = self.cert_chain.first() else {
+            return Err("OCSP response configured without a certificate".into());
+        };
+        validate_ocsp_response(
+            &self.ocsp_response,
+            leaf.as_ref(),
+            &self.cert_chain[1..]
+                .iter()
+                .map(|cert| cert.as_ref().to_vec())
+                .collect::<Vec<_>>(),
+            &self.root_certs_der,
+        )
+        .map_err(|error| format!("invalid QAXON_TLS_OCSP_RESPONSE_FILE: {error}"))
+    }
+}
+
+fn env_flag(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
 }
 
 fn env_nonempty(name: &str) -> Option<String> {
@@ -390,26 +481,129 @@ fn env_nonempty(name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-fn load_root_store(path: &Path) -> Result<RootCertStore, String> {
+const MAX_PRIVATE_KEY_FILE_BYTES: usize = 1024 * 1024;
+
+/// Read a private key file with owner, mode, and symlink checks.
+///
+/// World-writable key files are always rejected. Group/world-readable or
+/// writable files trigger an `insecure_key_permissions` audit event; setting
+/// `QAXON_STRICT_KEY_PERMISSIONS=1` rejects them unless mode is at most `0600`.
+/// This is a defense-in-depth check: processes running with the same Unix UID
+/// remain outside the cryptographic isolation boundary.
+fn read_private_key_bytes(path: &Path, label: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::sync::OnceLock;
+    static WARNED: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|error| format!("open {label} {}: {error}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("stat {label} {}: {error}", path.display()))?;
+    if !metadata.file_type().is_file() {
+        return Err(format!("{label} {} is not a regular file", path.display()));
+    }
+    let euid = unsafe { libc::geteuid() };
+    if metadata.uid() != euid && euid != 0 {
+        return Err(format!(
+            "{label} {} is not owned by the current user",
+            path.display()
+        ));
+    }
+    let mode = metadata.permissions().mode() & 0o777;
+    if mode & 0o002 != 0 {
+        return Err(format!(
+            "{label} {} is world-writable (mode {mode:04o})",
+            path.display()
+        ));
+    }
+    if mode & 0o077 != 0 {
+        let detail = format!(
+            "{label} {} has permissions {mode:04o}; restrict private keys to 0600",
+            path.display()
+        );
+        if env_flag("QAXON_STRICT_KEY_PERMISSIONS") {
+            return Err(format!("{detail} (QAXON_STRICT_KEY_PERMISSIONS=1)"));
+        }
+        let warned = WARNED.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+        if warned.lock().unwrap().insert(path.to_path_buf()) {
+            audit_event("insecure_key_permissions", &detail);
+        }
+    }
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take((MAX_PRIVATE_KEY_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("read {label} {}: {error}", path.display()))?;
+    if bytes.len() > MAX_PRIVATE_KEY_FILE_BYTES {
+        return Err(format!("{label} {} is too large", path.display()));
+    }
+    Ok(bytes)
+}
+
+fn load_root_store(path: &Path) -> Result<(RootCertStore, Vec<Vec<u8>>), String> {
     let bytes = std::fs::read(path)
         .map_err(|error| format!("read CA bundle {}: {error}", path.display()))?;
     let mut roots = RootCertStore::empty();
-    let mut count = 0usize;
+    let mut root_certs_der = Vec::new();
     for cert in CertificateDer::pem_slice_iter(&bytes) {
         let cert =
             cert.map_err(|error| format!("parse CA certificate {}: {error}", path.display()))?;
         roots
-            .add(cert)
+            .add(cert.clone())
             .map_err(|error| format!("add CA certificate {}: {error}", path.display()))?;
-        count += 1;
+        root_certs_der.push(cert.as_ref().to_vec());
     }
-    if count == 0 {
+    if root_certs_der.is_empty() {
         return Err(format!(
             "CA bundle {} contains no certificates",
             path.display()
         ));
     }
-    Ok(roots)
+    Ok((roots, root_certs_der))
+}
+
+fn load_crls(path: &Path) -> Result<Vec<Vec<u8>>, String> {
+    let bytes = std::fs::read(path)
+        .map_err(|error| format!("read CRL bundle {}: {error}", path.display()))?;
+    let mut crls = Vec::new();
+    if bytes
+        .windows(b"-----BEGIN".len())
+        .any(|window| window == b"-----BEGIN")
+    {
+        for crl in CertificateRevocationListDer::pem_slice_iter(&bytes) {
+            let crl = crl.map_err(|error| format!("parse CRL {}: {error}", path.display()))?;
+            X509Crl::from_der(crl.as_ref())
+                .map_err(|error| format!("parse CRL {}: {error}", path.display()))?;
+            crls.push(crl.as_ref().to_vec());
+        }
+    } else if !bytes.is_empty() {
+        X509Crl::from_der(&bytes)
+            .map_err(|error| format!("parse DER CRL {}: {error}", path.display()))?;
+        crls.push(bytes);
+    }
+    if crls.is_empty() {
+        return Err(format!("CRL file {} contains no CRLs", path.display()));
+    }
+    Ok(crls)
+}
+
+fn load_ocsp_response(path: &Path) -> Result<Vec<u8>, String> {
+    let bytes = std::fs::read(path)
+        .map_err(|error| format!("read OCSP response {}: {error}", path.display()))?;
+    if bytes.is_empty() {
+        return Err(format!("OCSP response {} is empty", path.display()));
+    }
+    Ok(bytes)
+}
+
+fn load_signing_key(path: &Path) -> Result<PKey<Private>, String> {
+    let bytes = read_private_key_bytes(path, "private key")?;
+    PKey::private_key_from_pem(&bytes)
+        .map_err(|error| format!("parse private key {}: {error}", path.display()))
 }
 
 fn load_cert_chain(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
@@ -429,10 +623,205 @@ fn load_cert_chain(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> 
 }
 
 fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>, String> {
-    let bytes = std::fs::read(path)
-        .map_err(|error| format!("read private key {}: {error}", path.display()))?;
+    let bytes = read_private_key_bytes(path, "private key")?;
     PrivateKeyDer::from_pem_slice(&bytes)
         .map_err(|error| format!("parse private key {}: {error}", path.display()))
+}
+
+fn x509_name_der(name: &X509NameRef) -> Result<Vec<u8>, String> {
+    name.to_der()
+        .map_err(|error| format!("encode X.509 name: {error}"))
+}
+
+fn check_crls_for_chain(
+    leaf_der: &[u8],
+    intermediates: &[CertificateDer<'_>],
+    roots_der: &[Vec<u8>],
+    crls: &[Vec<u8>],
+) -> Result<(), String> {
+    if crls.is_empty() {
+        return Ok(());
+    }
+    let mut parsed_crls = Vec::with_capacity(crls.len());
+    for crl in crls {
+        parsed_crls.push(
+            X509Crl::from_der(crl).map_err(|error| format!("parse configured CRL: {error}"))?,
+        );
+    }
+    let now = Asn1Time::days_from_now(0).map_err(|error| format!("read current time: {error}"))?;
+    let mut current =
+        X509::from_der(leaf_der).map_err(|error| format!("parse leaf certificate: {error}"))?;
+    let mut candidates: Vec<X509> = Vec::new();
+    for der in roots_der {
+        candidates.push(
+            X509::from_der(der).map_err(|error| format!("parse chain certificate: {error}"))?,
+        );
+    }
+    for cert in intermediates {
+        candidates.push(
+            X509::from_der(cert.as_ref())
+                .map_err(|error| format!("parse chain certificate: {error}"))?,
+        );
+    }
+    let root_ders: Vec<Vec<u8>> = roots_der.to_vec();
+    for depth in 0..16 {
+        let current_der = current
+            .to_der()
+            .map_err(|error| format!("encode certificate: {error}"))?;
+        if root_ders.iter().any(|root| root == &current_der) && depth > 0 {
+            return Ok(());
+        }
+        let issuer_name = x509_name_der(current.issuer_name())?;
+        let subject_name = x509_name_der(current.subject_name())?;
+        let self_signed = issuer_name == subject_name;
+        let issuer = if self_signed {
+            current.clone()
+        } else {
+            candidates
+                .iter()
+                .find(|candidate| {
+                    x509_name_der(candidate.subject_name()).is_ok_and(|name| name == issuer_name)
+                })
+                .cloned()
+                .ok_or_else(|| {
+                    format!("no issuer certificate available for CRL check at depth {depth}")
+                })?
+        };
+        let issuer_key = issuer
+            .public_key()
+            .map_err(|error| format!("read issuer public key: {error}"))?;
+        let issuer_name_der = x509_name_der(issuer.subject_name())?;
+        let mut covering = 0usize;
+        for crl in &parsed_crls {
+            if x509_name_der(crl.issuer_name())? != issuer_name_der {
+                continue;
+            }
+            if !crl
+                .verify(&issuer_key)
+                .map_err(|error| format!("verify CRL signature: {error}"))?
+            {
+                continue;
+            }
+            if crl
+                .last_update()
+                .compare(&now)
+                .map_err(|error| format!("compare CRL lastUpdate: {error}"))?
+                == std::cmp::Ordering::Greater
+            {
+                continue;
+            }
+            let Some(next_update) = crl.next_update() else {
+                return Err("CRL has no nextUpdate".into());
+            };
+            if next_update
+                .compare(&now)
+                .map_err(|error| format!("compare CRL nextUpdate: {error}"))?
+                == std::cmp::Ordering::Less
+            {
+                return Err("CRL has expired".into());
+            }
+            covering += 1;
+            if matches!(crl.get_by_cert(&current), CrlStatus::Revoked(_)) {
+                return Err("peer certificate is revoked by configured CRL".into());
+            }
+        }
+        if covering == 0 {
+            return Err(format!("no valid CRL covers certificate at depth {depth}"));
+        }
+        let issuer_der = issuer
+            .to_der()
+            .map_err(|error| format!("encode issuer certificate: {error}"))?;
+        if self_signed
+            || root_ders
+                .iter()
+                .any(|root| root.as_slice() == issuer_der.as_slice())
+        {
+            return Ok(());
+        }
+        current = issuer;
+    }
+    Err("certificate chain too deep for CRL check".into())
+}
+
+fn validate_ocsp_response(
+    response_der: &[u8],
+    leaf_der: &[u8],
+    intermediates: &[Vec<u8>],
+    roots_der: &[Vec<u8>],
+) -> Result<(), String> {
+    let response = OcspResponse::from_der(response_der)
+        .map_err(|error| format!("parse OCSP response: {error}"))?;
+    if response.status() != OcspResponseStatus::SUCCESSFUL {
+        return Err("OCSP response status is not successful".into());
+    }
+    let basic = response
+        .basic()
+        .map_err(|error| format!("read OCSP basic response: {error}"))?;
+    let leaf =
+        X509::from_der(leaf_der).map_err(|error| format!("parse leaf certificate: {error}"))?;
+    let mut candidates: Vec<X509> = Vec::new();
+    for der in intermediates.iter().chain(roots_der.iter()) {
+        candidates.push(
+            X509::from_der(der).map_err(|error| format!("parse issuer certificate: {error}"))?,
+        );
+    }
+    let issuer_name = x509_name_der(leaf.issuer_name())?;
+    let leaf_subject = x509_name_der(leaf.subject_name())?;
+    let issuer = if issuer_name == leaf_subject {
+        leaf.clone()
+    } else {
+        candidates
+            .iter()
+            .find(|candidate| {
+                x509_name_der(candidate.subject_name()).is_ok_and(|name| name == issuer_name)
+            })
+            .cloned()
+            .ok_or_else(|| "no issuer certificate available for OCSP validation".to_string())?
+    };
+    let mut certs = Stack::new().map_err(|error| format!("create OCSP cert stack: {error}"))?;
+    for candidate in &candidates {
+        let _ = certs.push(candidate.clone());
+    }
+    let _ = certs.push(issuer.clone());
+    let mut store_builder =
+        X509StoreBuilder::new().map_err(|error| format!("create OCSP store: {error}"))?;
+    for root in roots_der {
+        let cert =
+            X509::from_der(root).map_err(|error| format!("parse root certificate: {error}"))?;
+        let _ = store_builder.add_cert(cert);
+    }
+    if roots_der.is_empty() {
+        let _ = store_builder.add_cert(issuer.clone());
+    }
+    let store = store_builder.build();
+    basic
+        .verify(&certs, &store, OcspFlag::empty())
+        .map_err(|error| format!("verify OCSP response signature: {error}"))?;
+    let mut status = None;
+    for digest in [MessageDigest::sha1(), MessageDigest::sha256()] {
+        let id = OcspCertId::from_cert(digest, &leaf, &issuer)
+            .map_err(|error| format!("create OCSP certificate id: {error}"))?;
+        if let Some(found) = basic.find_status(&id) {
+            status = Some(found);
+            break;
+        }
+    }
+    let status =
+        status.ok_or_else(|| "OCSP response has no status for the peer certificate".to_string())?;
+    match status.status {
+        OcspCertStatus::GOOD => {}
+        OcspCertStatus::REVOKED => {
+            return Err("peer certificate is revoked by OCSP response".into())
+        }
+        _ => return Err("OCSP response certificate status is unknown".into()),
+    }
+    if status.next_update().is_none() {
+        return Err("OCSP response has no nextUpdate".into());
+    }
+    status
+        .check_validity(300, Some(24 * 60 * 60))
+        .map_err(|error| format!("OCSP response validity check failed: {error}"))?;
+    Ok(())
 }
 
 fn ensure_certificate_current(der: &[u8]) -> Result<(), String> {
@@ -461,9 +850,12 @@ fn ensure_certificate_current(der: &[u8]) -> Result<(), String> {
 struct QaxonServerVerifier {
     inner: Option<Arc<rustls::client::WebPkiServerVerifier>>,
     roots: Arc<RootCertStore>,
+    root_certs_der: Vec<Vec<u8>>,
     provider: Arc<CryptoProvider>,
     expected_name: ServerName<'static>,
     pins: Vec<[u8; 32]>,
+    crls: Vec<Vec<u8>>,
+    require_ocsp: bool,
     allow_cn_fallback: bool,
 }
 
@@ -491,6 +883,8 @@ impl ServerCertVerifier for QaxonServerVerifier {
         }
         let Some(inner) = self.inner.as_ref() else {
             ensure_certificate_current(end_entity.as_ref()).map_err(RustlsError::General)?;
+            self.verify_revocation(end_entity.as_ref(), intermediates, ocsp_response)
+                .map_err(RustlsError::General)?;
             return Ok(ServerCertVerified::assertion());
         };
         if server_name != &self.expected_name {
@@ -499,8 +893,14 @@ impl ServerCertVerifier for QaxonServerVerifier {
                 self.expected_name
             )));
         }
-        match inner.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now) {
-            Ok(verified) => Ok(verified),
+        let verified = match inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        ) {
+            Ok(verified) => verified,
             Err(_error)
                 if self.allow_cn_fallback
                     && certificate_common_name(end_entity.as_ref())
@@ -521,10 +921,13 @@ impl ServerCertVerifier for QaxonServerVerifier {
                 .map_err(|err| {
                     RustlsError::General(format!("SROS2 certificate chain rejected: {err:?}"))
                 })?;
-                Ok(ServerCertVerified::assertion())
+                ServerCertVerified::assertion()
             }
-            Err(error) => Err(error),
-        }
+            Err(error) => return Err(error),
+        };
+        self.verify_revocation(end_entity.as_ref(), intermediates, ocsp_response)
+            .map_err(RustlsError::General)?;
+        Ok(verified)
     }
 
     fn verify_tls12_signature(
@@ -572,11 +975,41 @@ impl ServerCertVerifier for QaxonServerVerifier {
     }
 }
 
+impl QaxonServerVerifier {
+    fn verify_revocation(
+        &self,
+        leaf_der: &[u8],
+        intermediates: &[CertificateDer<'_>],
+        ocsp_response: &[u8],
+    ) -> Result<(), String> {
+        if !self.crls.is_empty() {
+            check_crls_for_chain(leaf_der, intermediates, &self.root_certs_der, &self.crls)?;
+        }
+        if !ocsp_response.is_empty() {
+            let intermediate_ders: Vec<Vec<u8>> = intermediates
+                .iter()
+                .map(|cert| cert.as_ref().to_vec())
+                .collect();
+            validate_ocsp_response(
+                ocsp_response,
+                leaf_der,
+                &intermediate_ders,
+                &self.root_certs_der,
+            )?;
+        } else if self.require_ocsp {
+            return Err("peer did not present a required OCSP response".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 struct QaxonClientVerifier {
     inner: Option<Arc<dyn ClientCertVerifier>>,
+    root_certs_der: Vec<Vec<u8>>,
     provider: Arc<CryptoProvider>,
     pins: Vec<[u8; 32]>,
+    crls: Vec<Vec<u8>>,
 }
 
 impl ClientCertVerifier for QaxonClientVerifier {
@@ -620,13 +1053,23 @@ impl ClientCertVerifier for QaxonClientVerifier {
                 ));
             }
         }
-        match self.inner.as_ref() {
-            Some(inner) => inner.verify_client_cert(end_entity, intermediates, now),
+        let verified = match self.inner.as_ref() {
+            Some(inner) => inner.verify_client_cert(end_entity, intermediates, now)?,
             None => {
                 ensure_certificate_current(end_entity.as_ref()).map_err(RustlsError::General)?;
-                Ok(ClientCertVerified::assertion())
+                ClientCertVerified::assertion()
             }
+        };
+        if !self.crls.is_empty() {
+            check_crls_for_chain(
+                end_entity.as_ref(),
+                intermediates,
+                &self.root_certs_der,
+                &self.crls,
+            )
+            .map_err(RustlsError::General)?;
         }
+        Ok(verified)
     }
 
     fn verify_tls12_signature(
@@ -689,6 +1132,254 @@ pub fn local_daemon_id_from_tls(enclave_hint: Option<&str>) -> Result<Option<u64
 /// Return the expected TLS server name (defaults to `qaxon`).
 pub fn tls_server_name() -> String {
     env_nonempty("QAXON_TLS_SERVER_NAME").unwrap_or_else(|| "qaxon".to_string())
+}
+
+/// Compute a fingerprint of the configured TLS trust material and its source
+/// files (metadata plus configuration strings). Used to reload server-side
+/// credentials at runtime when CA, certificates, keys, CRLs, or OCSP staples
+/// change. Returns `None` when no TLS material is configured.
+pub fn tls_source_fingerprint(enclave_hint: Option<&str>) -> Result<Option<[u8; 32]>, String> {
+    const NAMES: &[&str] = &[
+        "QAXON_TLS_CA_FILE",
+        "QAXON_TLS_CERT_FILE",
+        "QAXON_TLS_KEY_FILE",
+        "QAXON_TLS_PINNED_SHA256",
+        "QAXON_TLS_SERVER_NAME",
+        "QAXON_TLS_CRL_FILE",
+        "QAXON_TLS_OCSP_RESPONSE_FILE",
+        "QAXON_TLS_REQUIRE_OCSP",
+        "QAXON_TLS_ENCLAVE",
+        "ROS_SECURITY_KEYSTORE",
+        "ROS_SECURITY_ENCLAVE_OVERRIDE",
+    ];
+    let mut any = false;
+    for name in NAMES {
+        if !std::env::var(name)
+            .map(|v| v.trim().is_empty())
+            .unwrap_or(true)
+        {
+            any = true;
+        }
+    }
+    if !any {
+        return Ok(None);
+    }
+    let mut context = digest::Context::new(&digest::SHA256);
+    for name in NAMES {
+        context.update(name.as_bytes());
+        context.update(b"=");
+        if let Ok(value) = std::env::var(name) {
+            context.update(value.as_bytes());
+        }
+        context.update(b"\0");
+    }
+    fn add_file(context: &mut digest::Context, path: &Path) {
+        context.update(b"file:");
+        context.update(path.to_string_lossy().as_bytes());
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                context.update(b":present:");
+                context.update(&(bytes.len() as u64).to_le_bytes());
+                context.update(&sha256_fingerprint(&bytes));
+            }
+            Err(_) => context.update(b":missing:"),
+        }
+    }
+    if let Some(path) = env_nonempty("QAXON_TLS_CA_FILE") {
+        add_file(&mut context, Path::new(&path));
+    }
+    if let Some(path) = env_nonempty("QAXON_TLS_CERT_FILE") {
+        add_file(&mut context, Path::new(&path));
+    }
+    if let Some(path) = env_nonempty("QAXON_TLS_KEY_FILE") {
+        add_file(&mut context, Path::new(&path));
+    }
+    if let Some(path) = env_nonempty("QAXON_TLS_CRL_FILE") {
+        add_file(&mut context, Path::new(&path));
+    }
+    if let Some(path) = env_nonempty("QAXON_TLS_OCSP_RESPONSE_FILE") {
+        add_file(&mut context, Path::new(&path));
+    }
+    if let Some(keystore) = env_nonempty("ROS_SECURITY_KEYSTORE") {
+        let enclave = env_nonempty("QAXON_TLS_ENCLAVE")
+            .or_else(|| env_nonempty("ROS_SECURITY_ENCLAVE_OVERRIDE"))
+            .or_else(|| enclave_hint.map(str::to_string))
+            .unwrap_or_else(|| "/".to_string());
+        let keystore_path = Path::new(&keystore);
+        let dir = enclave_dir(keystore_path, &enclave);
+        add_file(&mut context, &dir.join("cert.pem"));
+        add_file(&mut context, &dir.join("key.pem"));
+        for candidate in [
+            keystore_path.join("public/identity_ca.cert.pem"),
+            keystore_path.join("public/ca.cert.pem"),
+            keystore_path.join("public/permissions_ca.cert.pem"),
+        ] {
+            if candidate.exists() {
+                add_file(&mut context, &candidate);
+            }
+        }
+    }
+    let result = context.finish();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(result.as_ref());
+    Ok(Some(out))
+}
+
+/// Sign a discovery HELLO payload with the configured TLS identity. Returns
+/// `None` when no TLS identity is configured.
+pub fn tls_hello_auth_payload(base: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    let Some(credentials) = TlsCredentials::from_env(None)? else {
+        return Ok(None);
+    };
+    let signing_key = credentials
+        .signing_key
+        .as_ref()
+        .ok_or_else(|| "TLS HELLO signing key is unavailable".to_string())?;
+    if credentials.cert_chain.is_empty() || credentials.cert_chain.len() > 8 {
+        return Err("unexpected TLS certificate chain length for HELLO signing".into());
+    }
+    let mut signer = Signer::new(MessageDigest::sha256(), signing_key)
+        .map_err(|error| format!("create HELLO signer: {error}"))?;
+    signer
+        .update(base)
+        .map_err(|error| format!("sign HELLO: {error}"))?;
+    let signature = signer
+        .sign_to_vec()
+        .map_err(|error| format!("sign HELLO: {error}"))?;
+    if signature.len() > u16::MAX as usize {
+        return Err("HELLO signature too large".into());
+    }
+    let mut payload = Vec::new();
+    payload.push(1u8); // TLS certificate + signature
+    payload.extend_from_slice(&(credentials.cert_chain.len() as u16).to_le_bytes());
+    for cert in &credentials.cert_chain {
+        let der = cert.as_ref();
+        if der.len() > u16::MAX as usize {
+            return Err("HELLO certificate too large".into());
+        }
+        payload.extend_from_slice(&(der.len() as u16).to_le_bytes());
+        payload.extend_from_slice(der);
+    }
+    payload.extend_from_slice(&(signature.len() as u16).to_le_bytes());
+    payload.extend_from_slice(&signature);
+    if payload.len() > u16::MAX as usize {
+        return Err("HELLO authentication payload too large".into());
+    }
+    Ok(Some(payload))
+}
+
+/// Verify a TLS-signed HELLO against the configured trust anchors, pins, CRLs,
+/// and certificate-derived daemon identity.
+pub fn verify_tls_hello_auth(
+    base: &[u8],
+    certificate_chain: &[Vec<u8>],
+    signature: &[u8],
+    expected_daemon_id: u64,
+) -> Result<(), String> {
+    let Some(credentials) = TlsCredentials::from_env(None)? else {
+        return Err("signed HELLO received without configured TLS trust".into());
+    };
+    let leaf = certificate_chain
+        .first()
+        .ok_or_else(|| "v1 signed HELLO has no certificate".to_string())?;
+    if daemon_id_from_certificate_fingerprint(leaf) != expected_daemon_id {
+        return Err("HELLO certificate fingerprint does not match claimed daemon id".into());
+    }
+    if !credentials.pins.is_empty() && !credentials.pins.contains(&sha256_fingerprint(leaf)) {
+        return Err("HELLO certificate does not match QAXON_TLS_PINNED_SHA256".into());
+    }
+    ensure_certificate_current(leaf)?;
+    let intermediates: Vec<CertificateDer<'static>> = certificate_chain[1..]
+        .iter()
+        .map(|cert| CertificateDer::from(cert.clone()))
+        .collect();
+    if !credentials.pinned_only {
+        let leaf_der = CertificateDer::from(leaf.clone());
+        let cert = webpki::EndEntityCert::try_from(&leaf_der)
+            .map_err(|error| format!("invalid HELLO certificate: {error:?}"))?;
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        cert.verify_for_usage(
+            provider.signature_verification_algorithms.all,
+            &credentials.roots.roots,
+            &intermediates,
+            UnixTime::now(),
+            webpki::KeyUsage::server_auth(),
+            None,
+            None,
+        )
+        .map_err(|error| format!("HELLO certificate chain rejected: {error:?}"))?;
+    }
+    if !credentials.crls.is_empty() {
+        check_crls_for_chain(
+            leaf,
+            &intermediates,
+            &credentials.root_certs_der,
+            &credentials.crls,
+        )?;
+    }
+    let cert = X509::from_der(leaf).map_err(|error| format!("parse HELLO certificate: {error}"))?;
+    let public_key = cert
+        .public_key()
+        .map_err(|error| format!("read HELLO certificate key: {error}"))?;
+    let mut verifier = Verifier::new(MessageDigest::sha256(), &public_key)
+        .map_err(|error| format!("create HELLO verifier: {error}"))?;
+    verifier
+        .update(base)
+        .map_err(|error| format!("verify HELLO: {error}"))?;
+    if !verifier
+        .verify(signature)
+        .map_err(|error| format!("verify HELLO: {error}"))?
+    {
+        return Err("invalid HELLO signature".into());
+    }
+    Ok(())
+}
+
+/// Reload a QUIC server endpoint's certificate/CA/CRL/OCSP configuration when
+/// the TLS source files change. Returns whether a reload occurred. On a
+/// malformed or removed TLS configuration new connections are disabled
+/// fail-closed until the configuration becomes valid again.
+pub fn reload_quic_server_tls(
+    endpoint: &quinn::Endpoint,
+    last: &mut Option<Option<[u8; 32]>>,
+) -> Result<bool, String> {
+    let current = match tls_source_fingerprint(None) {
+        Ok(current) => current,
+        Err(error) => {
+            *last = None;
+            endpoint.set_server_config(None);
+            audit_event("tls_reload_rejected", &error);
+            return Err(error);
+        }
+    };
+    if *last == Some(current) {
+        return Ok(false);
+    }
+    let previous = *last;
+    *last = Some(current);
+    match current {
+        Some(_) => match crate::quic_transport::configure_server_from_env() {
+            Ok(config) => {
+                endpoint.set_server_config(Some(config));
+                Ok(true)
+            }
+            Err(error) => {
+                endpoint.set_server_config(None);
+                audit_event("tls_reload_rejected", &error);
+                Err(error)
+            }
+        },
+        None => {
+            if matches!(previous, Some(Some(_))) {
+                endpoint.set_server_config(None);
+                let error = "TLS material removed at runtime; new connections disabled".to_string();
+                audit_event("tls_reload_rejected", &error);
+                Err(error)
+            } else {
+                Ok(false)
+            }
+        }
+    }
 }
 
 /// Warn once when classic mode runs without configured peer authentication.
@@ -957,43 +1648,133 @@ fn load_or_create_user_shm_key() -> Result<[u8; 32], String> {
     }
 }
 
-/// Load the local SHM payload key for an enclave (keystore deployments) or the
-/// per-user key file. Returns `None` only when encryption is explicitly off.
-pub fn load_shm_key(enclave: Option<&str>) -> Result<Option<ShmKeyMaterial>, String> {
-    if !shm_encryption_enabled() {
-        return Ok(None);
-    }
-    let algorithm = if crate::security_mode::QuicCipher::from_env()
+fn shm_key_algorithm() -> &'static str {
+    if crate::security_mode::QuicCipher::from_env()
         .map(|cipher| cipher.name() == "AES-256-GCM")
         .unwrap_or(false)
     {
         "aes256-gcm"
     } else {
         "chacha20-poly1305"
-    };
-    let (key, key_context) = if let Some(keystore) = env_nonempty("ROS_SECURITY_KEYSTORE") {
-        let enclave = enclave.unwrap_or("/");
-        validate_enclave_name(enclave)?;
-        let path = enclave_dir(Path::new(&keystore), enclave).join("key.pem");
-        let pem = std::fs::read(&path)
-            .map_err(|error| format!("read enclave SHM key {}: {error}", path.display()))?;
-        let key = hkdf_sha256(
-            &pem,
-            b"QAXON-SHM-v1-salt",
-            format!("enclave:{enclave}:{algorithm}").as_bytes(),
-        )?;
-        (key, format!("enclave:{enclave}:{algorithm}"))
+    }
+}
+
+fn derive_enclave_shm_key(
+    keystore: &Path,
+    enclave: &str,
+    algorithm: &str,
+) -> Result<ShmKeyMaterial, String> {
+    validate_enclave_name(enclave)?;
+    let normalized = normalize_enclave(enclave);
+    let path = enclave_dir(keystore, &normalized).join("key.pem");
+    let pem = read_private_key_bytes(&path, "enclave SHM key")?;
+    let context = format!("enclave:{normalized}:{algorithm}");
+    let key = hkdf_sha256(&pem, b"QAXON-SHM-v1-salt", context.as_bytes())?;
+    let key_id = key_id_for(&context, &key);
+    Ok(ShmKeyMaterial { key, key_id })
+}
+
+fn derive_user_shm_key(algorithm: &str) -> Result<ShmKeyMaterial, String> {
+    let seed = load_or_create_user_shm_key()?;
+    let context = format!("uid:{algorithm}");
+    let key = hkdf_sha256(&seed, b"QAXON-SHM-v1-salt", context.as_bytes())?;
+    let key_id = key_id_for(&context, &key);
+    Ok(ShmKeyMaterial { key, key_id })
+}
+
+fn collect_enclave_keys(root: &Path) -> Vec<(String, PathBuf)> {
+    let enclaves_root = root.join("enclaves");
+    let mut stack = vec![enclaves_root.clone()];
+    let mut keys = Vec::new();
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                stack.push(path);
+            } else if file_type.is_file() && entry.file_name() == "key.pem" {
+                let relative = path
+                    .parent()
+                    .and_then(|parent| parent.strip_prefix(&enclaves_root).ok())
+                    .map(|rel| rel.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let enclave = if relative.is_empty() {
+                    "/".to_string()
+                } else {
+                    format!("/{}", relative.trim_matches('/'))
+                };
+                keys.push((enclave, path));
+            }
+        }
+    }
+    keys.sort_by(|left, right| left.0.cmp(&right.0));
+    keys
+}
+
+/// Load the local SHM payload key for an enclave (keystore deployments) or the
+/// per-user key file. Returns `None` only when encryption is explicitly off.
+pub fn load_shm_key(enclave: Option<&str>) -> Result<Option<ShmKeyMaterial>, String> {
+    if !shm_encryption_enabled() {
+        return Ok(None);
+    }
+    let algorithm = shm_key_algorithm();
+    if let Some(keystore) = env_nonempty("ROS_SECURITY_KEYSTORE") {
+        Ok(Some(derive_enclave_shm_key(
+            Path::new(&keystore),
+            enclave.unwrap_or("/"),
+            algorithm,
+        )?))
     } else {
-        let seed = load_or_create_user_shm_key()?;
-        let key = hkdf_sha256(
-            &seed,
-            b"QAXON-SHM-v1-salt",
-            format!("uid:{algorithm}").as_bytes(),
-        )?;
-        (key, format!("uid:{algorithm}"))
-    };
-    let key_id = key_id_for(&key_context, &key);
-    Ok(Some(ShmKeyMaterial { key, key_id }))
+        Ok(Some(derive_user_shm_key(algorithm)?))
+    }
+}
+
+/// Find the SHM key whose public identifier matches `key_id`.
+///
+/// In keystore deployments the creator enclave is encrypted, so an attaching
+/// endpoint discovers the key by trying the enclave keys available in the
+/// keystore and matching the key identifier stored in the ring header. The
+/// per-user fallback has exactly one candidate key. Returns `Ok(None)` when
+/// encryption is disabled or no local key matches.
+pub fn load_shm_key_for_id(key_id: &[u8; 32]) -> Result<Option<ShmKeyMaterial>, String> {
+    if !shm_encryption_enabled() {
+        return Ok(None);
+    }
+    let algorithm = shm_key_algorithm();
+    if let Some(keystore) = env_nonempty("ROS_SECURITY_KEYSTORE") {
+        let keystore_path = Path::new(&keystore);
+        let mut candidates = Vec::new();
+        let configured = env_nonempty("QAXON_TLS_ENCLAVE")
+            .or_else(|| env_nonempty("ROS_SECURITY_ENCLAVE_OVERRIDE"))
+            .unwrap_or_else(|| "/".to_string());
+        candidates.push((normalize_enclave(&configured), PathBuf::new()));
+        candidates.extend(collect_enclave_keys(keystore_path));
+        let mut seen = std::collections::HashSet::new();
+        for (enclave, _) in candidates {
+            if !seen.insert(enclave.clone()) {
+                continue;
+            }
+            let Ok(material) = derive_enclave_shm_key(keystore_path, &enclave, algorithm) else {
+                continue;
+            };
+            if &material.key_id == key_id {
+                return Ok(Some(material));
+            }
+        }
+        Ok(None)
+    } else {
+        let material = derive_user_shm_key(algorithm)?;
+        if &material.key_id == key_id {
+            Ok(Some(material))
+        } else {
+            Ok(None)
+        }
+    }
 }
 
 /// Verify a QUIC peer's certificate identity against its claimed daemon id.
@@ -1040,20 +1821,38 @@ struct PermissionRule {
     domains: Vec<DomainRule>,
     publish: Vec<Pattern>,
     subscribe: Vec<Pattern>,
+    publish_partitions: Vec<Pattern>,
+    subscribe_partitions: Vec<Pattern>,
 }
 
 impl PermissionRule {
-    fn matches(&self, domain: u32, dds_topic: &str, direction: AclDirection) -> bool {
+    fn matches(
+        &self,
+        domain: u32,
+        dds_topic: &str,
+        direction: AclDirection,
+        partition: &str,
+    ) -> bool {
         if !self.domains.iter().any(|rule| rule.contains(domain)) {
             return false;
         }
-        let patterns = match direction {
-            AclDirection::Publish => &self.publish,
-            AclDirection::Subscribe => &self.subscribe,
+        let (patterns, partitions) = match direction {
+            AclDirection::Publish => (&self.publish, &self.publish_partitions),
+            AclDirection::Subscribe => (&self.subscribe, &self.subscribe_partitions),
         };
+        if !partitions.is_empty() && !partitions.iter().any(|pattern| pattern.matches(partition)) {
+            return false;
+        }
         patterns.iter().any(|pattern| pattern.matches(dds_topic))
     }
 }
+
+/// DDS partition used by QAXON endpoints. ROS 2 has no partition QoS API, so
+/// every endpoint is in the DDS default (empty) partition. Partition
+/// expressions in permissions still restrict criteria such as `*` versus a
+/// named partition; a named partition policy fails closed for the default
+/// partition.
+pub const QAXON_DDS_PARTITION: &str = "";
 
 #[derive(Clone, Debug)]
 struct PermissionGrant {
@@ -1067,20 +1866,31 @@ struct PermissionGrant {
 
 impl PermissionGrant {
     fn allows(&self, domain: u32, dds_topic: &str, direction: AclDirection, now: i64) -> bool {
+        self.allows_in_partition(domain, dds_topic, direction, QAXON_DDS_PARTITION, now)
+    }
+
+    fn allows_in_partition(
+        &self,
+        domain: u32,
+        dds_topic: &str,
+        direction: AclDirection,
+        partition: &str,
+        now: i64,
+    ) -> bool {
         if now < self.not_before || now > self.not_after {
             return false;
         }
         if self
             .deny_rules
             .iter()
-            .any(|rule| rule.matches(domain, dds_topic, direction))
+            .any(|rule| rule.matches(domain, dds_topic, direction, partition))
         {
             return false;
         }
         if self
             .allow_rules
             .iter()
-            .any(|rule| rule.matches(domain, dds_topic, direction))
+            .any(|rule| rule.matches(domain, dds_topic, direction, partition))
         {
             return true;
         }
@@ -1104,13 +1914,27 @@ impl Governance {
 }
 
 /// Parsed SROS2 keystore with governance and per-enclave permissions.
+///
+/// The parsed state is shared behind an `Arc`, and every security check
+/// periodically compares a metadata fingerprint of the keystore files. When
+/// the files change, the signed keystore is reloaded; a malformed or missing
+/// update makes the keystore fail closed until the files are valid again.
 #[derive(Clone, Debug)]
 pub struct Keystore {
     path: PathBuf,
+    state: Arc<RwLock<KeystoreState>>,
+    fingerprint: Arc<Mutex<Option<[u8; 32]>>>,
+    last_check_ns: Arc<AtomicU64>,
+    reload_interval_ns: u64,
+}
+
+#[derive(Clone, Debug)]
+struct KeystoreState {
     governance: Governance,
     grants: HashMap<String, PermissionGrant>,
     enclave_files: HashMap<String, EnclaveArtifacts>,
     permissions_ca: Vec<Vec<u8>>,
+    invalid_error: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -1119,6 +1943,78 @@ struct EnclaveArtifacts {
     permissions_p7s: PathBuf,
     cert_path: PathBuf,
     key_path: PathBuf,
+}
+
+fn monotonic_nanos() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_nanos() as u64
+}
+
+fn keystore_fingerprint(path: &Path) -> Result<[u8; 32], String> {
+    let mut entries: Vec<(PathBuf, [u8; 32])> = Vec::new();
+    fn collect(dir: &Path, entries: &mut Vec<(PathBuf, [u8; 32])>) -> Result<(), String> {
+        let read_dir = match std::fs::read_dir(dir) {
+            Ok(read_dir) => read_dir,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(format!("scan keystore {}: {error}", dir.display())),
+        };
+        for entry in read_dir {
+            let entry =
+                entry.map_err(|error| format!("scan keystore {}: {error}", dir.display()))?;
+            let entry_path = entry.path();
+            let file_type = entry
+                .file_type()
+                .map_err(|error| format!("stat {}: {error}", entry_path.display()))?;
+            if file_type.is_dir() {
+                collect(&entry_path, entries)?;
+            } else if file_type.is_file() || file_type.is_symlink() {
+                if let Ok(metadata) = std::fs::metadata(&entry_path) {
+                    if metadata.is_file() {
+                        let digest = std::fs::read(&entry_path)
+                            .map(|bytes| sha256_fingerprint(&bytes))
+                            .unwrap_or_else(|_| {
+                                let mut missing = [0u8; 32];
+                                missing[0] = 0xff;
+                                missing
+                            });
+                        entries.push((entry_path, digest));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    collect(&path.join("enclaves"), &mut entries)?;
+    for relative in [
+        "public/permissions_ca.cert.pem",
+        "public/ca.cert.pem",
+        "public/identity_ca.cert.pem",
+    ] {
+        let candidate = path.join(relative);
+        if candidate.is_file() {
+            let digest = std::fs::read(&candidate)
+                .map(|bytes| sha256_fingerprint(&bytes))
+                .unwrap_or_else(|_| {
+                    let mut missing = [0u8; 32];
+                    missing[0] = 0xff;
+                    missing
+                });
+            entries.push((candidate, digest));
+        }
+    }
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut context = digest::Context::new(&digest::SHA256);
+    for (entry_path, digest) in entries {
+        context.update(entry_path.to_string_lossy().as_bytes());
+        context.update(&digest);
+    }
+    let result = context.finish();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(result.as_ref());
+    Ok(out)
 }
 
 fn load_pem_certificate_ders(path: &Path, label: &str) -> Result<Vec<Vec<u8>>, String> {
@@ -1260,110 +2156,20 @@ impl Keystore {
                 path.display()
             ));
         }
-        let permissions_ca_path = [
-            path.join("public/permissions_ca.cert.pem"),
-            path.join("public/ca.cert.pem"),
-        ]
-        .into_iter()
-        .find(|candidate| candidate.is_file())
-        .ok_or_else(|| {
-            format!(
-                "keystore {} is missing public/permissions_ca.cert.pem",
-                path.display()
-            )
-        })?;
-        let permissions_ca = load_pem_certificate_ders(&permissions_ca_path, "permissions CA")?;
-        let governance = load_governance(path, &permissions_ca)?;
-        let mut grants = HashMap::new();
-        let mut enclave_files = HashMap::new();
-        let enclaves_root = path.join("enclaves");
-        let mut stack = vec![enclaves_root.clone()];
-        while let Some(dir) = stack.pop() {
-            let entries = match std::fs::read_dir(&dir) {
-                Ok(entries) => entries,
-                Err(_) => continue,
-            };
-            for entry in entries.flatten() {
-                let entry_path = entry.path();
-                if entry_path.is_dir() {
-                    stack.push(entry_path);
-                }
-            }
-            let permissions = dir.join("permissions.xml");
-            let permissions_p7s = dir.join("permissions.p7s");
-            let cert_path = dir.join("cert.pem");
-            let key_path = dir.join("key.pem");
-            if !permissions.is_file()
-                && !permissions_p7s.is_file()
-                && !cert_path.is_file()
-                && !key_path.is_file()
-            {
-                continue;
-            }
-            let relative = dir
-                .strip_prefix(&enclaves_root)
-                .map_err(|_| format!("enclave path {} is outside keystore", dir.display()))?;
-            let mut enclave = String::from("/");
-            let rel = relative.to_string_lossy();
-            if !rel.is_empty() {
-                enclave = format!("/{}", rel.trim_matches('/'));
-            }
-            if !permissions.is_file() {
-                return Err(format!(
-                    "enclave {enclave} is missing {}",
-                    permissions.display()
-                ));
-            }
-            let xml_bytes = std::fs::read(&permissions).map_err(|error| {
-                format!("read permissions.xml {}: {error}", permissions.display())
-            })?;
-            if xml_bytes.len() > MAX_PERMISSION_FILE_BYTES {
-                return Err(format!(
-                    "permissions.xml {} is too large",
-                    permissions.display()
-                ));
-            }
-            let verified = verify_smime_signed_file(
-                &permissions_p7s,
-                &xml_bytes,
-                &permissions_ca,
-                "permissions.xml",
-            )?;
-            let xml = String::from_utf8(verified)
-                .map_err(|_| format!("permissions.xml {} is not UTF-8", permissions.display()))?;
-            let parsed = parse_permissions_xml_str(&xml)?;
-            for grant in parsed {
-                if grants.contains_key(&grant.subject_name) {
-                    return Err(format!(
-                        "duplicate permissions grant for {} in {}",
-                        grant.subject_name,
-                        permissions.display()
-                    ));
-                }
-                grants.insert(grant.subject_name.clone(), grant);
-            }
-            enclave_files.insert(
-                enclave,
-                EnclaveArtifacts {
-                    permissions_xml: permissions,
-                    permissions_p7s,
-                    cert_path,
-                    key_path,
-                },
-            );
-        }
-        if grants.is_empty() {
-            return Err(format!(
-                "ROS_SECURITY_KEYSTORE {} contains no enclave permissions.xml grants",
-                path.display()
-            ));
-        }
+        let state = load_keystore_state(path)?;
+        let fingerprint = keystore_fingerprint(path)?;
+        let reload_interval_ns = std::env::var("QAXON_SECURITY_RELOAD_MS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(250)
+            .clamp(0, 60_000)
+            .saturating_mul(1_000_000);
         Ok(Self {
             path: path.to_path_buf(),
-            governance,
-            grants,
-            enclave_files,
-            permissions_ca,
+            state: Arc::new(RwLock::new(state)),
+            fingerprint: Arc::new(Mutex::new(Some(fingerprint))),
+            last_check_ns: Arc::new(AtomicU64::new(monotonic_nanos())),
+            reload_interval_ns,
         })
     }
 
@@ -1371,16 +2177,94 @@ impl Keystore {
         &self.path
     }
 
+    /// Force an immediate keystore reload check. Returns an error if the new
+    /// files are malformed; the keystore remains fail-closed in that case.
+    pub fn refresh_now(&self) -> Result<(), String> {
+        self.reload_if_changed(true)
+    }
+
+    fn maybe_reload(&self) {
+        let now = monotonic_nanos();
+        let last = self.last_check_ns.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < self.reload_interval_ns {
+            return;
+        }
+        if self
+            .last_check_ns
+            .compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let _ = self.reload_if_changed(false);
+    }
+
+    fn reload_if_changed(&self, force: bool) -> Result<(), String> {
+        let now = monotonic_nanos();
+        self.last_check_ns.store(now, Ordering::Release);
+        let fingerprint = match keystore_fingerprint(&self.path) {
+            Ok(fingerprint) => fingerprint,
+            Err(error) => {
+                let mut state = self.state.write().unwrap();
+                state.invalid_error = Some(error.clone());
+                audit_event("keystore_reload_rejected", &error);
+                return Err(error);
+            }
+        };
+        let mut stored = self.fingerprint.lock().unwrap();
+        if !force && stored.as_ref() == Some(&fingerprint) {
+            return Ok(());
+        }
+        match load_keystore_state(&self.path) {
+            Ok(state) => {
+                *self.state.write().unwrap() = state;
+                *stored = Some(fingerprint);
+                Ok(())
+            }
+            Err(error) => {
+                let mut state = self.state.write().unwrap();
+                state.invalid_error = Some(error.clone());
+                *stored = Some(fingerprint);
+                drop(state);
+                audit_event("keystore_reload_rejected", &error);
+                Err(error)
+            }
+        }
+    }
+
     /// Load and validate one enclave's permissions artifacts for a domain.
     pub fn load_enclave(&self, enclave: &str, domain_id: u32) -> Result<EnclavePolicy, String> {
         validate_enclave_name(enclave)?;
         let enclave = normalize_enclave(enclave);
-        if !self.governance.accepts_domain(domain_id) {
+        self.maybe_reload();
+        let (governance_ok, artifacts, permissions_ca, grant) = {
+            let state = self.state.read().unwrap();
+            if let Some(error) = state.invalid_error.as_ref() {
+                return Err(format!(
+                    "keystore is fail-closed after reload error: {error}"
+                ));
+            }
+            let governance_ok = state.governance.accepts_domain(domain_id);
+            let artifacts = state.enclave_files.get(&enclave).cloned();
+            let subject = format!("CN={enclave}");
+            let grant = state
+                .grants
+                .get(&subject)
+                .or_else(|| state.grants.get(&enclave))
+                .cloned();
+            (
+                governance_ok,
+                artifacts,
+                state.permissions_ca.clone(),
+                grant,
+            )
+        };
+        if !governance_ok {
             return Err(format!(
                 "governance.xml does not require authenticated join access control for ROS domain {domain_id}"
             ));
         }
-        let artifacts = self.enclave_files.get(&enclave).ok_or_else(|| {
+        let artifacts = artifacts.ok_or_else(|| {
             format!(
                 "enclave {enclave} is not present in keystore {}",
                 self.path.display()
@@ -1407,7 +2291,7 @@ impl Keystore {
         let _ = verify_smime_signed_file(
             &artifacts.permissions_p7s,
             &xml_bytes,
-            &self.permissions_ca,
+            &permissions_ca,
             "permissions.xml",
         )?;
         let cert_der = load_cert_chain(&artifacts.cert_path)?;
@@ -1423,11 +2307,8 @@ impl Keystore {
                 "enclave certificate CN '{common_name}' does not match requested enclave {enclave}"
             ));
         }
-        let _key = load_private_key(&artifacts.key_path)?;
-        let key_pem = std::fs::read(&artifacts.key_path).map_err(|error| {
-            format!("read private key {}: {error}", artifacts.key_path.display())
-        })?;
-        let private_key = openssl::pkey::PKey::private_key_from_pem(&key_pem).map_err(|error| {
+        let key_pem = read_private_key_bytes(&artifacts.key_path, "enclave private key")?;
+        let private_key = PKey::private_key_from_pem(&key_pem).map_err(|error| {
             format!(
                 "parse private key {}: {error}",
                 artifacts.key_path.display()
@@ -1452,14 +2333,9 @@ impl Keystore {
             ));
         }
         let subject = format!("CN={enclave}");
-        let grant = self
-            .grants
-            .get(&subject)
-            .or_else(|| self.grants.get(&enclave))
-            .cloned()
-            .ok_or_else(|| {
-                format!("permissions.xml has no grant for enclave {enclave} ({subject})")
-            })?;
+        let grant = grant.ok_or_else(|| {
+            format!("permissions.xml has no grant for enclave {enclave} ({subject})")
+        })?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
@@ -1473,7 +2349,6 @@ impl Keystore {
         Ok(EnclavePolicy {
             enclave,
             domain_id,
-            grant,
             keystore: self.clone(),
         })
     }
@@ -1486,15 +2361,17 @@ impl Keystore {
         dds_topic: &str,
         direction: AclDirection,
     ) -> bool {
-        if !self.governance.accepts_domain(domain_id) {
+        self.maybe_reload();
+        let state = self.state.read().unwrap();
+        if state.invalid_error.is_some() || !state.governance.accepts_domain(domain_id) {
             return false;
         }
         let enclave = normalize_enclave(enclave);
         let subject = format!("CN={enclave}");
-        let Some(grant) = self
+        let Some(grant) = state
             .grants
             .get(&subject)
-            .or_else(|| self.grants.get(&enclave))
+            .or_else(|| state.grants.get(&enclave))
         else {
             return false;
         };
@@ -1512,16 +2389,147 @@ impl Keystore {
     }
 
     pub fn has_enclave(&self, enclave: &str) -> bool {
+        self.maybe_reload();
         let enclave = normalize_enclave(enclave);
-        self.enclave_files.contains_key(&enclave)
+        let state = self.state.read().unwrap();
+        state.invalid_error.is_none() && state.enclave_files.contains_key(&enclave)
     }
+}
+
+fn load_keystore_state(path: &Path) -> Result<KeystoreState, String> {
+    let permissions_ca_path = [
+        path.join("public/permissions_ca.cert.pem"),
+        path.join("public/ca.cert.pem"),
+    ]
+    .into_iter()
+    .find(|candidate| candidate.is_file())
+    .ok_or_else(|| {
+        format!(
+            "keystore {} is missing public/permissions_ca.cert.pem",
+            path.display()
+        )
+    })?;
+    let permissions_ca = load_pem_certificate_ders(&permissions_ca_path, "permissions CA")?;
+    let governance = load_governance(path, &permissions_ca)?;
+    let mut grants = HashMap::new();
+    let mut enclave_files = HashMap::new();
+    let enclaves_root = path.join("enclaves");
+    let mut stack = vec![enclaves_root.clone()];
+    while let Some(dir) = stack.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let entry_path = entry.path();
+            if entry_path.is_dir() {
+                stack.push(entry_path);
+            }
+        }
+        let permissions = dir.join("permissions.xml");
+        let permissions_p7s = dir.join("permissions.p7s");
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        if !permissions.is_file()
+            && !permissions_p7s.is_file()
+            && !cert_path.is_file()
+            && !key_path.is_file()
+        {
+            continue;
+        }
+        let relative = dir
+            .strip_prefix(&enclaves_root)
+            .map_err(|_| format!("enclave path {} is outside keystore", dir.display()))?;
+        let mut enclave = String::from("/");
+        let rel = relative.to_string_lossy();
+        if !rel.is_empty() {
+            enclave = format!("/{}", rel.trim_matches('/'));
+        }
+        if !permissions.is_file() {
+            return Err(format!(
+                "enclave {enclave} is missing {}",
+                permissions.display()
+            ));
+        }
+        // Validate certificate/key syntax and key-pair consistency at reload
+        // time so a malformed certificate or private-key update fails the
+        // keystore closed rather than silently leaving active policies usable.
+        let cert_ders = load_pem_certificate_ders(&cert_path, "enclave certificate")?;
+        let leaf_der = cert_ders
+            .first()
+            .ok_or_else(|| format!("enclave {enclave} has no certificate"))?;
+        ensure_certificate_current(leaf_der)
+            .map_err(|error| format!("enclave {enclave} certificate is invalid: {error}"))?;
+        let key_pem = read_private_key_bytes(&key_path, "enclave private key")?;
+        let private_key = PKey::private_key_from_pem(&key_pem)
+            .map_err(|error| format!("parse private key {}: {error}", key_path.display()))?;
+        let certificate = X509::from_der(leaf_der)
+            .map_err(|error| format!("parse certificate {}: {error}", cert_path.display()))?;
+        let public_key = certificate
+            .public_key()
+            .map_err(|error| format!("read public key of {}: {error}", cert_path.display()))?;
+        if !private_key.public_eq(&public_key) {
+            return Err(format!(
+                "enclave {enclave} private key does not match {}",
+                cert_path.display()
+            ));
+        }
+        let xml_bytes = std::fs::read(&permissions)
+            .map_err(|error| format!("read permissions.xml {}: {error}", permissions.display()))?;
+        if xml_bytes.len() > MAX_PERMISSION_FILE_BYTES {
+            return Err(format!(
+                "permissions.xml {} is too large",
+                permissions.display()
+            ));
+        }
+        let verified = verify_smime_signed_file(
+            &permissions_p7s,
+            &xml_bytes,
+            &permissions_ca,
+            "permissions.xml",
+        )?;
+        let xml = String::from_utf8(verified)
+            .map_err(|_| format!("permissions.xml {} is not UTF-8", permissions.display()))?;
+        let parsed = parse_permissions_xml_str(&xml)?;
+        for grant in parsed {
+            if grants.contains_key(&grant.subject_name) {
+                return Err(format!(
+                    "duplicate permissions grant for {} in {}",
+                    grant.subject_name,
+                    permissions.display()
+                ));
+            }
+            grants.insert(grant.subject_name.clone(), grant);
+        }
+        enclave_files.insert(
+            enclave,
+            EnclaveArtifacts {
+                permissions_xml: permissions,
+                permissions_p7s,
+                cert_path,
+                key_path,
+            },
+        );
+    }
+    if grants.is_empty() {
+        return Err(format!(
+            "ROS_SECURITY_KEYSTORE {} contains no enclave permissions.xml grants",
+            path.display()
+        ));
+    }
+    Ok(KeystoreState {
+        governance,
+        grants,
+        enclave_files,
+        permissions_ca,
+        invalid_error: None,
+    })
 }
 
 #[derive(Clone, Debug)]
 pub struct EnclavePolicy {
     pub enclave: String,
     pub domain_id: u32,
-    grant: PermissionGrant,
     keystore: Keystore,
 }
 
@@ -1532,11 +2540,8 @@ impl EnclavePolicy {
     }
 
     pub fn allows_dds(&self, dds_topic: &str, direction: AclDirection) -> bool {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        self.grant.allows(self.domain_id, dds_topic, direction, now)
+        self.keystore
+            .allows(&self.enclave, self.domain_id, dds_topic, direction)
     }
 
     pub fn allows_service_request(&self, service: &str, direction: AclDirection) -> bool {
@@ -1866,6 +2871,7 @@ fn parse_permissions_xml_str(xml: &str) -> Result<Vec<PermissionGrant>, String> 
     let mut current: Option<PermissionGrant> = None;
     let mut current_rule: Option<(bool, PermissionRule)> = None;
     let mut in_validity = false;
+    let mut in_partitions = false;
     let mut criteria: Option<AclDirection> = None;
     let mut not_before = None;
     let mut not_after = None;
@@ -1912,6 +2918,14 @@ fn parse_permissions_xml_str(xml: &str) -> Result<Vec<PermissionGrant>, String> 
                             AclDirection::Subscribe
                         });
                     }
+                    "partitions" if current_rule.is_some() => {
+                        in_partitions = true;
+                    }
+                    "data_tags" if current_rule.is_some() => {
+                        return Err(
+                            "permissions data_tags criteria are not supported; fail closed".into(),
+                        );
+                    }
                     _ => {}
                 }
             }
@@ -1919,7 +2933,11 @@ fn parse_permissions_xml_str(xml: &str) -> Result<Vec<PermissionGrant>, String> 
                 let name = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
                 match name.as_str() {
                     "validity" => in_validity = false,
-                    "publish" | "subscribe" => criteria = None,
+                    "partitions" => in_partitions = false,
+                    "publish" | "subscribe" => {
+                        criteria = None;
+                        in_partitions = false;
+                    }
                     "allow_rule" | "deny_rule" => {
                         if let (Some((allow, rule)), Some(grant)) =
                             (current_rule.take(), current.as_mut())
@@ -2010,6 +3028,24 @@ fn parse_permissions_xml_str(xml: &str) -> Result<Vec<PermissionGrant>, String> 
                         (current_rule.as_mut(), domains_min.take())
                     {
                         rule.domains.push(DomainRule::Range { min, max });
+                    }
+                } else if current_element == "partition" {
+                    if let Some((_, rule)) = current_rule.as_mut() {
+                        if !in_partitions {
+                            return Err("permissions partition outside <partitions>".into());
+                        }
+                        let pattern = Pattern::new(&value).map_err(|error| {
+                            format!("invalid permissions partition pattern '{value}': {error}")
+                        })?;
+                        match criteria {
+                            Some(AclDirection::Publish) => rule.publish_partitions.push(pattern),
+                            Some(AclDirection::Subscribe) => {
+                                rule.subscribe_partitions.push(pattern)
+                            }
+                            None => {
+                                return Err("permissions partition outside publish/subscribe".into())
+                            }
+                        }
                     }
                 } else if current_element == "topic" {
                     if let Some((_, rule)) = current_rule.as_mut() {
@@ -2338,6 +3374,60 @@ mod tests {
         assert!(parse_permissions_xml_str("<notdds/>").is_err());
         assert!(parse_permissions_xml_str("<dds/>").is_err());
         assert!(parse_permissions_xml_str("<dds><permissions><grant><subject_name>CN=/x</subject_name></grant></permissions></dds>").is_err());
+
+        let partitioned = r#"<dds><permissions><grant name="/a"><subject_name>CN=/a</subject_name><validity><not_before>2020-01-01T00:00:00</not_before><not_after>2099-01-01T00:00:00</not_after></validity><allow_rule><domains><id>0</id></domains><publish><topics><topic>rt/a</topic></topics><partitions><partition>robot_*</partition></partitions></publish><subscribe><topics><topic>rt/a</topic></topics><partitions><partition>*</partition></partitions></subscribe></allow_rule><default>DENY</default></grant></permissions></dds>"#;
+        let grants = parse_permissions_xml_str(partitioned).unwrap();
+        let grant = &grants[0];
+        assert!(!grant.allows(0, "rt/a", AclDirection::Publish, now));
+        assert!(grant.allows(0, "rt/a", AclDirection::Subscribe, now));
+        assert!(grant.allows_in_partition(0, "rt/a", AclDirection::Publish, "robot_1", now));
+        assert!(!grant.allows_in_partition(0, "rt/a", AclDirection::Publish, "camera", now));
+        assert!(parse_permissions_xml_str(
+            "<dds><permissions><grant name=\"/a\"><subject_name>CN=/a</subject_name><validity><not_before>2020-01-01T00:00:00</not_before><not_after>2099-01-01T00:00:00</not_after></validity><allow_rule><domains><id>0</id></domains><publish><topics><topic>rt/a</topic></topics><data_tags><tag><name>x</name><value>y</value></tag></data_tags></publish></allow_rule><default>DENY</default></grant></permissions></dds>"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn keystore_hot_reloads_permissions_and_fails_closed_on_tamper() {
+        let dir = temp_dir("reload");
+        let (ca_key, ca_cert) = write_keystore(&dir.0, "", &[("/talker", "rt/chatter")]);
+        let ks = Keystore::from_path(&dir.0).unwrap();
+        let policy = ks.load_enclave("/talker", 0).unwrap();
+        assert!(policy.allows_topic("/chatter", AclDirection::Publish));
+        assert!(!policy.allows_topic("/other", AclDirection::Publish));
+
+        let perms = dir.0.join("enclaves/talker/permissions.xml");
+        let p7s = dir.0.join("enclaves/talker/permissions.p7s");
+        let updated = permissions_xml("/talker", "rt/other");
+        std::fs::write(&perms, updated.as_bytes()).unwrap();
+        std::fs::write(&p7s, sign_smime(updated.as_bytes(), &ca_cert, &ca_key)).unwrap();
+        ks.refresh_now().unwrap();
+        assert!(!policy.allows_topic("/chatter", AclDirection::Publish));
+        assert!(policy.allows_topic("/other", AclDirection::Publish));
+
+        std::fs::write(&perms, b"<dds><!-- tampered --></dds>").unwrap();
+        assert!(ks.refresh_now().is_err());
+        assert!(
+            !policy.allows_topic("/other", AclDirection::Publish),
+            "a malformed reload must fail closed for active policies"
+        );
+
+        std::fs::write(&perms, updated.as_bytes()).unwrap();
+        ks.refresh_now().unwrap();
+        assert!(policy.allows_topic("/other", AclDirection::Publish));
+
+        let cert_path = dir.0.join("enclaves/talker/cert.pem");
+        let cert_original = std::fs::read(&cert_path).unwrap();
+        std::fs::write(&cert_path, b"not a certificate").unwrap();
+        assert!(ks.refresh_now().is_err());
+        assert!(
+            !policy.allows_topic("/other", AclDirection::Publish),
+            "a malformed certificate reload must fail closed for active policies"
+        );
+        std::fs::write(&cert_path, cert_original).unwrap();
+        ks.refresh_now().unwrap();
+        assert!(policy.allows_topic("/other", AclDirection::Publish));
     }
 
     #[test]

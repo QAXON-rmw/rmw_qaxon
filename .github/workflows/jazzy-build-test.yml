@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: ros:jazzy
-      options: --shm-size=2g
+      options: --privileged --shm-size=2g
     timeout-minutes: 45
     env:
       ROS_DISTRO: jazzy
@@ -24,7 +24,9 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends \
             git curl ca-certificates build-essential cmake pkg-config procps \
+            iproute2 \
             libssl-dev \
+            openssl \
             python3-colcon-common-extensions \
             ros-${ROS_DISTRO}-ament-cmake-ros \
             ros-${ROS_DISTRO}-demo-nodes-cpp \
@@ -81,3 +83,17 @@ jobs:
           source /opt/ros/${ROS_DISTRO}/setup.bash
           source install/setup.bash
           ./.github/scripts/stress_test.sh
+
+      - name: Two-host isolated broker functional validation
+        shell: bash
+        run: |
+          source /opt/ros/${ROS_DISTRO}/setup.bash
+          source install/setup.bash
+          QAXON_TWO_HOST_FUNCTIONAL=1 ./.github/scripts/functional_test.sh
+
+      - name: Two-host mTLS/CRL/OCSP/HELLO security validation
+        shell: bash
+        run: |
+          source /opt/ros/${ROS_DISTRO}/setup.bash
+          source install/setup.bash
+          ./.github/scripts/two_host_security_test.sh

@@ -18,6 +18,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libfastcdr-dev \
     libssl-dev \
     net-tools \
+    openssl \
     pkg-config \
     procps \
     python3-colcon-common-extensions \

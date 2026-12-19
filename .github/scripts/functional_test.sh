@@ -184,6 +184,7 @@ two_host_functional() {
     ROS_DOMAIN_ID="$domain" \
     QAXON_DAEMON_PATH="$qaxon_daemon_path" \
     QAXON_MDNS=0 \
+    QAXON_DAEMON_PID_FILE="/tmp/qaxon_daemon_b.pid" \
     QAXON_DAEMON_PEER_CACHE=off \
     QAXON_DAEMON_PORT=7402 \
     QAXON_DAEMON_MULTICAST_PORT=7403 \
@@ -202,6 +203,7 @@ two_host_functional() {
     ROS_DOMAIN_ID="$domain" \
     QAXON_DAEMON_PATH="$qaxon_daemon_path" \
     QAXON_MDNS=0 \
+    QAXON_DAEMON_PID_FILE="/tmp/qaxon_daemon_a.pid" \
     QAXON_DAEMON_PEER_CACHE=off \
     QAXON_DAEMON_PORT=7402 \
     QAXON_DAEMON_MULTICAST_PORT=7403 \
@@ -242,6 +244,7 @@ two_host_functional() {
     ROS_DOMAIN_ID="$domain" \
     QAXON_DAEMON_PATH="$qaxon_daemon_path" \
     QAXON_MDNS=0 \
+    QAXON_DAEMON_PID_FILE="/tmp/qaxon_daemon_b.pid" \
     QAXON_DAEMON_PEER_CACHE=off \
     QAXON_DAEMON_PORT=7402 \
     QAXON_DAEMON_MULTICAST_PORT=7403 \
@@ -259,6 +262,7 @@ two_host_functional() {
     ROS_DOMAIN_ID="$domain" \
     QAXON_DAEMON_PATH="$qaxon_daemon_path" \
     QAXON_MDNS=0 \
+    QAXON_DAEMON_PID_FILE="/tmp/qaxon_daemon_b.pid" \
     QAXON_DAEMON_PEER_CACHE=off \
     QAXON_DAEMON_PORT=7402 \
     QAXON_DAEMON_MULTICAST_PORT=7403 \
@@ -276,6 +280,7 @@ two_host_functional() {
       ROS_DOMAIN_ID="$domain" \
       QAXON_DAEMON_PATH="$qaxon_daemon_path" \
       QAXON_MDNS=0 \
+      QAXON_DAEMON_PID_FILE="/tmp/qaxon_daemon_a.pid" \
       QAXON_DAEMON_PEER_CACHE=off \
       QAXON_DAEMON_PORT=7402 \
       QAXON_DAEMON_MULTICAST_PORT=7403 \

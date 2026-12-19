@@ -10,7 +10,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use tokio::io::{
@@ -156,8 +156,9 @@ struct TcpLink {
 
 pub struct TcpLinkManager {
     listener: Arc<TcpListener>,
-    tls_server: Option<Arc<rustls::ServerConfig>>,
-    tls_client: Option<Arc<rustls::ClientConfig>>,
+    tls_server: RwLock<Option<Arc<rustls::ServerConfig>>>,
+    tls_client: RwLock<Option<Arc<rustls::ClientConfig>>>,
+    last_tls_fingerprint: Mutex<Option<Option<[u8; 32]>>>,
     config: BrokerConfig,
     sink: Mutex<Option<TopicSink>>,
     links: Mutex<HashMap<HostId, Arc<TcpLink>>>,
@@ -187,10 +188,13 @@ impl TcpLinkManager {
         let listener = TcpListener::bind(("0.0.0.0", bind_port))
             .await
             .map_err(|error| format!("bind TCP broker: {error}"))?;
+        let initial_fingerprint =
+            crate::security_config::tls_source_fingerprint(None).unwrap_or(None);
         Ok(Arc::new(Self {
             listener: Arc::new(listener),
-            tls_server,
-            tls_client,
+            tls_server: RwLock::new(tls_server),
+            tls_client: RwLock::new(tls_client),
+            last_tls_fingerprint: Mutex::new(Some(initial_fingerprint)),
             config,
             sink: Mutex::new(None),
             links: Mutex::new(HashMap::new()),
@@ -205,6 +209,52 @@ impl TcpLinkManager {
             debug: std::env::var("QAXON_TCP_DEBUG").ok().as_deref() == Some("1"),
             reassembly: Mutex::new(HashMap::new()),
         }))
+    }
+
+    /// Reload TCP/TLS server and client credentials when trust files change.
+    pub fn reload_tls(&self) -> Result<bool, String> {
+        if self.config.transport == crate::broker::transport::BrokerTransport::TcpPlain {
+            return Ok(false);
+        }
+        let current = crate::security_config::tls_source_fingerprint(None)?;
+        let mut guard = self.last_tls_fingerprint.lock().unwrap();
+        let previous = *guard;
+        if previous == Some(current) {
+            return Ok(false);
+        }
+        *guard = Some(current);
+        match current {
+            Some(_) => {
+                match crate::quic_transport::configure_tcp_server_from_env().and_then(|server| {
+                    crate::quic_transport::configure_tcp_client_for_daemon(Some(0))
+                        .map(|client| (server, client))
+                }) {
+                    Ok((server, client)) => {
+                        *self.tls_server.write().unwrap() = Some(server);
+                        *self.tls_client.write().unwrap() = Some(client);
+                        Ok(true)
+                    }
+                    Err(error) => {
+                        *self.tls_server.write().unwrap() = None;
+                        *self.tls_client.write().unwrap() = None;
+                        crate::security_config::audit_event("tls_reload_rejected", &error);
+                        Err(error)
+                    }
+                }
+            }
+            None => {
+                if matches!(previous, Some(Some(_))) {
+                    *self.tls_server.write().unwrap() = None;
+                    *self.tls_client.write().unwrap() = None;
+                    let error =
+                        "TLS material removed at runtime; new connections disabled".to_string();
+                    crate::security_config::audit_event("tls_reload_rejected", &error);
+                    Err(error)
+                } else {
+                    Ok(false)
+                }
+            }
+        }
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -425,7 +475,13 @@ impl TcpLinkManager {
         addrs: &[SocketAddr],
         bulk: bool,
     ) -> Result<Arc<TcpConnection>, String> {
-        let connector = self.tls_client.clone().map(TlsConnector::from);
+        let tls_client = self.tls_client.read().unwrap().clone();
+        if self.config.transport == crate::broker::transport::BrokerTransport::TcpTls
+            && tls_client.is_none()
+        {
+            return Err("TCP/TLS client configuration unavailable".to_string());
+        }
+        let connector = tls_client.map(TlsConnector::from);
         let mut last = "no address".to_string();
         for addr in addrs {
             let stream = match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await
@@ -1212,7 +1268,13 @@ impl TcpLinkManager {
     ) -> Result<(), String> {
         tune_tcp_stream(&stream);
         let mut peer_leaf: Option<Vec<u8>> = None;
-        let mut stream: BoxedIo = if let Some(server) = self.tls_server.clone() {
+        let tls_server = self.tls_server.read().unwrap().clone();
+        if self.config.transport == crate::broker::transport::BrokerTransport::TcpTls
+            && tls_server.is_none()
+        {
+            return Err("TCP/TLS server configuration unavailable".to_string());
+        }
+        let mut stream: BoxedIo = if let Some(server) = tls_server {
             let acceptor = TlsAcceptor::from(server);
             let tls_stream = tokio::time::timeout(CONNECT_TIMEOUT, acceptor.accept(stream))
                 .await

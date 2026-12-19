@@ -23,8 +23,9 @@ use qaxon_core::daemon::discovery_shm::{
 };
 use qaxon_core::daemon::handler::handle_call;
 use qaxon_core::daemon::peer_discovery::{
-    bind_per_interface_sockets, daemon_multicast_port, encode_hello_daemon, send_hello_multicast,
-    send_hello_multicast_all_interfaces, start_daemon_multicast_listener, HelloDaemon,
+    bind_per_interface_sockets, daemon_multicast_port, encode_hello_daemon_authenticated,
+    send_hello_multicast, send_hello_multicast_all_interfaces,
+    start_daemon_multicast_listener_authenticated, HelloAuthVerifier, HelloDaemon,
     HelloDaemonMessage, QkdControlMessage, DAEMON_HELLO_INTERVAL_MS,
 };
 use qaxon_core::daemon::rpc::parse_request;
@@ -2305,8 +2306,20 @@ fn main() {
         )
         .expect("create QUIC daemon endpoint");
         drop(_guard);
+        let mut tls_reload_state =
+            Some(qaxon_core::security_config::tls_source_fingerprint(None).unwrap_or(None));
+        let mut last_tls_reload = std::time::Instant::now();
         rt.block_on(async {
             while r4.load(Ordering::SeqCst) {
+                if last_tls_reload.elapsed() >= Duration::from_secs(1) {
+                    last_tls_reload = std::time::Instant::now();
+                    if let Err(error) = qaxon_core::security_config::reload_quic_server_tls(
+                        &daemon_endpoint,
+                        &mut tls_reload_state,
+                    ) {
+                        eprintln!("qaxon_daemon: TLS reload rejected: {error}");
+                    }
+                }
                 match tokio::time::timeout(Duration::from_secs(1), daemon_endpoint.accept()).await {
                     Ok(Some(incoming)) => {
                         let shm = shm_quic.clone();
@@ -2429,9 +2442,16 @@ fn main() {
     // Start daemon-to-daemon UDP multicast discovery
     let (hello_tx, hello_rx) = std::sync::mpsc::sync_channel::<HelloDaemonMessage>(64);
     let (qkd_control_tx, qkd_control_rx) = std::sync::mpsc::sync_channel::<QkdControlMessage>(64);
-    if let Err(e) =
-        start_daemon_multicast_listener(daemon_multicast_port(), hello_tx, qkd_control_tx)
-    {
+    if let Err(e) = start_daemon_multicast_listener_authenticated(
+        daemon_multicast_port(),
+        hello_tx,
+        qkd_control_tx,
+        HelloAuthVerifier {
+            local_daemon_id: node_id,
+            security_mode,
+            require_tls_auth: tls_auth_accept,
+        },
+    ) {
         eprintln!("qaxon_daemon: multicast listener: {}", e);
     }
 
@@ -2536,7 +2556,7 @@ fn main() {
                 // both ends agree on daemon identity and QKD initiator order.
                 let peers = unicast_hello_peers.lock().unwrap().clone();
                 if !peers.is_empty() {
-                    let encoded = encode_hello_daemon(&hello);
+                    let encoded = encode_hello_daemon_authenticated(&hello);
                     for peer in &peers {
                         let target = SocketAddr::new(peer.ip(), daemon_multicast_port());
                         if let Err(error) = hello_socket.send_to(&encoded, target) {

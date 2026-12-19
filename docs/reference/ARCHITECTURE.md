@@ -124,6 +124,7 @@ graph synchronization.
 | `.github/workflows/`                 | CI: Rust suite plus one job per ROS 2 distro                                         |
 | `.github/scripts/functional_test.sh` | End-to-end functional test used by every CI job                                      |
 | `.github/scripts/security_test.sh`   | SROS2 keystore, permission, graph-filtering, SHM and mTLS validation               |
+| `.github/scripts/two_host_security_test.sh` | Privileged two-host mTLS/CRL/OCSP/authenticated-HELLO broker validation       |
 | `docs/`                              | Documentation index, reference, security, development, and historical design records |
 
 ## The Rust core, file by file
@@ -136,7 +137,7 @@ one path.
 
 | File                  | Responsibility                                                                                                                                                                                            |
 | --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `local.rs`            | POSIX SHM ring buffers: `shm_open`/`mmap`, contiguous payload spans, publisher/subscriber cursors, `eventfd` signaling, non-wrapping multi-slot allocation, overwrite recovery, creator-enclave metadata, and per-slot AEAD payload sealing (ChaCha20-Poly1305/AES-256-GCM) with key-id/mode fail-closed checks. The same-host data plane. |
+| `local.rs`            | POSIX SHM ring buffers: `shm_open`/`mmap`, contiguous payload spans, publisher/subscriber cursors, `eventfd` signaling, non-wrapping multi-slot allocation, overwrite recovery, encrypted creator-enclave metadata, per-slot AEAD payload/metadata sealing (ChaCha20-Poly1305/AES-256-GCM), and key-id/mode fail-closed checks. The same-host data plane. |
 | `subscriber_queue.rs` | Bounded per-subscriber receive queues for the legacy per-process QUIC path, with depth policies for large sensor types.                                                                                   |
 | `resource.rs`         | Leaky-bucket rate limiter for optional per-topic bandwidth caps.                                                                                                                                          |
 | `scm.rs`              | `SCM_RIGHTS` file-descriptor passing over Unix sockets, used to hand eventfds between processes.                                                                                                          |
@@ -158,7 +159,7 @@ one path.
 | `events.rs`            | Deadline and liveliness monitoring, QoS event bookkeeping.                                                                                                                                                                                                                                                                                                                                                         |
 | `filter.rs`            | Content filtering for subscriptions.                                                                                                                                                                                                                                                                                                                                                                               |
 | `graph_cache.rs`       | Thin cache facade over daemon-provided graph data.                                                                                                                                                                                                                                                                                                                                                                 |
-| `types.rs`             | Core types: `NodeId`, `TopicHash`, `QosProfile`, entity metadata, `fxhash`; `RingBufferHeader`/`SlotMeta` (layout v6) carry creator enclave, encryption key id, source QoS/GID, and per-slot nonce/tag.                                                                                                                                           |
+| `types.rs`             | Core types: `NodeId`, `TopicHash`, `QosProfile`, entity metadata, `fxhash`; `RingBufferHeader`/`SlotMeta` (layout v7) carry key id, encrypted creator enclave/direction, encrypted slot metadata (timestamp/source QoS/GID), and payload/metadata nonces/tags.                                                                                 |
 | `serialize.rs`         | CDR serialization helpers via the `cdr-encoding` crate.                                                                                                                                                                                                                                                                                                                                                            |
 | `wait.rs`              | `epoll`-based wait set multiplexing subscription, service, and guard-condition eventfds, with optional timerfd polling.                                                                                                                                                                                                                                                                                            |
 
@@ -259,7 +260,7 @@ restore it.
 
 | File                       | Responsibility                                                                                                           |
 | -------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| `security_config.rs`       | mTLS credential loading/verifiers, pinned identity, certificate fingerprint/validity helpers, SROS2 keystore + CMS-signed governance/permissions verification and enforcement, SHM key derivation, peer identity checks, audit events. |
+| `security_config.rs`       | mTLS credential loading/verifiers, pinned identity, CRL/OCSP verification, TLS/keystore hot reload, signed discovery HELLO verification, certificate fingerprint/validity helpers, SROS2 keystore + CMS-signed governance/permissions/partition enforcement, SHM per-enclave key derivation/discovery, private-key permission checks, peer identity checks, audit events. |
 | `security.rs`              | ACL engine, audit logging helpers, runtime validation, the `AXQKD001` message envelope, and QKD crypto helpers.         |
 | `qkd.rs`                   | ETSI GS QKD 014 KME client, daemon-pair key negotiation messages, and the user-only SHM key store.                       |
 | `security_mode.rs`         | Strict `classic` / `qkd` mode parsing and ChaCha20/AES-256 traffic cipher selection.                                     |
@@ -511,13 +512,17 @@ create a topic ring owns its slot size and depth; later endpoints attach to
 that existing header instead of unlinking and splitting the topic. A configured
 `max_message_size` below the 64 KiB default keeps the requested QoS depth for
 explicitly small rings. Slot metadata lives in a separate array, so payload
-slots are one contiguous region. Ring layout v6 adds creator-enclave/direction,
-a 32-byte encryption key id in the header, and a nonce/tag in each `SlotMeta`.
-When `QAXON_SHM_ENCRYPTION` is enabled (default), each payload span is sealed
-in place with ChaCha20-Poly1305 or AES-256-GCM before publication and opened
-after copying out; AAD binds the start sequence, total length, and key id.
-Rings from the other encryption mode or with a mismatched key id are rejected
-rather than unlinked. Multi-slot records are allocated so they
+slots are one contiguous region. Ring layout v7 adds an encrypted creator
+enclave/direction record in the header, a 32-byte encryption key id, and
+separate payload/metadata nonces and tags in each `SlotMeta`. When
+`QAXON_SHM_ENCRYPTION` is enabled (default), each payload span is sealed in
+place with ChaCha20-Poly1305 or AES-256-GCM before publication and opened after
+copying out; AAD binds the start sequence, total length, and key id. Creator
+metadata and each slot's logical metadata (timestamp, source QoS, GID) are also
+AEAD-sealed with their own nonces/tags. Attaching endpoints in keystore mode
+discover the matching enclave key by the header key id and authenticate the
+creator metadata. Rings from the other encryption mode, a mismatched key id, or
+an incompatible old layout are rejected rather than unlinked. Multi-slot records are allocated so they
 never cross the physical end; an allocation that would wrap jumps to the next
 boundary and leaves a sequence gap. This keeps every record contiguous without
 a scatter copy. The direct CDR path serializes into that reserved span and the
@@ -632,11 +637,15 @@ wait set.
   processes, the broker, and multiple ROS subscriptions to one topic in the
   same process cannot overwrite each other's unread samples.
 - Classic zero-config mode does not authenticate peer identity; configured
-  mutual TLS or pinned identities authenticate transport and graph-sync peers.
-  UDP discovery HELLO announcements remain unauthenticated. QKD `psk_ke` has no
-  independent Diffie-Hellman forward secrecy. Local SHM payload slots are
-  encrypted by default, but ring metadata is plaintext and same-UID processes
-  can read keystore keys. Certificate/CA revocation is not implemented. See
+  mutual TLS or pinned identities authenticate transport, discovery HELLO (when
+  TLS credentials are configured), and graph-sync peers. QKD `psk_ke` has no
+  independent Diffie-Hellman forward secrecy. Local SHM payload slots and
+  creator/slot metadata are encrypted by default, but structural ring header
+  fields and ring/topic names remain plaintext, and same-UID processes can read
+  keystore keys and map rings; use OS separation for hard isolation. CRL/OCSP
+  revocation is enforced from configured local/stapled material and TLS
+  listeners hot-reload trust files; existing connections are not torn down on
+  revocation and there is no online OCSP/CRL fetch. See
   [`CRYPTOGRAPHY.md`](../security/CRYPTOGRAPHY.md).
 - A daemon crash is recovered without restarting ROS nodes, but deleting the
   discovery segment (`/dev/shm/qaxon_*`) while nodes are live still leaves
@@ -645,20 +654,27 @@ wait set.
   Jazzy and newer; Humble has no such RMW API. On-new message/request/response
   and QoS event callbacks are supported. Typed publisher and subscription
   loans are supported through message introspection.
+- Discovery HELLOs are signed with the configured TLS certificate and verified
+  against the chain/pins/CRL/fingerprint-derived daemon id when TLS is
+  configured; QKD session HMACs protect post-bootstrap HELLOs. Unsigned/tampered
+  HELLOs are rejected and audited in authenticated modes.
 - Content filters support scalar fields at top-level or nested message paths,
   array/sequence indexes (`data[0]`, `pose.position.x`), quoted strings, and
   `%N` expression parameters using either C or C++ introspection type supports
   on typed, serialized, and dynamic take paths. Malformed expressions, unknown
   paths, unsupported field types, and missing introspection fail the filter
   install instead of silently passing data.
-- Publisher and subscription GIDs are unique per endpoint and carried in SHM
-  slot metadata and cross-host/direct payload metadata. Legacy pre-v6 peers can
-  still deliver untagged samples with fallback topic-scoped GIDs or zero GID.
+- Publisher and subscription GIDs are unique per endpoint and carried in
+  encrypted SHM slot metadata and cross-host/direct payload metadata. Legacy
+  untagged samples can still arrive with fallback topic-scoped GIDs or zero GID.
 - Enclave identity from `rmw_init_options_t` is carried through local discovery
   and peer graph sync, returned by `rmw_get_node_names_with_enclaves`, and
   enforced with a keystore at endpoint creation, graph queries, broker relay
   planning, service paths, and SHM ring creator/attacher checks. Signed keystore
-  artifacts are verified with OpenSSL CMS; revocation is not implemented.
+  artifacts are verified with OpenSSL CMS, content-fingerprinted for fail-closed
+  hot reload, and checked for CRL/stapled-OCSP revocation. DDS `<partitions>`
+  criteria are enforced against the default partition `""`; `<data_tags>` is
+  rejected fail-closed.
 - Multiple service servers with the same name in one session share the request
   ring but claim each request through unique server tokens, so each request is
   handled by exactly one server.
@@ -688,8 +704,8 @@ In `qaxon_core/tests/`, run with
 | `cross_process_shm.rs`                     | SHM ring across real process boundaries, including multi-slot spans                            |
 | `daemon_integration.rs`                    | Daemon startup, XML-RPC graph queries, SHM registration                                        |
 | `remote_integration.rs`                    | Session APIs, compression, content filtering, counters                                         |
-| `security_env.rs`                          | SHM encryption opt-out and key mismatch, key-file hardening, audit log                          |
-| `security_tls.rs`                          | Real QUIC and TCP/TLS handshakes: mTLS positive/negative, CA/name/expiry/client-cert, pinned-only |
+| `security_env.rs`                          | SHM metadata encryption, per-enclave key discovery, encryption opt-out/key mismatch, key-file hardening, audit log |
+| `security_tls.rs`                          | Real QUIC/TCP handshakes: mTLS, pinned-only, CRL/OCSP, TLS hot reload, signed HELLO, broker identity |
 | `quic_integration.rs`                      | Legacy per-process QUIC connect, streams, service calls, shutdown                              |
 | `topic_stall_recovery.rs`                  | A stalled QUIC stream times out and the pipeline reconnects                                    |
 | `qkd_quic_psk.rs`                          | Real QUIC external-PSK round trips with both traffic ciphers and fail-closed behavior          |
@@ -738,9 +754,14 @@ run it alongside the functional and stress scripts.
 Setting `QAXON_TWO_HOST_FUNCTIONAL=1` adds a cross-host pass that creates two
 isolated IPC/mount/network namespaces joined by a veth pair, runs a daemon, its
 broker, and a node in each, asserts that a sample crosses the broker, and checks
-that cross-host best-effort/reliable QoS metadata filtering works. It requires
-`unshare`/`nsenter`/`ip` (iproute2) and `CAP_SYS_ADMIN` (or equivalent) and
-fails closed when the namespaces cannot be created. It is not enabled in CI.
+that cross-host best-effort/reliable QoS metadata filtering works.
+[`.github/scripts/two_host_security_test.sh`](../../.github/scripts/two_host_security_test.sh)
+creates the same isolated topology with per-host CA-signed certificates, CRL,
+and stapled OCSP responses, validates cross-host mTLS broker relay, and checks
+that an unsigned discovery HELLO is rejected and audited. Both require
+`unshare`/`nsenter`/`ip` (iproute2) and `CAP_SYS_ADMIN` (or equivalent) and fail
+closed when the namespaces cannot be created; Jazzy CI runs both in a
+privileged container.
 
 CI runs `rust.yml` for the Rust core (unit, deterministic integration, QUIC,
 and broker suites), `docs.yml` for the `-D warnings` rustdoc build, and

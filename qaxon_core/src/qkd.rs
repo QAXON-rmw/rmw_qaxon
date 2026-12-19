@@ -1289,6 +1289,21 @@ impl QkdKeyStore {
         })
     }
 
+    /// Snapshot all currently active QKD sessions. Used to authenticate
+    /// discovery HELLOs with a per-peer HMAC once a QKD session is active.
+    pub fn active_sessions(&self) -> Vec<QkdSessionKey> {
+        self.entries()
+            .iter()
+            .filter_map(|entry| {
+                if entry.state.load(Ordering::Acquire) != ENTRY_ACTIVE {
+                    return None;
+                }
+                let session = self.copy_entry(entry, true)?;
+                (session.remote_daemon_id != 0).then_some(session)
+            })
+            .collect()
+    }
+
     pub fn find_active_by_key_id(&self, key_id: &str) -> Option<QkdSessionKey> {
         self.find_active_by_key_id_and_sae(key_id, None)
     }

@@ -25,6 +25,7 @@ jobs:
           apt-get install -y --no-install-recommends \
             git curl ca-certificates build-essential cmake pkg-config procps \
             libssl-dev \
+            openssl \
             python3-colcon-common-extensions \
             ros-${ROS_DISTRO}-ament-cmake-ros \
             ros-${ROS_DISTRO}-demo-nodes-cpp \

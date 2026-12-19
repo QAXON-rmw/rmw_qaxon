@@ -22,49 +22,69 @@ shared-memory protection. The exact claims and residual limits are documented in
   fingerprints when TLS is configured. Broker HELLO, TCP/TLS links, and
   `QXSYNC02` graph-sync frames verify the claimed daemon id against the
   authenticated peer identity. Graph sync rejects legacy frames, replays,
-  out-of-order sequences, and origin mismatches. UDP discovery HELLO remains
-  unauthenticated as a discovery hint.
+  out-of-order sequences, and origin mismatches. UDP discovery HELLOs are
+  certificate-signed and verified when TLS is configured (or HMAC-authenticated
+  with active QKD session keys); unsigned/tampered HELLOs are rejected and
+  audited. Zero-config classic discovery remains explicitly unauthenticated.
+- **Revocation, rotation, and hot reload.** `QAXON_TLS_CRL_FILE` enforces
+  issuer-signed CRLs over the full non-root chain with expiry/revocation checks.
+  Servers staple a validated DER OCSP response from
+  `QAXON_TLS_OCSP_RESPONSE_FILE`; clients validate it and can require it with
+  `QAXON_TLS_REQUIRE_OCSP=1`. `qaxon_daemon` and `qaxon_broker` listeners reload
+  TLS trust material when files change, and TCP/TLS broker links reload stored
+  server/client configs; malformed/removed reloads fail closed. Keystore
+  governance, permissions, certificates, and names are content-fingerprinted
+  and hot-reloaded (fail closed on malformed/tampered updates). Private keys are
+  checked for ownership, symlink, and mode issues; `QAXON_STRICT_KEY_PERMISSIONS`
+  enforces `0600`.
 - **SROS2 keystore and permissions.** Standard `ros2 security` keystores are
   loaded per enclave. `governance.xml`/`governance.p7s` and
   `permissions.xml`/`permissions.p7s` are verified with OpenSSL CMS against the
   keystore permissions CA; malformed, unsigned, expired, or tampered files fail
   closed. Enclave permissions are enforced at endpoint creation, publish/take/
   service paths, graph queries, broker relay planning (local and remote
-  enclaves), and local SHM ring attach (creator and attacher). Legacy
-  QAXON ACL environment variables layer on top.
-- **Local SHM protection.** Payload spans are sealed with ChaCha20-Poly1305 or
-  AES-256-GCM by default, with nonce/tag in `SlotMeta`, key id in the ring
-  header, HKDF-derived per-enclave keys in keystore mode or a hardened per-user
-  `0600` key file otherwise, and fail-closed mode/key mismatch checks. Direct
-  zero-copy views fall back to authenticated copies; loaned messages are
-  decrypted per take.
-- **Audit events.** Rejected peers, graph-sync rejections, and permission
-  denials are logged through tracing and optional `QAXON_AUDIT_LOG`.
+  enclaves), and local SHM ring attach (creator and attacher). `<partitions>`
+  criteria are enforced against the default DDS partition `""`; `<data_tags>` is
+  rejected fail-closed. Legacy QAXON ACL environment variables layer on top.
+- **Local SHM protection.** Payload spans, creator enclave/direction metadata
+  (layout v7), and per-slot timestamps/source QoS/GIDs are sealed with
+  ChaCha20-Poly1305 or AES-256-GCM by default. Structural header fields remain
+  plaintext. Keys are HKDF-derived per enclave in keystore mode (discovered by
+  key id when attaching) or from a hardened per-user `0600` key file otherwise;
+  mismatched/unencrypted rings fail closed. Direct zero-copy views fall back to
+  authenticated copies; loaned messages are decrypted per take.
+- **Audit events.** Rejected peers, graph-sync rejections, failed reloads,
+  insecure key permissions, and permission denials are logged through tracing
+  and optional `QAXON_AUDIT_LOG`.
 - **Protocol compatibility.** Graph sync and broker framing changes are gated by
   `GATEWAY_VERSION=7`; mixed gateway versions fail closed.
 - **Validation.** Rust unit/integration tests, `security_env`, `security_tls`,
   the live `security_test.sh` SROS2 keystore validation, and expanded stress
-  scenarios cover nested/array `%N` content filters, per-subscription QoS,
-  multi-node discovery slots, and single-execution multi-server services.
+  scenarios cover CRL/OCSP, TLS/keystore hot reload, authenticated HELLOs, SHM
+  metadata encryption/key discovery, nested/array `%N` content filters,
+  per-subscription QoS, multi-node discovery slots, and single-execution
+  multi-server services. Jazzy CI adds privileged two-host functional and
+  mTLS/CRL/OCSP/HELLO validation in isolated namespaces.
 
 ## Remaining work and non-goals
 
-- **Revocation and runtime rotation.** CRL/OCSP checking and certificate/CA or
-  permissions hot reload are not implemented. Rotate trust material and restart
-  peers.
-- **TLS material, keystore permissions, and graph-sync authentication are
-  fail-closed when configured.** Daemon/broker certificate identity on a host is
-  process-wide; use a stable host certificate/enclave for those processes when a
-  host runs nodes in multiple enclaves.
-- **Discovery authentication, revocation, and DDS partitions.** UDP HELLO is a
-  hint; CRL/OCSP, policy hot reload, DDS partitions, and post-quantum
-  signatures remain future work.
-- **Hard same-UID enclave isolation.** Keystore keys and SHM ring metadata are
-  readable by processes under the same Unix account. Use separate OS users or
-  sandboxes for mutually hostile same-user processes.
-- **DDS-Security coverage.** Standard ROS topics, services, and action topics
-  are enforced. DDS partitions, full governance protection-kind enforcement,
-  and metadata-only policy extensions are not implemented.
+- **TLS material and graph-sync authentication are fail-closed when configured.**
+  Daemon/broker certificate identity on a host is process-wide; use a stable host
+  certificate/enclave for those processes when a host runs nodes in multiple
+  enclaves.
+- **Revocation is local and does not disconnect live sessions.** QAXON checks
+  configured CRL files and stapled OCSP responses at handshake time; it does not
+  perform online OCSP/CRL fetching, delta CRLs, or terminate established
+  connections when a CRL later revokes a peer. Pinned-only mode without an
+  issuer chain cannot validate CRL/OCSP and fails closed.
+- **Hard same-UID enclave isolation.** Same-UID processes can read keystore keys,
+  map rings, and override the enclave selector; metadata is encrypted and key
+  files can be mode/ownership checked, but mutually hostile same-user processes
+  require separate OS users or sandboxes.
+- **DDS-Security coverage.** Standard ROS topics, services, action topics, and
+  `""` partition criteria are enforced. `<data_tags>` and metadata-only policy
+  extensions are rejected fail-closed, and full DDS governance protection-kind
+  enforcement is not implemented.
 - **Post-quantum signatures.** Key establishment is hybrid X25519+ML-KEM-768 in
   classic mode; certificate signatures remain classical (typically ECDSA
   P-256). Add ML-DSA or a composite signature scheme if post-quantum
@@ -77,14 +97,16 @@ shared-memory protection. The exact claims and residual limits are documented in
 
 ## Compatibility and rollout
 
-- TLS material, keystore permissions, and graph-sync authentication are
-  fail-closed when configured. Deploy the same gateway version on all hosts;
-  mixed versions are rejected rather than silently falling back.
+- TLS material, keystore permissions/revocation, and graph-sync/discovery
+  authentication are fail-closed when configured. Deploy the same gateway
+  version on all hosts; mixed versions are rejected rather than silently falling
+  back.
 - Provide keystores using standard `ros2 security create_keystore`,
   `create_enclave`, and `create_permission`; mount the keystore read-only where
-  possible and select each process's enclave with `--ros-args --enclave` or
-  `ROS_SECURITY_ENCLAVE_OVERRIDE`.
-- Use two-host manual validation procedures in
-  [`MANUAL_SECURITY_VALIDATION.md`](MANUAL_SECURITY_VALIDATION.md) for
-  cross-host broker scenarios; single-host traffic uses SHM and does not
-  exercise remote QUIC/TCP or the broker.
+  possible, keep private keys `0600` and enable `QAXON_STRICT_KEY_PERMISSIONS=1`
+  where compatible, and select each process's enclave with `--ros-args --enclave`
+  or `ROS_SECURITY_ENCLAVE_OVERRIDE`.
+- Run `.github/scripts/two_host_security_test.sh` (privileged namespaces) and the
+  two-host procedure in [`MANUAL_SECURITY_VALIDATION.md`](MANUAL_SECURITY_VALIDATION.md)
+  for cross-host broker/security scenarios; single-host traffic uses SHM and
+  does not exercise remote QUIC/TCP or the broker.

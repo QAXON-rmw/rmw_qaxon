@@ -8,11 +8,13 @@ out of this repository.
 
 - Rust formatting, strict Clippy, and rustdoc pass with the pinned lockfile.
 - The Rust unit and deterministic integration suites pass. The CI integration
-  set covers SHM, SHM encryption opt-out/key hardening, audit logging, mTLS and
-  pinned QUIC/TCP handshakes (positive and negative), daemon discovery,
-  daemon-restart registration recovery, session APIs, external-PSK QKD, QUIC
-  transport, stall recovery, and the broker link/bridge/gateway/integration/
-  lifecycle/registry paths.
+  set covers SHM, SHM payload/metadata encryption and per-enclave key discovery,
+  encryption opt-out/key hardening, audit logging, mTLS and pinned QUIC/TCP
+  handshakes (positive and negative), CRL/OCSP enforcement, runtime TLS reload,
+  authenticated discovery HELLOs, keystore permission hot reload/fail-closed
+  updates, daemon discovery, daemon-restart registration recovery, session
+  APIs, external-PSK QKD, QUIC transport, stall recovery, and the broker
+  link/bridge/gateway/integration/lifecycle/registry paths.
 - One timing-sensitive cross-session test remains explicitly ignored unless an
   isolated live daemon is provided.
 - The broker lifecycle suite exercises daemon spawn, crash respawn, idle reap,
@@ -32,7 +34,9 @@ out of this repository.
   script also runs an isolated two-host pass through `qaxon_broker`, including
   cross-host QoS incompatibility filtering; that pass needs
   `unshare`/`nsenter`/`ip` and fails closed when the namespaces cannot be
-  created.
+  created. `.github/scripts/two_host_security_test.sh` adds a privileged
+  two-host mTLS/CRL/stapled-OCSP broker relay and unsigned-HELLO rejection pass;
+  Jazzy CI runs both in a privileged container.
 - The QKD QUIC integration test exercises the external-PSK handshake and
   rejects missing or mismatched key material.
 - The broker link suite includes a real 1 MiB striped-QUIC reassembly test,
@@ -105,13 +109,14 @@ out of this repository.
 - In the default gateway mode, cross-host traffic goes through `qaxon_broker`.
   A local talker/listener therefore proves only the SHM path; use two hosts or
   two isolated IPC/mount/network namespaces to validate the broker.
-- Local SHM payload slots are AEAD-encrypted by default and ring creator /
-  attacher permissions are enforced in keystore mode. Ring headers/metadata
-  remain plaintext, and same-UID processes can read keystore keys; hard
-  isolation between mutually hostile same-user processes still requires OS
-  separation. Cross-host mTLS/broker security is covered by Rust QUIC/TCP
-  handshake tests and the single-host live SROS2 security script; a two-host
-  network-namespace pass remains a privileged manual check.
+- Local SHM payload slots and creator/slot metadata are AEAD-encrypted by
+  default and ring creator/attacher permissions are enforced in keystore mode.
+  Structural ring header fields remain plaintext, and same-UID processes can
+  read keystore keys; hard isolation between mutually hostile same-user
+  processes still requires OS separation. Cross-host mTLS/broker security is
+  covered by Rust QUIC/TCP handshake tests (including CRL/OCSP, reload, and HELLO
+  verification), the single-host live SROS2 security script, and the privileged
+  two-host mTLS script on Jazzy.
 - QKD tests use the ETSI QKD 014 API and simulator credentials; they do not
   represent a physical QKD link.
 - The QKD soak suites (`qkd_soak`, `qkd_cross_process_soak`) are manual stress
@@ -176,10 +181,12 @@ source install/setup.bash
 .github/scripts/stress_test.sh
 ```
 
-Add the isolated cross-host broker pass:
+Add the isolated cross-host broker and security passes (require
+`CAP_SYS_ADMIN`, for example a privileged `ros:jazzy` container):
 
 ```bash
 QAXON_TWO_HOST_FUNCTIONAL=1 .github/scripts/functional_test.sh
+.github/scripts/two_host_security_test.sh
 ```
 
 Build the portable image with:

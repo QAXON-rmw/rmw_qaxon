@@ -162,6 +162,13 @@ impl BrokerLinks {
         }
     }
 
+    fn reload_server_tls(&self) -> Result<bool, String> {
+        match self {
+            Self::Quic(manager) => manager.reload_server_tls(),
+            Self::Tcp(manager) => manager.reload_tls(),
+        }
+    }
+
     async fn send_topic_mode(
         &self,
         host: u64,
@@ -635,6 +642,14 @@ fn main() -> Result<(), String> {
                 // every 5 ms flush tick.
                 if last_reconnect.elapsed() >= RECONNECT_INTERVAL {
                     last_reconnect = Instant::now();
+                    if let Err(error) = loop_manager.reload_server_tls() {
+                        eprintln!("qaxon_broker: TLS reload rejected: {error}");
+                    }
+                    if let Some(bulk) = loop_bulk.as_ref() {
+                        if let Err(error) = bulk.reload_server_tls() {
+                            eprintln!("qaxon_broker: bulk TLS reload rejected: {error}");
+                        }
+                    }
                     let mut active = std::collections::HashSet::new();
                     for record in loop_registry.all() {
                         if record.daemon_id == local_daemon_id

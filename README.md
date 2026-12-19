@@ -2,7 +2,7 @@
 
 <div align="center">
 
-**A purpose-built ROS 2 middleware (RMW) that pairs a high-performance Rust transport core with a C++ ROS 2 adapter** — shared-memory ring buffers on the same host, QUIC/TCP between hosts, daemon-based discovery, ROS 2 graph introspection, service routing over internal topics, mutual TLS and SROS2 enclave permissions, encrypted local SHM payloads, and selectable ML-KEM or QKD key establishment.
+**A purpose-built ROS 2 middleware (RMW) that pairs a high-performance Rust transport core with a C++ ROS 2 adapter** — shared-memory ring buffers on the same host, QUIC/TCP between hosts, daemon-based discovery, ROS 2 graph introspection, service routing over internal topics, mutual TLS, CRL/OCSP revocation and SROS2 enclave permissions, authenticated discovery, encrypted local SHM payload and metadata, and selectable ML-KEM or QKD key establishment.
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/license/apache-2-0)
 [![Code Size](https://img.shields.io/github/languages/code-size/QAXON-rmw/rmw_qaxon.svg)](https://github.com/QAXON-rmw/rmw_qaxon)
@@ -351,16 +351,18 @@ over the existing discovery segment, so live nodes and rings survive; deleting
 
 ## Limitations
 
-- Local SHM payload slots are ChaCha20-Poly1305/AES-256-GCM encrypted by
-  default; ring headers, slot metadata, topic names, and timestamps remain in
-  plaintext. The encryption key is derived from the enclave key (keystore
-  deployments) or a per-user `0600` key file. Same-UID processes can read the
-  keystore's enclave keys, so enclave enforcement on local SHM is a software
-  policy boundary as well as an OS-UID boundary; use separate Unix accounts or
-  OS sandboxes for hard isolation.
-- Classic mode without configured TLS credentials and UDP discovery HELLO
-  announcements remain unauthenticated. Configure mTLS or pinned identities to
-  authenticate transport and graph sync peers.
+- Local SHM payload spans and creator/slot metadata (layout v7: enclave path,
+  direction, timestamps, source QoS, GIDs) are ChaCha20-Poly1305/AES-256-GCM
+  encrypted by default; structural ring header fields, key id, and ring/topic
+  names remain in plaintext. The encryption key is derived per enclave from the
+  keystore (discovered by key id when attaching) or from a per-user `0600` key
+  file. Same-UID processes can still read keystore keys, map rings, or override
+  the enclave selector, so use separate Unix accounts or OS sandboxes for hard
+  isolation and optionally `QAXON_STRICT_KEY_PERMISSIONS=1`.
+- Classic mode without configured TLS credentials remains unauthenticated.
+  With TLS credentials, discovery HELLOs are signed and verified; zero-config
+  classic HELLOs remain hints. QKD bootstrap HELLOs before the session PSK are
+  hints authenticated by the QUIC PSK handshake.
 - Best-effort remote delivery favours the newest frame. Reliable topics use a
   bounded FIFO, but sustained overload beyond its depth still drops samples.
 - Gateway mode requires homogeneous Qaxon versions; mixed gateway-on/off hosts
@@ -384,9 +386,11 @@ over the existing discovery segment, so live nodes and rings survive; deleting
 - A context with several nodes reports all local nodes (additional discovery
   identity slots) and per-endpoint owners; per-subscription QoS is tracked
   independently for multiple subscriptions on one topic in one session.
-- Static SROS2 permissions are enforced; certificate/CA revocation (CRL/OCSP),
-  runtime permission/CA hot-reload, DDS partition policies, and post-quantum
-  certificate signatures are not implemented. See
+- SROS2 permissions, CRL files, server-stapled OCSP responses, TLS/keystore
+  hot reload, and DDS `<partitions>` criteria against the default partition `""`
+  are enforced. Revocation is local/poll-based rather than online OCSP/CRL, live
+  connections are not torn down on reload, `<data_tags>` is rejected
+  fail-closed, and post-quantum certificate signatures are not implemented. See
   [Cryptography](docs/security/CRYPTOGRAPHY.md) for the exact behaviour and
   security boundaries.
 
@@ -412,8 +416,9 @@ source install/setup.bash
 # SROS2 keystore, signed permissions, graph filtering, SHM and mTLS checks
 .github/scripts/security_test.sh
 
-# Optional isolated cross-host broker pass
+# Optional isolated cross-host broker/security passes (CAP_SYS_ADMIN)
 QAXON_TWO_HOST_FUNCTIONAL=1 .github/scripts/functional_test.sh
+.github/scripts/two_host_security_test.sh
 ```
 
 The Rust integration and broker suites are listed in

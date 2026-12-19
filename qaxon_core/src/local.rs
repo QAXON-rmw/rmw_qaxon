@@ -449,6 +449,25 @@ fn shm_aad(start: u64, total: usize, key_id: &[u8; 32]) -> Vec<u8> {
     aad
 }
 
+fn slot_meta_aad(slot_seq: u64, message_seq: u64, key_id: &[u8; 32]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(8 + 8 + 8 + 32);
+    aad.extend_from_slice(b"QAXONMETA");
+    aad.extend_from_slice(&slot_seq.to_le_bytes());
+    aad.extend_from_slice(&message_seq.to_le_bytes());
+    aad.extend_from_slice(key_id);
+    aad
+}
+
+fn creator_aad(capacity: u32, slot_size: u32, key_id: &[u8; 32]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(8 + 4 + 4 + 4 + 32);
+    aad.extend_from_slice(b"QAXONCREATOR");
+    aad.extend_from_slice(&capacity.to_le_bytes());
+    aad.extend_from_slice(&slot_size.to_le_bytes());
+    aad.extend_from_slice(&RING_LAYOUT_VERSION.to_le_bytes());
+    aad.extend_from_slice(key_id);
+    aad
+}
+
 pub struct RingBuffer {
     mapping: *mut libc::c_void,
     mapping_size: usize,
@@ -690,21 +709,43 @@ impl RingBuffer {
             (*header).read_index = AtomicU64::new(0);
             (*header).consumer_index = AtomicU64::new(0);
             (*header).epoch = AtomicU64::new(0);
-            (*header).creator_enclave = [0u8; MAX_RING_ENCLAVE_LEN];
-            (*header).creator_direction = 0;
             (*header).encryption_key_id = [0u8; 32];
+            (*header).creator_nonce = [0u8; 12];
+            (*header).creator_tag = [0u8; 16];
+            (*header).creator_cipher = [0u8; MAX_RING_ENCLAVE_LEN];
+            let mut creator_record = [0u8; MAX_RING_ENCLAVE_LEN];
             if let Some((enclave, direction)) = creator {
-                let bytes = enclave.as_bytes();
-                let copy = bytes.len().min(MAX_RING_ENCLAVE_LEN.saturating_sub(1));
-                let header_enclave = &mut (*header).creator_enclave;
-                header_enclave[..copy].copy_from_slice(&bytes[..copy]);
-                (*header).creator_direction = match direction {
+                creator_record[0] = match direction {
                     crate::types::AclDirection::Publish => 1,
                     crate::types::AclDirection::Subscribe => 2,
                 };
+                let bytes = enclave.as_bytes();
+                let copy = bytes.len().min(MAX_RING_ENCLAVE_LEN.saturating_sub(1));
+                creator_record[1..1 + copy].copy_from_slice(&bytes[..copy]);
             }
             if let Some(aead) = aead.as_ref() {
                 (*header).encryption_key_id = aead.key_id;
+                let mut nonce = [0u8; 12];
+                SystemRandom::new()
+                    .fill(&mut nonce)
+                    .map_err(|_| Error::other("SHM creator nonce generation failed"))?;
+                let aad = creator_aad(slot_count, slot_size, &aead.key_id);
+                let mut cipher = creator_record;
+                let tag = aead
+                    .key
+                    .seal_in_place_separate_tag(
+                        Nonce::assume_unique_for_key(nonce),
+                        Aad::from(aad.as_slice()),
+                        &mut cipher,
+                    )
+                    .map_err(|_| Error::other("SHM creator metadata encryption failed"))?;
+                let mut tag_bytes = [0u8; 16];
+                tag_bytes.copy_from_slice(tag.as_ref());
+                (*header).creator_nonce = nonce;
+                (*header).creator_tag = tag_bytes;
+                (*header).creator_cipher = cipher;
+            } else {
+                (*header).creator_cipher = creator_record;
             }
         }
 
@@ -1124,11 +1165,6 @@ impl RingBuffer {
         let version = unsafe { (*probe_header).layout_version };
         let data_offset = unsafe { (*probe_header).data_offset as usize };
         let stored_key_id = unsafe { (*probe_header).encryption_key_id };
-        let creator_enclave = {
-            let bytes = unsafe { &(*probe_header).creator_enclave };
-            let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-            String::from_utf8_lossy(&bytes[..end]).into_owned()
-        };
         unsafe {
             munmap(probe_ptr, probe_len.into())?;
         }
@@ -1139,36 +1175,41 @@ impl RingBuffer {
                 "stale segment has an incompatible ring layout",
             ));
         }
-        let key_material = crate::security_config::load_shm_key(if creator_enclave.is_empty() {
-            None
-        } else {
-            Some(creator_enclave.as_str())
-        })
-        .map_err(Error::other)?;
-        let aead = key_material.as_ref().map(ShmCrypto::new).transpose()?;
         let stored_encrypted = stored_key_id != [0u8; 32];
-        match (&aead, stored_encrypted) {
-            (Some(aead), true) if aead.key_id == stored_key_id => {}
-            (Some(_), true) => {
-                return Err(Error::new(
-                    ErrorKind::PermissionDenied,
-                    "SHM ring encryption key mismatch",
-                ));
+        let encryption_enabled = crate::security_config::shm_encryption_enabled();
+        let aead = match (encryption_enabled, stored_encrypted) {
+            (true, true) => {
+                let key_material = crate::security_config::load_shm_key_for_id(&stored_key_id)
+                    .map_err(Error::other)?
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorKind::PermissionDenied,
+                            "SHM ring encryption key mismatch",
+                        )
+                    })?;
+                let aead = ShmCrypto::new(&key_material)?;
+                if aead.key_id != stored_key_id {
+                    return Err(Error::new(
+                        ErrorKind::PermissionDenied,
+                        "SHM ring encryption key mismatch",
+                    ));
+                }
+                Some(aead)
             }
-            (Some(_), false) => {
+            (true, false) => {
                 return Err(Error::new(
                     ErrorKind::PermissionDenied,
                     "unencrypted SHM ring rejected while SHM encryption is enabled",
                 ));
             }
-            (None, true) => {
+            (false, true) => {
                 return Err(Error::new(
                     ErrorKind::PermissionDenied,
                     "encrypted SHM ring rejected while SHM encryption is disabled",
                 ));
             }
-            (None, false) => {}
-        }
+            (false, false) => None,
+        };
         let layout = ring_layout(cap, ssz)?;
         if data_offset != layout.data_offset || layout.file_size > shm_len {
             return Err(Error::new(
@@ -1267,8 +1308,9 @@ impl RingBuffer {
         self.meta_at(seq).len.load(Ordering::Acquire)
     }
 
-    fn load_slot_ts(&self, seq: u64) -> i64 {
-        self.meta_at(seq).timestamp.load(Ordering::Acquire)
+    fn load_slot_ts(&self, seq: u64) -> Option<i64> {
+        let words = self.open_slot_meta(seq).ok()?;
+        Some(words[0] as i64)
     }
 
     fn store_slot_meta(
@@ -1279,35 +1321,116 @@ impl RingBuffer {
         ts: i64,
         source_qos: Option<SourceQos>,
         source_gid: Option<[u8; 16]>,
-    ) {
+    ) -> Result<(), &'static str> {
+        let mut words = [0u64; crate::types::SLOT_META_WORDS];
+        words[0] = ts as u64;
+        if let Some(gid) = source_gid {
+            words[4] = u64::from_le_bytes(gid[..8].try_into().unwrap());
+            words[5] = u64::from_le_bytes(gid[8..].try_into().unwrap());
+        }
+        if let Some(source) = source_qos {
+            words[1] = source.deadline_ns;
+            words[2] = source.lifespan_ns;
+            words[3] = source.lease_ns;
+            words[6] = source.tag as u64;
+        }
         let meta = self.meta_at(seq);
+        let (words, nonce, tag) = if let Some(aead) = self.aead.as_ref() {
+            let mut nonce = [0u8; 12];
+            SystemRandom::new()
+                .fill(&mut nonce)
+                .map_err(|_| "SHM metadata nonce generation failed")?;
+            let mut bytes = [0u8; crate::types::SLOT_META_WORDS * 8];
+            for (index, word) in words.iter().enumerate() {
+                bytes[index * 8..index * 8 + 8].copy_from_slice(&word.to_le_bytes());
+            }
+            let aad = slot_meta_aad(seq, message_seq, &aead.key_id);
+            let tag = aead
+                .key
+                .seal_in_place_separate_tag(
+                    Nonce::assume_unique_for_key(nonce),
+                    Aad::from(aad.as_slice()),
+                    &mut bytes,
+                )
+                .map_err(|_| "SHM metadata encryption failed")?;
+            let mut tag_bytes = [0u8; 16];
+            tag_bytes.copy_from_slice(tag.as_ref());
+            for (index, word) in words.iter_mut().enumerate() {
+                *word = u64::from_le_bytes(bytes[index * 8..index * 8 + 8].try_into().unwrap());
+            }
+            (words, nonce, tag_bytes)
+        } else {
+            (words, [0u8; 12], [0u8; 16])
+        };
         meta.len.store(stored_len as u32, Ordering::Release);
-        meta.timestamp.store(ts, Ordering::Release);
-        match source_gid {
-            Some(gid) => {
-                let lo = u64::from_le_bytes(gid[..8].try_into().unwrap());
-                let hi = u64::from_le_bytes(gid[8..].try_into().unwrap());
-                meta.source_gid_lo.store(lo, Ordering::Release);
-                meta.source_gid_hi.store(hi, Ordering::Release);
-            }
-            None => {
-                meta.source_gid_lo.store(0, Ordering::Release);
-                meta.source_gid_hi.store(0, Ordering::Release);
-            }
-        }
-        match source_qos {
-            Some(source) => {
-                meta.source_deadline_ns
-                    .store(source.deadline_ns, Ordering::Release);
-                meta.source_lifespan_ns
-                    .store(source.lifespan_ns, Ordering::Release);
-                meta.source_lease_ns
-                    .store(source.lease_ns, Ordering::Release);
-                meta.source_tag.store(source.tag, Ordering::Release);
-            }
-            None => meta.source_tag.store(0, Ordering::Release),
-        }
+        meta.meta0.store(words[0], Ordering::Release);
+        meta.meta1.store(words[1], Ordering::Release);
+        meta.meta2.store(words[2], Ordering::Release);
+        meta.meta3.store(words[3], Ordering::Release);
+        meta.meta4.store(words[4], Ordering::Release);
+        meta.meta5.store(words[5], Ordering::Release);
+        meta.meta6.store(words[6], Ordering::Release);
+        meta.meta_nonce_lo.store(
+            u64::from_le_bytes(nonce[..8].try_into().unwrap()),
+            Ordering::Release,
+        );
+        meta.meta_nonce_hi.store(
+            u32::from_le_bytes(nonce[8..].try_into().unwrap()),
+            Ordering::Release,
+        );
+        meta.meta_tag_lo.store(
+            u64::from_le_bytes(tag[..8].try_into().unwrap()),
+            Ordering::Release,
+        );
+        meta.meta_tag_hi.store(
+            u64::from_le_bytes(tag[8..].try_into().unwrap()),
+            Ordering::Release,
+        );
         meta.seq.store(message_seq, Ordering::Release);
+        Ok(())
+    }
+
+    fn open_slot_meta(
+        &self,
+        seq: u64,
+    ) -> Result<[u64; crate::types::SLOT_META_WORDS], &'static str> {
+        let meta = self.meta_at(seq);
+        let mut words = [
+            meta.meta0.load(Ordering::Acquire),
+            meta.meta1.load(Ordering::Acquire),
+            meta.meta2.load(Ordering::Acquire),
+            meta.meta3.load(Ordering::Acquire),
+            meta.meta4.load(Ordering::Acquire),
+            meta.meta5.load(Ordering::Acquire),
+            meta.meta6.load(Ordering::Acquire),
+        ];
+        let Some(aead) = self.aead.as_ref() else {
+            return Ok(words);
+        };
+        let mut nonce = [0u8; 12];
+        nonce[..8].copy_from_slice(&meta.meta_nonce_lo.load(Ordering::Acquire).to_le_bytes());
+        nonce[8..].copy_from_slice(&meta.meta_nonce_hi.load(Ordering::Acquire).to_le_bytes());
+        let mut tag_bytes = [0u8; 16];
+        tag_bytes[..8].copy_from_slice(&meta.meta_tag_lo.load(Ordering::Acquire).to_le_bytes());
+        tag_bytes[8..].copy_from_slice(&meta.meta_tag_hi.load(Ordering::Acquire).to_le_bytes());
+        let mut bytes = [0u8; crate::types::SLOT_META_WORDS * 8];
+        for (index, word) in words.iter().enumerate() {
+            bytes[index * 8..index * 8 + 8].copy_from_slice(&word.to_le_bytes());
+        }
+        let aad = slot_meta_aad(seq, seq, &aead.key_id);
+        aead.key
+            .open_in_place_separate_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(aad.as_slice()),
+                aead::Tag::from(tag_bytes),
+                &mut bytes,
+                0..,
+            )
+            .map_err(|_| "slot metadata authentication failed")?;
+        for (index, word) in words.iter_mut().enumerate() {
+            *word = u64::from_le_bytes(bytes[index * 8..index * 8 + 8].try_into().unwrap());
+        }
+        Ok(words)
     }
 
     fn store_slot_crypto(&self, seq: u64, nonce: [u8; 12], tag: [u8; 16]) {
@@ -1330,18 +1453,25 @@ impl RingBuffer {
         );
     }
 
-    fn clear_slot_meta(&self, seq: u64, ts: i64) {
+    fn clear_slot_meta(&self, seq: u64, _ts: i64) {
         let meta = self.meta_at(seq);
         meta.seq.store(u64::MAX, Ordering::Release);
         meta.len.store(0, Ordering::Release);
-        meta.timestamp.store(ts, Ordering::Release);
-        meta.source_tag.store(0, Ordering::Release);
-        meta.source_gid_lo.store(0, Ordering::Release);
-        meta.source_gid_hi.store(0, Ordering::Release);
+        meta.meta0.store(0, Ordering::Release);
+        meta.meta1.store(0, Ordering::Release);
+        meta.meta2.store(0, Ordering::Release);
+        meta.meta3.store(0, Ordering::Release);
+        meta.meta4.store(0, Ordering::Release);
+        meta.meta5.store(0, Ordering::Release);
+        meta.meta6.store(0, Ordering::Release);
         meta.nonce_lo.store(0, Ordering::Release);
         meta.nonce_hi.store(0, Ordering::Release);
         meta.tag_lo.store(0, Ordering::Release);
         meta.tag_hi.store(0, Ordering::Release);
+        meta.meta_nonce_lo.store(0, Ordering::Release);
+        meta.meta_nonce_hi.store(0, Ordering::Release);
+        meta.meta_tag_lo.store(0, Ordering::Release);
+        meta.meta_tag_hi.store(0, Ordering::Release);
     }
 
     /// Encrypt the contiguous payload span in place and store its nonce/tag in
@@ -1409,24 +1539,24 @@ impl RingBuffer {
     /// `start`, or `None` for untagged samples (services, broker injections,
     /// or legacy peers).
     fn source_qos_at(&self, start: u64) -> Option<SourceQos> {
-        let meta = self.meta_at(start);
-        let tag = meta.source_tag.load(Ordering::Acquire);
+        let words = self.open_slot_meta(start).ok()?;
+        let tag = words[6] as u8;
         if (tag & crate::types::SOURCE_QOS_VALID) == 0 {
             return None;
         }
         Some(SourceQos {
             tag,
-            deadline_ns: meta.source_deadline_ns.load(Ordering::Acquire),
-            lifespan_ns: meta.source_lifespan_ns.load(Ordering::Acquire),
-            lease_ns: meta.source_lease_ns.load(Ordering::Acquire),
+            deadline_ns: words[1],
+            lifespan_ns: words[2],
+            lease_ns: words[3],
         })
     }
 
     /// Originating publisher endpoint GID stored with the sample at `start`.
     fn source_gid_at(&self, start: u64) -> Option<[u8; 16]> {
-        let meta = self.meta_at(start);
-        let lo = meta.source_gid_lo.load(Ordering::Acquire);
-        let hi = meta.source_gid_hi.load(Ordering::Acquire);
+        let words = self.open_slot_meta(start).ok()?;
+        let lo = words[4];
+        let hi = words[5];
         if lo == 0 && hi == 0 {
             return None;
         }
@@ -1516,7 +1646,8 @@ impl RingBuffer {
         unsafe {
             std::ptr::copy_nonoverlapping(data.as_ptr(), self.slot_base(seq), data.len());
         }
-        self.store_slot_meta(seq, message_seq, stored_len, ts, None, None);
+        self.store_slot_meta(seq, message_seq, stored_len, ts, None, None)
+            .expect("store plaintext metadata");
     }
 
     /// Publish two concatenated slices as one message.
@@ -1642,9 +1773,9 @@ impl RingBuffer {
         for i in (1..slots).rev() {
             let start = (i as usize) * capacity;
             let len = (start + capacity).min(total) - start;
-            self.finish_fragment(first + i, first, len, source_qos, source_gid);
+            self.finish_fragment(first + i, first, len, source_qos, source_gid)?;
         }
-        self.finish_fragment(first, first, total, source_qos, source_gid);
+        self.finish_fragment(first, first, total, source_qos, source_gid)?;
         Ok(())
     }
 
@@ -1655,7 +1786,7 @@ impl RingBuffer {
         stored_len: usize,
         source_qos: Option<SourceQos>,
         source_gid: Option<[u8; 16]>,
-    ) {
+    ) -> Result<(), &'static str> {
         self.store_slot_meta(
             seq,
             message_seq,
@@ -1663,7 +1794,7 @@ impl RingBuffer {
             now_ns(),
             source_qos,
             source_gid,
-        );
+        )
     }
 
     /// Sequence of the newest published message start, or `current_seq` when
@@ -1946,7 +2077,7 @@ impl RingBuffer {
     /// Wall-clock publish timestamp of the message at or after `sequence_number`.
     pub fn slot_publish_ts(&self, sequence_number: u64) -> Option<i64> {
         let start = self.resolve_start(sequence_number)?;
-        Some(self.load_slot_ts(start))
+        self.load_slot_ts(start)
     }
 
     /// Return a raw pointer to the ring buffer header.
@@ -1954,16 +2085,40 @@ impl RingBuffer {
         self.header
     }
 
+    fn decode_creator_metadata(&self) -> Result<([u8; MAX_RING_ENCLAVE_LEN], u8), &'static str> {
+        let header = unsafe { &*self.header };
+        let mut plaintext = header.creator_cipher;
+        if let Some(aead) = self.aead.as_ref() {
+            let aad = creator_aad(header.capacity, header.slot_size, &aead.key_id);
+            aead.key
+                .open_in_place_separate_tag(
+                    Nonce::assume_unique_for_key(header.creator_nonce),
+                    Aad::from(aad.as_slice()),
+                    aead::Tag::from(header.creator_tag),
+                    &mut plaintext,
+                    0..,
+                )
+                .map_err(|_| "SHM creator metadata authentication failed")?;
+        }
+        Ok((plaintext, plaintext[0]))
+    }
+
     /// Enclave path of the endpoint that created this ring (empty/legacy = "/").
     pub fn creator_enclave(&self) -> String {
-        let bytes = unsafe { &(*self.header).creator_enclave };
+        let Ok((plaintext, _)) = self.decode_creator_metadata() else {
+            return String::new();
+        };
+        let bytes = &plaintext[1..];
         let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
         String::from_utf8_lossy(&bytes[..end]).into_owned()
     }
 
     /// Direction of the endpoint that created this ring.
     pub fn creator_direction(&self) -> Option<AclDirection> {
-        match unsafe { (*self.header).creator_direction } {
+        let Ok((_, direction)) = self.decode_creator_metadata() else {
+            return None;
+        };
+        match direction {
             1 => Some(AclDirection::Publish),
             2 => Some(AclDirection::Subscribe),
             _ => None,
@@ -3119,8 +3274,14 @@ impl LocalPubSub {
         }
         // write_index was already incremented by borrow_buffer()'s fetch_add.
         // Publish the sequence last so readers never accept a partially written slot.
-        self.ring_buf
-            .store_slot_meta(sequence, sequence, size, now_ns(), None, None);
+        if self
+            .ring_buf
+            .store_slot_meta(sequence, sequence, size, now_ns(), None, None)
+            .is_err()
+        {
+            self.release_borrowed_slot(ptr);
+            return false;
+        }
         let _ = self.eventfd.write(1u64);
         if self.cross_process_eventfd >= 0 && self.cross_process_eventfd != self.eventfd.as_raw_fd()
         {
@@ -4390,14 +4551,83 @@ mod tests {
     fn test_shm_payload_encryption_roundtrip_and_tamper_detection() {
         let name = format!("qaxon_enc_roundtrip_{}", std::process::id());
         cleanup_shm(&name);
-        let pubsub = LocalPubSub::new(&name, 8, 64, false).unwrap();
+        let pubsub = LocalPubSub::new_with_creator(
+            &name,
+            8,
+            64,
+            false,
+            Some(("/talker/secret", AclDirection::Publish)),
+        )
+        .unwrap();
         assert!(
             pubsub.is_encrypted(),
             "SHM encryption is enabled by default"
         );
+        assert_eq!(pubsub.creator_enclave(), "/talker/secret");
+        assert_eq!(pubsub.creator_direction(), Some(AclDirection::Publish));
+        {
+            let header = unsafe { &*pubsub.ring_buf.header };
+            assert!(!header
+                .creator_cipher
+                .windows(b"/talker/secret".len())
+                .any(|window| window == b"/talker/secret"));
+            assert_ne!(header.creator_tag, [0u8; 16]);
+        }
+        let saved_creator_tag = unsafe { (*pubsub.ring_buf.header).creator_tag };
+        unsafe {
+            (*pubsub.ring_buf.header).creator_tag[0] ^= 0x01;
+        }
+        assert_eq!(pubsub.creator_enclave(), "");
+        assert_eq!(pubsub.creator_direction(), None);
+        unsafe {
+            (*pubsub.ring_buf.header).creator_tag = saved_creator_tag;
+        }
+        assert_eq!(pubsub.creator_enclave(), "/talker/secret");
+
         let payload: Vec<u8> = (0..200u16).map(|i| ((i * 37 + 11) % 251) as u8).collect();
-        let seq = pubsub.publish(&payload).unwrap();
+        let source_qos = SourceQos {
+            tag: crate::types::SOURCE_QOS_VALID | 1,
+            deadline_ns: 123_456_789,
+            lifespan_ns: 987_654_321,
+            lease_ns: 555_555_555,
+        };
+        let source_gid = [0xA5u8; 16];
+        let seq = pubsub
+            .publish_with_gid_and_source(&payload, source_gid, Some(source_qos))
+            .unwrap();
         assert_eq!(seq, 0);
+        {
+            let meta = unsafe { &*pubsub.ring_buf.meta };
+            assert_ne!(
+                meta.meta1.load(Ordering::Acquire),
+                source_qos.deadline_ns,
+                "source QoS metadata must be encrypted"
+            );
+            assert_ne!(
+                meta.meta4.load(Ordering::Acquire),
+                u64::from_le_bytes(source_gid[..8].try_into().unwrap()),
+                "publisher GID metadata must be encrypted"
+            );
+            assert_ne!(meta.meta_nonce_lo.load(Ordering::Acquire), 0);
+            assert_ne!(meta.meta_tag_lo.load(Ordering::Acquire), 0);
+        }
+        assert_eq!(pubsub.ring_buf.source_qos_at(seq), Some(source_qos));
+        assert_eq!(pubsub.ring_buf.source_gid_at(seq), Some(source_gid));
+        let saved_meta4 = {
+            let meta = unsafe { &*pubsub.ring_buf.meta };
+            meta.meta4.swap(0xdead_beef_cafe_f00d, Ordering::AcqRel)
+        };
+        assert_eq!(pubsub.ring_buf.source_qos_at(seq), None);
+        assert_eq!(pubsub.ring_buf.source_gid_at(seq), None);
+        assert_eq!(pubsub.ring_buf.slot_publish_ts(seq), None);
+        unsafe {
+            (*pubsub.ring_buf.meta)
+                .meta4
+                .store(saved_meta4, Ordering::Release);
+        }
+        assert_eq!(pubsub.ring_buf.source_qos_at(seq), Some(source_qos));
+        assert_eq!(pubsub.ring_buf.source_gid_at(seq), Some(source_gid));
+
         let total = pubsub.message_size(seq).unwrap();
         assert_eq!(total, payload.len());
         let raw =

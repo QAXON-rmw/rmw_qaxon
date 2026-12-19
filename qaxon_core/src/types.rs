@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicU8};
+use std::sync::atomic::{AtomicU32, AtomicU64};
 
 pub use crate::qos::*;
 
@@ -143,7 +143,7 @@ pub struct RingReaderSlot {
 
 /// Shared-memory ring layout version. Bump when the header/metadata/payload
 /// layout changes; stale segments are recreated instead of misread.
-pub const RING_LAYOUT_VERSION: u32 = 6;
+pub const RING_LAYOUT_VERSION: u32 = 7;
 
 pub const SOURCE_QOS_VALID: u8 = 0x80;
 pub const SOURCE_QOS_RELIABLE: u8 = 0x01;
@@ -231,29 +231,37 @@ impl SourceQos {
 }
 
 /// Per-slot metadata kept in a separate array so the payload region is one
-/// contiguous byte range.
+/// contiguous byte range. The fixed 56-byte logical metadata record (timestamp,
+/// source QoS, publisher GID) is stored as seven 64-bit words and encrypted
+/// with the ring key; `seq` and `len` remain structural atomics needed by the
+/// lock-free reader/writer algorithms.
+pub const SLOT_META_WORDS: usize = 7;
+
 #[derive(Debug, Default)]
 #[repr(C)]
 pub struct SlotMeta {
     pub seq: AtomicU64,
     pub len: AtomicU32,
     pub _padding: u32,
-    pub timestamp: AtomicI64,
-    /// Packed offered-QoS flags; bit 7 marks the sample as tagged.
-    pub source_tag: AtomicU8,
-    /// Offered deadline/lifespan/liveliness-lease in nanoseconds
-    /// (u64::MAX for infinite).
-    pub source_deadline_ns: AtomicU64,
-    pub source_lifespan_ns: AtomicU64,
-    pub source_lease_ns: AtomicU64,
-    /// Originating publisher endpoint GID (zero means untagged/legacy).
-    pub source_gid_lo: AtomicU64,
-    pub source_gid_hi: AtomicU64,
-    /// Per-sample AEAD nonce and authentication tag for encrypted SHM slots.
+    /// Encrypted (or plaintext when encryption is disabled) fixed-size metadata
+    /// record, split into atomic words for lock-free publication.
+    pub meta0: AtomicU64,
+    pub meta1: AtomicU64,
+    pub meta2: AtomicU64,
+    pub meta3: AtomicU64,
+    pub meta4: AtomicU64,
+    pub meta5: AtomicU64,
+    pub meta6: AtomicU64,
+    /// Per-sample AEAD nonce and authentication tag for encrypted SHM payloads.
     pub nonce_lo: AtomicU64,
     pub nonce_hi: AtomicU32,
     pub tag_lo: AtomicU64,
     pub tag_hi: AtomicU64,
+    /// Separate nonce/tag for the encrypted slot metadata record.
+    pub meta_nonce_lo: AtomicU64,
+    pub meta_nonce_hi: AtomicU32,
+    pub meta_tag_lo: AtomicU64,
+    pub meta_tag_hi: AtomicU64,
 }
 
 #[derive(Debug)]
@@ -272,15 +280,14 @@ pub struct RingBufferHeader {
     /// distinguish a slow consumer from a ring with no consumer at all.
     pub consumer_index: AtomicU64,
     pub epoch: AtomicU64,
-    /// Enclave path of the endpoint that created this ring, or all zeroes for
-    /// a legacy untagged ring.
-    pub creator_enclave: [u8; MAX_RING_ENCLAVE_LEN],
-    /// Direction of the creating endpoint: 0=untagged, 1=publish, 2=subscribe.
-    pub creator_direction: u8,
-    pub _creator_padding: [u8; 7],
     /// SHA-256 identifier of the ring payload encryption key; all zeroes only
     /// when `QAXON_SHM_ENCRYPTION=0` explicitly disabled encryption.
     pub encryption_key_id: [u8; 32],
+    /// AEAD nonce/tag for the encrypted creator metadata:
+    /// `[direction u8][enclave path, zero-padded]` stored in `creator_cipher`.
+    pub creator_nonce: [u8; 12],
+    pub creator_tag: [u8; 16],
+    pub creator_cipher: [u8; MAX_RING_ENCLAVE_LEN],
     /// Per-reader cursors. `id == 0` marks a free slot.
     pub readers: [RingReaderSlot; MAX_RING_READERS],
 }

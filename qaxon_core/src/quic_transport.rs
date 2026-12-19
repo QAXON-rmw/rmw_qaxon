@@ -103,9 +103,19 @@ pub fn configure_server(
         }
         None => builder.with_no_client_auth(),
     };
-    let mut crypto = builder
-        .with_single_cert(cert_chain, key)
-        .map_err(|error| format!("bad server cert: {error}"))?;
+    let ocsp_response = credentials
+        .as_ref()
+        .map(|credentials| credentials.ocsp_response.clone())
+        .unwrap_or_default();
+    let mut crypto = if ocsp_response.is_empty() {
+        builder
+            .with_single_cert(cert_chain, key)
+            .map_err(|error| format!("bad server cert: {error}"))?
+    } else {
+        builder
+            .with_single_cert_with_ocsp(cert_chain, key, ocsp_response)
+            .map_err(|error| format!("bad server cert: {error}"))?
+    };
     if mode == SecurityMode::Qkd {
         // Propagate a missing QKD key store as a normal error instead of
         // panicking through the FFI when a ROS process starts before the
@@ -123,6 +133,19 @@ pub fn configure_server(
 
 pub fn configure_client() -> ClientConfig {
     configure_client_for_daemon(None).expect("invalid QAXON QUIC client config")
+}
+
+/// Build a QUIC server config from the process TLS environment, using an
+/// ephemeral fallback certificate only for unauthenticated zero-config mode.
+pub fn configure_server_from_env() -> Result<ServerConfig, String> {
+    let (cert, key) = generate_self_signed_certs();
+    configure_server(cert, key)
+}
+
+/// Build a TCP/TLS server config from the process TLS environment.
+pub fn configure_tcp_server_from_env() -> Result<Arc<rustls::ServerConfig>, String> {
+    let (cert, key) = generate_self_signed_certs();
+    configure_tcp_server(cert, key)
 }
 
 /// TLS 1.3 server configuration for the optional TCP broker transport.
@@ -154,9 +177,19 @@ pub fn configure_tcp_server(
         }
         None => builder.with_no_client_auth(),
     };
-    let config = builder
-        .with_single_cert(cert_chain, key)
-        .map_err(|error| format!("bad TCP/TLS server cert: {error}"))?;
+    let ocsp_response = credentials
+        .as_ref()
+        .map(|credentials| credentials.ocsp_response.clone())
+        .unwrap_or_default();
+    let config = if ocsp_response.is_empty() {
+        builder
+            .with_single_cert(cert_chain, key)
+            .map_err(|error| format!("bad TCP/TLS server cert: {error}"))?
+    } else {
+        builder
+            .with_single_cert_with_ocsp(cert_chain, key, ocsp_response)
+            .map_err(|error| format!("bad TCP/TLS server cert: {error}"))?
+    };
     Ok(Arc::new(config))
 }
 

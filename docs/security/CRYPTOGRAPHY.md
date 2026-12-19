@@ -21,10 +21,14 @@ properties. The supported deployments are:
 Zero-config classic mode supports a post-quantum confidentiality claim against
 passive capture under ML-KEM assumptions, but **not** an authenticated-channel
 claim against an active man-in-the-middle. Configure mutual TLS or pinned
-identities for peer authentication. UDP discovery HELLO announcements are not
-authenticated in any mode; graph sync and broker connections authenticate the
-claimed daemon identity against the peer certificate fingerprint when TLS is
-enabled.
+identities for peer authentication. When TLS credentials are configured,
+classic-mode UDP discovery HELLOs carry the sender certificate and a signature
+and the listener verifies the chain, pins, CRL, certificate validity, and
+certificate-derived daemon id. QKD mode authenticates post-bootstrap HELLOs with
+per-peer HMACs from active QKD session keys. Zero-config classic discovery
+remains an unauthenticated bootstrap hint. Graph sync and broker connections
+independently authenticate the claimed daemon identity against the peer
+certificate fingerprint when TLS is enabled.
 
 Select the traffic cipher with `QAXON_QUIC_CIPHER=chacha20|aes256`. ChaCha20-Poly1305 is
 the default. The same setting selects the AEAD used by local SHM payload slots
@@ -42,6 +46,10 @@ Explicit configuration:
 | `QAXON_TLS_KEY_FILE` | PEM private key for this host/process. |
 | `QAXON_TLS_SERVER_NAME` | Expected DNS SAN/name used by clients (default `qaxon`). |
 | `QAXON_TLS_PINNED_SHA256` | One or more `sha256:<64 hex>` leaf-certificate fingerprint pins. |
+| `QAXON_TLS_CRL_FILE` | PEM bundle or single DER CRL checked against every non-root certificate in the peer chain. |
+| `QAXON_TLS_OCSP_RESPONSE_FILE` | DER-encoded OCSP response stapled by a server for its own leaf certificate. |
+| `QAXON_TLS_REQUIRE_OCSP` | When `1`/`true`/`yes`/`on`, clients reject servers that do not staple a currently valid `GOOD` OCSP response. |
+| `QAXON_STRICT_KEY_PERMISSIONS` | When `1`, private key files with any group/other permission bits are rejected instead of warning. |
 
 Behavior:
 
@@ -64,9 +72,32 @@ Behavior:
   enclave certificate from `ROS_SECURITY_KEYSTORE`/`QAXON_TLS_ENCLAVE` unless
   explicit `QAXON_TLS_*` credentials are configured.
 - Daemon identities are derived from the SHA-256 fingerprint of the leaf
-  certificate when TLS is enabled. Broker HELLO and graph sync verify that the
-  peer certificate-derived identity matches the claimed daemon id. A mismatch
-  closes the connection and emits a `peer_rejected` audit event.
+  certificate when TLS is enabled. Broker HELLO, graph sync, and signed UDP
+  discovery HELLOs verify that the peer certificate-derived identity matches
+  the claimed daemon id. A mismatch closes/ignores the peer and emits a
+  `peer_rejected` audit event.
+- CRL checking walks the verified leaf-to-anchor chain. Every non-root
+  certificate must be covered by a CRL with a valid signature from its issuer,
+  a non-future `thisUpdate`, a non-expired `nextUpdate`, and no revoked serial.
+  A missing, unrelated, or expired CRL fails closed.
+- A server with `QAXON_TLS_OCSP_RESPONSE_FILE` validates the response against
+  its own leaf at startup and staples it in the TLS handshake. Clients validate
+  any stapled response (signature, `GOOD` status, `thisUpdate`/`nextUpdate`
+  freshness), and with `QAXON_TLS_REQUIRE_OCSP=1` reject a missing staple.
+  OCSP responses are DER; the server certificate chain must identify its issuer
+  for verification. Pinned-only configurations without an issuer chain fail
+  closed if CRL/OCSP checking is requested. TLS 1.3 does not staple OCSP for
+  client certificates, so `QAXON_TLS_REQUIRE_OCSP` applies to server
+  authentication while client certificates are checked with CRLs.
+- Private key files are opened with `O_NOFOLLOW`, must be owned by the current
+  Unix user (or be read by root), and world-writable files are rejected.
+  Group/world-readable keys emit an `insecure_key_permissions` audit warning;
+  `QAXON_STRICT_KEY_PERMISSIONS=1` enforces mode `0600` (or stricter).
+- `qaxon_daemon` and `qaxon_broker` reload listener TLS credentials (CA, cert,
+  key, CRLs, OCSP staple) when the configured files change, and broker TCP/TLS
+  links reload their server/client configuration as well. Malformed or removed
+  reloads disable new handshakes fail-closed and emit `tls_reload_rejected`.
+  Existing established connections are not torn down by a reload.
 
 ## SROS2 keystore, governance, and permissions
 
@@ -106,6 +137,16 @@ Validation is fail-closed:
   `rr<service>Reply`. Actions use their standard ROS action topics and work
   through the same topic policy. Unsupported or malformed permission elements
   fail loading instead of being silently ignored.
+- `<partitions><partition>...</partition></partitions>` rules are parsed and
+  enforced for publish and subscribe. QAXON endpoints use the DDS default
+  partition `""`, so a partition list that does not match `""` (for example
+  `robot_*`) denies that direction. `<data_tags>` criteria are rejected
+  fail-closed rather than ignored.
+- Permission policies, certificates, keys, governance, and public CA files are
+  watched with a content fingerprint (`QAXON_SECURITY_RELOAD_MS`, default 250
+  ms). A valid change hot-reloads active `EnclavePolicy` handles; a malformed,
+  missing, or tampered reload sets the keystore fail-closed and emits
+  `keystore_reload_rejected` until the files become valid again.
 
 Enforcement points:
 
@@ -134,34 +175,65 @@ associated data binds `start_sequence`, total length, and the 32-byte key
 identifier recorded in the ring header, so moving ciphertext between slots or
 rings fails authentication.
 
-Key derivation:
+Ring layout v7 also encrypts and authenticates metadata:
+
+- The creator enclave path and direction are sealed in
+  `RingBufferHeader::creator_cipher` with a random nonce/tag bound to the ring
+  capacity, slot size, layout version, and key id.
+- Each slot's logical metadata record (wall-clock timestamp, source QoS tag and
+  deadline/lifespan/lease values, and publisher GID) is sealed as seven 64-bit
+  words with a separate random nonce/tag in `SlotMeta`. `seq` and `len` remain
+  structural lock-free atomics.
+- Structural header fields (`capacity`, `slot_size`, `layout_version`,
+  `data_offset`, write/read/consumer indices, generation epoch, encryption key
+  id, and reader table), payload nonce/tag fields, and shared-memory/topic names
+  remain plaintext. File-backed fallback payloads are encrypted at rest.
+
+Key derivation and discovery:
 
 - In keystore mode the key is derived with HKDF-SHA256 from the enclave
   `key.pem`, salted with `QAXON-SHM-v1-salt` and bound to the enclave path and
-  cipher. Late attaching endpoints read the creator enclave from the ring
-  header and derive that key; the keystore policy check still authorizes the
-  attach.
+  cipher. The key id is recorded in the ring header. Late attaching endpoints
+  try the available enclave keys in the keystore to find the key whose id
+  matches, then authenticate the creator metadata and policy enforces the
+  creator/attacher enclave permissions. A creator path is no longer stored in
+  plaintext.
 - Without a keystore, the key comes from a per-user 32-byte seed file
   (`QAXON_SHM_KEY_FILE` or `/tmp/qaxon_shm_key-<uid>`, created atomically with
   mode `0600`, owner checks, and `O_NOFOLLOW`).
 
 Properties and limits:
 
-- Ring headers, creator metadata, slot metadata, timestamps, and topic names are
-  not encrypted. File-backed fallback payloads are encrypted at rest.
 - Encrypted and unencrypted rings are mutually rejected when their mode differs.
-  Legacy untagged rings are rejected while encryption is enabled.
+  Legacy v6 rings are rejected as an incompatible layout while encryption is
+  enabled. Tampered metadata fails authentication (timestamps/QoS/GID are not
+  trusted), and tampered payloads fail AEAD authentication.
 - Direct zero-copy views reject encrypted slots and fall back to an
   authenticated copying path; loaned subscription messages are decrypted into
   per-take buffers.
-- Same-UID processes can read the keystore's enclave key files, so enclave
-  isolation on local SHM is a software policy boundary plus OS-UID protection,
-  not a cryptographic boundary between mutually hostile processes running as the
-  same Unix user. Use separate Unix accounts or OS sandboxes for that threat.
-- `QAXON_SHM_ENCRYPTION=0` disables payload encryption for diagnostics and
-  benchmarks; it is incompatible with rings created while encryption was on.
+- Same-UID processes can still read the keystore's enclave key files and can
+  map the same shared-memory segments, so enclave isolation on local SHM is a
+  software policy boundary plus OS-UID protection, not a cryptographic boundary
+  between mutually hostile processes running as the same Unix user. Use separate
+  Unix accounts (or separate OS sandboxes/containers) for that threat, mount
+  keystores read-only where possible, and enable
+  `QAXON_STRICT_KEY_PERMISSIONS=1` with mode-`0600` private keys in production.
+- `QAXON_SHM_ENCRYPTION=0` disables payload, creator, and slot metadata
+  encryption for diagnostics and benchmarks; it is incompatible with rings
+  created while encryption was on.
 
-## Authenticated graph sync and broker identities
+## Authenticated discovery HELLO, graph sync, and broker identities
+
+UDP discovery HELLOs keep the legacy base packet and optionally append an
+authentication envelope (`QXHAUTH1` trailer). With TLS credentials configured,
+the sender signs the base HELLO with its certificate key and includes its chain;
+receivers verify the signature, certificate validity, chain/pins, CRL, and
+fingerprint-derived daemon id before accepting the HELLO. Unsigned or tampered
+HELLOs are rejected and audited when mTLS is configured. In QKD mode, once an
+active session exists, the sender attaches per-target HMAC-SHA256 tags computed
+with the QKD session key; bootstrap HELLOs before the PSK exists remain
+unsigned hints and are authenticated by the QUIC PSK handshake. Zero-config
+classic mode remains explicitly unauthenticated.
 
 Graph sync uses versioned `QXSYNC02` frames carrying frame kind, domain id,
 sender daemon id, monotonic sequence number, and the node payload. On each
@@ -238,9 +310,13 @@ Startup rejects:
   `QAXON_ENCRYPTION_KEY` variables;
 - QKD mode without a complete KME/SAE configuration;
 - TLS material without the required CA/cert/key combination, malformed pins,
-  or malformed server names;
+  malformed server names, malformed CRLs, or an invalid/missing OCSP staple
+  configured for the local certificate;
 - missing, unsigned, malformed, expired, or signature-mismatched keystore
-  governance/permissions artifacts in keystore mode.
+  governance/permissions artifacts in keystore mode, unsupported `<data_tags>`,
+  or malformed reload updates (fail closed until fixed);
+- private key files that are symlinks, world-writable, or (with
+  `QAXON_STRICT_KEY_PERMISSIONS=1`) have group/other permissions.
 
 Connection setup rejects:
 
@@ -249,25 +325,38 @@ Connection setup rejects:
 - QKD peers without a locally available daemon-pair key;
 - unknown external-PSK identities or incorrect binders;
 - CA-invalid, wrong-name, expired, missing, or pin-mismatched certificates;
+- peer certificates revoked by a configured CRL, lacking a valid covering CRL,
+  or whose stapled OCSP response is invalid/revoked when required;
 - peer certificates whose fingerprint-derived daemon id does not match the
-  claimed daemon id.
+  claimed daemon id, including unsigned/tampered discovery HELLOs when mTLS is
+  configured.
 
 ## Residual limitations and claims not supported
 
-- Certificate and CA revocation (CRL/OCSP) is not implemented; rotate trust
-  anchors by updating the configured CA bundle/keystore and restarting peers.
-- UDP discovery HELLO announcements are unauthenticated; identity is verified at
-  the authenticated broker/graph-sync connection.
-- SROS2 permissions support topics, services, and standard ROS action topics.
-  DDS partition selectors and metadata-only policy extensions outside the parsed
-  governance/permissions fields are not implemented.
-- Static permission grants are checked against their validity window; runtime
-  permission-file hot reload is not implemented.
-- Local SHM metadata is plaintext and same-UID processes can read enclave key
-  files as described above.
-- `classic` zero-config mode remains vulnerable to active MITM attacks.
-- QKD `psk_ke` has no independent Diffie-Hellman forward secrecy, and bundled
-  simulator credentials are test fixtures.
+- Revocation is enforced from locally configured CRL files and server-stapled
+  OCSP responses; QAXON does not perform online OCSP/CRL fetching, delta-CRL
+  handling, or listen for revocation push updates. Existing established
+  connections are not torn down when a reload changes trust material; new
+  handshakes enforce the reloaded configuration. Pinned-only mode without an
+  issuer chain cannot validate CRL/OCSP and fails closed if they are configured.
+- TLS/keystore hot reload polls file content periodically; there is no
+  filesystem notification, and the daemon/broker host identity is process-wide,
+  so use a stable host certificate for daemon/broker processes.
+- DDS permissions support topics, services, and `<partitions>` criteria against
+  QAXON's fixed default partition `""`; `<data_tags>` and other metadata-only
+  policy extensions are rejected fail-closed because QAXON does not expose DDS
+  partitions or data tags to ROS applications.
+- Same-UID processes can read keystore key files, map shared-memory rings, and
+  invoke QAXON with any enclave override; separate Unix users/OS sandboxes are
+  required for a hard isolation boundary. Mode/ownership checks and
+  `QAXON_STRICT_KEY_PERMISSIONS=1` reduce accidental exposure but cannot isolate
+  mutually hostile peers with the same Unix identity.
+- Subject names are matched by exact CN/SAN rules and daemon ids; there is no
+  online PKI, certificate enrollment, or certificate-transparency checking.
+- Post-quantum signatures are not used: classic transport key establishment is
+  X25519 + ML-KEM-768, but authentication uses classical certificates/pins.
+- QKD session keys and bootstrap identity rely on the KME/SAE profile; the
+  bundled QuKayDee beta profiles are test fixtures rather than production IAM.
 - Optional `QAXON_DIRECT_SESSION`/`QAXON_DIRECT_SERVICE`/legacy direct-bulk
   paths validate peer certificate chains and server names when TLS is
   configured, but bind direct session endpoints to their advertised session
@@ -281,29 +370,39 @@ Connection setup rejects:
   restarts keep the same fingerprint-derived daemon id; otherwise remove the
   stale discovery segment before restarting with a new host identity.
 - The system OpenSSL library (`libssl-dev`/`libcrypto`) is used to verify
-  SROS2 CMS signatures and validity dates; it must be provided at build time.
+  SROS2 CMS signatures, CRLs, and OCSP responses; it must be provided at build
+  time.
 
 ## Test coverage
 
 - `security_config` unit tests cover signed governance/permissions parsing,
   tamper and wrong-CA rejection, malformed XML, expired grants, deny/default and
-  domain rules, service request/reply topic mapping, certificate validity/CN,
-  pins, enclave endpoint/ring enforcement, graph filtering, service permission
-  behavior, and broker relay authorization.
-- `local` unit tests verify SHM ciphertext layout, AEAD tamper detection,
-  multi-slot/peek/service-buffer decryption, loans and borrowed buffers, and
-  key-id/mode mismatch rejection.
+  domain rules, DDS partition parsing plus `<data_tags>` rejection, service
+  request/reply topic mapping, certificate validity/CN, pins, keystore hot reload
+  and fail-closed tamper behavior, enclave endpoint/ring enforcement, graph
+  filtering, service permission behavior, and broker relay authorization.
+- `local` unit tests verify SHM payload and metadata ciphertext layout, AEAD
+  tamper detection, encrypted creator metadata, multi-slot/peek/service-buffer
+  decryption, loans and borrowed buffers, and key-id/mode mismatch rejection.
 - `security_env` integration tests cover `QAXON_SHM_ENCRYPTION=0`, key-file
-  hardening/symlink rejection, and audit logging.
+  hardening/symlink rejection, keystore per-enclave SHM key discovery, and audit
+  logging.
 - `security_tls` integration tests perform real QUIC and TCP/TLS handshakes for
   valid mTLS, wrong CA, wrong server name, expired certificates, missing client
-  certificates, pinned-only success, pin mismatch, and expired pins, plus
-  broker-link QUIC HELLO certificate identity matching/mismatch.
+  certificates, pinned-only success, pin mismatch, expired pins, CRL
+  valid/revoked/expired/unrelated cases, stapled/required OCSP, runtime TLS
+  CA/certificate hot reload with fail-closed malformed reload, signed discovery
+  HELLO verification/rejection, and broker-link certificate identity
+  matching/mismatch.
 - `peer_sync` tests cover `QXSYNC02` origin binding, sequence replay rejection,
   legacy frame rejection, and state isolation.
 - `.github/scripts/security_test.sh` generates a real `ros2 security` keystore,
   verifies permitted cross-enclave pub/sub and service calls, denied endpoint
   creation, graph filtering, tampered keystore rejection, and malformed mTLS
   startup failure.
+- `.github/scripts/functional_test.sh` with `QAXON_TWO_HOST_FUNCTIONAL=1` and
+  `.github/scripts/two_host_security_test.sh` validate privileged isolated
+  two-host broker relay, QoS filtering, mTLS + CRL + stapled OCSP, and
+  unsigned-HELLO rejection in Jazzy CI.
 - Existing QUIC, QKD, broker, SHM, graph, and ROS functional/stress suites remain
   covered.

@@ -4,6 +4,7 @@
 //! rustls/quinn configuration; all scenarios run sequentially in one test.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use openssl::asn1::Asn1Time;
 use openssl::bn::BigNum;
@@ -16,8 +17,13 @@ use openssl::x509::extension::{
 };
 use openssl::x509::{X509Builder, X509NameBuilder, X509};
 use qaxon_core::broker::link::{BrokerConfig, HostLinkManager};
+use qaxon_core::broker::transport::BrokerTransport;
+use qaxon_core::daemon::peer_discovery::{
+    encode_hello_daemon_authenticated, verify_hello_packet, HelloAuthVerifier, HelloDaemon,
+};
 use qaxon_core::security_config::{
-    daemon_id_from_certificate_fingerprint, sha256_fingerprint, TlsCredentials,
+    daemon_id_from_certificate_fingerprint, reload_quic_server_tls, sha256_fingerprint,
+    tls_source_fingerprint, TlsCredentials,
 };
 use qaxon_core::security_mode::{QuicCipher, SecurityMode};
 use rustls_pki_types::ServerName;
@@ -162,6 +168,9 @@ const TLS_ENV: &[&str] = &[
     "QAXON_TLS_KEY_FILE",
     "QAXON_TLS_PINNED_SHA256",
     "QAXON_TLS_SERVER_NAME",
+    "QAXON_TLS_CRL_FILE",
+    "QAXON_TLS_OCSP_RESPONSE_FILE",
+    "QAXON_TLS_REQUIRE_OCSP",
     "ROS_SECURITY_KEYSTORE",
     "QAXON_TLS_ENCLAVE",
 ];
@@ -180,6 +189,15 @@ struct Side<'a> {
 }
 
 fn apply_env(side: &Side<'_>) {
+    apply_env_with_revocation(side, None, None, false);
+}
+
+fn apply_env_with_revocation(
+    side: &Side<'_>,
+    crl: Option<&Path>,
+    ocsp: Option<&Path>,
+    require_ocsp: bool,
+) {
     clear_tls_env();
     if let Some(ca) = side.ca {
         std::env::set_var("QAXON_TLS_CA_FILE", ca);
@@ -192,6 +210,233 @@ fn apply_env(side: &Side<'_>) {
     if let Some(name) = side.server_name {
         std::env::set_var("QAXON_TLS_SERVER_NAME", name);
     }
+    if let Some(crl) = crl {
+        std::env::set_var("QAXON_TLS_CRL_FILE", crl);
+    }
+    if let Some(ocsp) = ocsp {
+        std::env::set_var("QAXON_TLS_OCSP_RESPONSE_FILE", ocsp);
+    }
+    if require_ocsp {
+        std::env::set_var("QAXON_TLS_REQUIRE_OCSP", "1");
+    }
+}
+
+fn build_quic_server_revocation(
+    side: &Side<'_>,
+    crl: Option<&Path>,
+    ocsp: Option<&Path>,
+) -> Result<quinn::ServerConfig, String> {
+    apply_env_with_revocation(side, crl, ocsp, false);
+    let (cert, key) = qaxon_core::quic_transport::generate_self_signed_certs();
+    let config = qaxon_core::quic_transport::configure_server(cert, key);
+    clear_tls_env();
+    config
+}
+
+fn build_quic_client_revocation(
+    side: &Side<'_>,
+    crl: Option<&Path>,
+    require_ocsp: bool,
+) -> Result<quinn::ClientConfig, String> {
+    apply_env_with_revocation(side, crl, None, require_ocsp);
+    let config = qaxon_core::quic_transport::configure_client_for_daemon(None);
+    clear_tls_env();
+    config
+}
+
+fn build_tcp_server_revocation(
+    side: &Side<'_>,
+    crl: Option<&Path>,
+    ocsp: Option<&Path>,
+) -> Result<std::sync::Arc<rustls::ServerConfig>, String> {
+    apply_env_with_revocation(side, crl, ocsp, false);
+    let (cert, key) = qaxon_core::quic_transport::generate_self_signed_certs();
+    let config = qaxon_core::quic_transport::configure_tcp_server(cert, key);
+    clear_tls_env();
+    config
+}
+
+fn build_tcp_client_revocation(
+    side: &Side<'_>,
+    crl: Option<&Path>,
+    require_ocsp: bool,
+) -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
+    apply_env_with_revocation(side, crl, None, require_ocsp);
+    let config = qaxon_core::quic_transport::configure_tcp_client_for_daemon(None);
+    clear_tls_env();
+    config
+}
+
+fn serial_hex(cert: &X509) -> String {
+    cert.serial_number()
+        .to_bn()
+        .unwrap()
+        .to_hex_str()
+        .unwrap()
+        .to_string()
+}
+
+fn utc_stamp(epoch_secs: i64) -> String {
+    let output = Command::new("date")
+        .args(["-u", "-d", &format!("@{epoch_secs}"), "+%y%m%d%H%M%SZ"])
+        .output()
+        .expect("run date");
+    assert!(output.status.success(), "date failed");
+    String::from_utf8(output.stdout).unwrap().trim().to_string()
+}
+
+fn now_epoch() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+fn run_openssl(args: &[&str], cwd: &Path) {
+    let output = Command::new("openssl")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .expect("run openssl CLI");
+    assert!(
+        output.status.success(),
+        "openssl {:?} failed: {}\n{}",
+        args,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn write_ca_pem(dir: &Path, label: &str, key: &PKey<Private>, cert: &X509) -> (PathBuf, PathBuf) {
+    let cert_path = dir.join(format!("{label}.ca.pem"));
+    let key_path = dir.join(format!("{label}.ca.key"));
+    std::fs::write(&cert_path, cert.to_pem().unwrap()).unwrap();
+    std::fs::write(&key_path, key.private_key_to_pem_pkcs8().unwrap()).unwrap();
+    (cert_path, key_path)
+}
+
+fn write_crl_file(
+    dir: &Path,
+    label: &str,
+    ca_cert_path: &Path,
+    ca_key_path: &Path,
+    leaf: &X509,
+    revoked: bool,
+    expired: bool,
+) -> PathBuf {
+    let work = dir.join(format!("crl_{label}"));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(work.join("newcerts")).unwrap();
+    let config = work.join("ca.cnf");
+    let crl_pem = work.join("crl.pem");
+    let db = work.join("index.txt");
+    let serial = serial_hex(leaf);
+    let now = now_epoch();
+    let expiry = utc_stamp(now + 365 * 86400);
+    let line = if revoked {
+        format!(
+            "R\t{expiry}\t{}\t{serial}\tunknown\t/CN=leaf\n",
+            utc_stamp(now - 60)
+        )
+    } else {
+        format!("V\t{expiry}\t\t{serial}\tunknown\t/CN=leaf\n")
+    };
+    std::fs::write(&db, line).unwrap();
+    std::fs::write(work.join("crlnumber"), "01\n").unwrap();
+    let config_text = format!(
+        "[ ca ]\ndefault_ca = CA_default\n[ CA_default ]\ndir = {}\ndatabase = $dir/index.txt\nnew_certs_dir = $dir/newcerts\ncertificate = {}\nprivate_key = {}\ncrlnumber = $dir/crlnumber\ndefault_md = sha256\ndefault_crl_days = 7\npolicy = policy_any\n[ policy_any ]\ncommonName = supplied\n",
+        work.display(),
+        ca_cert_path.display(),
+        ca_key_path.display()
+    );
+    std::fs::write(&config, config_text).unwrap();
+    let config_arg = config.to_string_lossy().into_owned();
+    let out_arg = crl_pem.to_string_lossy().into_owned();
+    let mut args = vec![
+        "ca",
+        "-gencrl",
+        "-config",
+        &config_arg,
+        "-out",
+        &out_arg,
+        "-batch",
+    ];
+    let last_arg;
+    let next_arg;
+    if expired {
+        last_arg = utc_stamp(now - 7200);
+        next_arg = utc_stamp(now - 3600);
+        args.extend(["-crl_lastupdate", &last_arg, "-crl_nextupdate", &next_arg]);
+    }
+    run_openssl(&args, &work);
+    let target = dir.join(format!("{label}.crl.pem"));
+    std::fs::copy(&crl_pem, &target).unwrap();
+    target
+}
+
+fn write_ocsp_file(
+    dir: &Path,
+    label: &str,
+    ca_cert_path: &Path,
+    ca_key_path: &Path,
+    leaf_cert_path: &Path,
+    leaf: &X509,
+    revoked: bool,
+) -> PathBuf {
+    let work = dir.join(format!("ocsp_{label}"));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).unwrap();
+    let serial = serial_hex(leaf);
+    let now = now_epoch();
+    let expiry = utc_stamp(now + 365 * 86400);
+    let line = if revoked {
+        format!(
+            "R\t{expiry}\t{}\t{serial}\tunknown\t/CN=leaf\n",
+            utc_stamp(now - 60)
+        )
+    } else {
+        format!("V\t{expiry}\t\t{serial}\tunknown\t/CN=leaf\n")
+    };
+    std::fs::write(work.join("index.txt"), line).unwrap();
+    let ca_cert = ca_cert_path.to_string_lossy().into_owned();
+    let ca_key = ca_key_path.to_string_lossy().into_owned();
+    let leaf_path = leaf_cert_path.to_string_lossy().into_owned();
+    run_openssl(
+        &[
+            "ocsp",
+            "-issuer",
+            &ca_cert,
+            "-cert",
+            &leaf_path,
+            "-reqout",
+            "req.der",
+            "-no_nonce",
+        ],
+        &work,
+    );
+    run_openssl(
+        &[
+            "ocsp",
+            "-index",
+            "index.txt",
+            "-rsigner",
+            &ca_cert,
+            "-rkey",
+            &ca_key,
+            "-CA",
+            &ca_cert,
+            "-reqin",
+            "req.der",
+            "-respout",
+            "resp.der",
+            "-ndays",
+            "1",
+        ],
+        &work,
+    );
+    let target = dir.join(format!("{label}.ocsp.der"));
+    std::fs::copy(work.join("resp.der"), &target).unwrap();
+    target
 }
 
 fn pin_of(der: &[u8]) -> String {
@@ -245,6 +490,41 @@ async fn quic_accepts(
             return false;
         };
         incoming.await.is_ok()
+    });
+    let client_endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let ok = match client_endpoint.connect_with(client, addr, name) {
+        Ok(connecting) => matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(3), connecting).await,
+            Ok(Ok(_))
+        ),
+        Err(_) => false,
+    };
+    let server_ok = if ok {
+        matches!(accept.await, Ok(true))
+    } else {
+        accept.abort();
+        false
+    };
+    ok && server_ok
+}
+
+async fn quic_endpoint_accepts(
+    server: &quinn::Endpoint,
+    client: quinn::ClientConfig,
+    name: &str,
+) -> bool {
+    let addr = server.local_addr().unwrap();
+    let accept_endpoint = server.clone();
+    let accept = tokio::spawn(async move {
+        let Ok(Some(incoming)) =
+            tokio::time::timeout(std::time::Duration::from_secs(3), accept_endpoint.accept()).await
+        else {
+            return false;
+        };
+        matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(3), incoming).await,
+            Ok(Ok(_))
+        )
     });
     let client_endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
     let ok = match client_endpoint.connect_with(client, addr, name) {
@@ -368,6 +648,12 @@ fn mtls_quic_and_tcp_positive_and_negative_cases() {
     std::env::set_var("QAXON_TLS_KEY_FILE", &cli.key);
     assert!(TlsCredentials::from_env(None).is_err());
     clear_tls_env();
+    std::env::set_var("QAXON_TLS_REQUIRE_OCSP", "1");
+    assert!(
+        TlsCredentials::from_env(None).is_err(),
+        "requiring OCSP without TLS trust material must fail closed"
+    );
+    clear_tls_env();
 
     // Valid mTLS + hybrid QUIC round trip.
     let server_cfg = build_quic_server(&server_valid);
@@ -481,6 +767,166 @@ fn mtls_quic_and_tcp_positive_and_negative_cases() {
     let client_cfg = build_quic_client(&client_valid_pin);
     assert!(!runtime.block_on(quic_accepts(server_cfg, client_cfg, "qaxon")));
 
+    // CRL enforcement: valid CRLs cover the CA-signed chain; revoked peer,
+    // expired CRL, and a CRL from an unrelated CA all fail closed.
+    let (ca1_cert_path, ca1_key_path) = write_ca_pem(root, "ca1", &ca1_key, &ca1_cert);
+    let (ca2_cert_path, ca2_key_path) = write_ca_pem(root, "ca2", &ca2_key, &ca2_cert);
+    let valid_crl = write_crl_file(
+        root,
+        "valid",
+        &ca1_cert_path,
+        &ca1_key_path,
+        &srv_cert,
+        false,
+        false,
+    );
+    let revoked_srv_crl = write_crl_file(
+        root,
+        "revoked_srv",
+        &ca1_cert_path,
+        &ca1_key_path,
+        &srv_cert,
+        true,
+        false,
+    );
+    let revoked_cli_crl = write_crl_file(
+        root,
+        "revoked_cli",
+        &ca1_cert_path,
+        &ca1_key_path,
+        &cli_cert,
+        true,
+        false,
+    );
+    let expired_crl = write_crl_file(
+        root,
+        "expired",
+        &ca1_cert_path,
+        &ca1_key_path,
+        &srv_cert,
+        false,
+        true,
+    );
+    let unrelated_crl = write_crl_file(
+        root,
+        "unrelated",
+        &ca2_cert_path,
+        &ca2_key_path,
+        &other_cert,
+        false,
+        false,
+    );
+
+    let server_crl = build_quic_server_revocation(&server_valid, Some(&valid_crl), None).unwrap();
+    let client_crl = build_quic_client_revocation(&client_valid, Some(&valid_crl), false).unwrap();
+    assert!(
+        runtime.block_on(quic_accepts(server_crl, client_crl, "qaxon")),
+        "valid CRLs covering the chain must allow QUIC mTLS"
+    );
+    let tcp_server_crl =
+        build_tcp_server_revocation(&server_valid, Some(&valid_crl), None).unwrap();
+    let tcp_client_crl =
+        build_tcp_client_revocation(&client_valid, Some(&valid_crl), false).unwrap();
+    assert!(
+        runtime.block_on(tcp_accepts(tcp_server_crl, tcp_client_crl, "qaxon")),
+        "valid CRLs covering the chain must allow TCP/TLS"
+    );
+
+    let server_crl = build_quic_server_revocation(&server_valid, Some(&valid_crl), None).unwrap();
+    let client_revoked =
+        build_quic_client_revocation(&client_valid, Some(&revoked_srv_crl), false).unwrap();
+    assert!(
+        !runtime.block_on(quic_accepts(server_crl, client_revoked, "qaxon")),
+        "a server certificate revoked by CRL must be rejected"
+    );
+
+    let server_revoked =
+        build_quic_server_revocation(&server_valid, Some(&revoked_cli_crl), None).unwrap();
+    let client_valid_crl =
+        build_quic_client_revocation(&client_valid, Some(&valid_crl), false).unwrap();
+    assert!(
+        !runtime.block_on(quic_accepts(server_revoked, client_valid_crl, "qaxon")),
+        "a client certificate revoked by CRL must be rejected"
+    );
+
+    let server_valid_crl =
+        build_quic_server_revocation(&server_valid, Some(&valid_crl), None).unwrap();
+    let client_expired =
+        build_quic_client_revocation(&client_valid, Some(&expired_crl), false).unwrap();
+    assert!(
+        !runtime.block_on(quic_accepts(server_valid_crl, client_expired, "qaxon")),
+        "an expired CRL must be rejected"
+    );
+    let server_valid_crl =
+        build_quic_server_revocation(&server_valid, Some(&valid_crl), None).unwrap();
+    let client_unrelated =
+        build_quic_client_revocation(&client_valid, Some(&unrelated_crl), false).unwrap();
+    assert!(
+        !runtime.block_on(quic_accepts(server_valid_crl, client_unrelated, "qaxon")),
+        "a CRL from an unrelated CA does not cover the peer chain"
+    );
+
+    // OCSP stapling and the client-side requirement flag.
+    let good_ocsp = write_ocsp_file(
+        root,
+        "srv_good",
+        &ca1_cert_path,
+        &ca1_key_path,
+        &srv.cert,
+        &srv_cert,
+        false,
+    );
+    let revoked_ocsp = write_ocsp_file(
+        root,
+        "srv_revoked",
+        &ca1_cert_path,
+        &ca1_key_path,
+        &srv.cert,
+        &srv_cert,
+        true,
+    );
+    let tampered_ocsp = root.join("srv_tampered.ocsp.der");
+    let mut ocsp_bytes = std::fs::read(&good_ocsp).unwrap();
+    ocsp_bytes[0] ^= 0x01;
+    std::fs::write(&tampered_ocsp, &ocsp_bytes).unwrap();
+    assert!(
+        build_quic_server_revocation(&server_valid, None, Some(&tampered_ocsp)).is_err(),
+        "a tampered stapled OCSP response must fail configuration validation"
+    );
+    assert!(
+        build_quic_server_revocation(&server_valid, None, Some(&revoked_ocsp)).is_err(),
+        "a revoked stapled OCSP response must fail configuration validation"
+    );
+
+    let server_ocsp =
+        build_quic_server_revocation(&server_valid, Some(&valid_crl), Some(&good_ocsp)).unwrap();
+    let client_require_ocsp =
+        build_quic_client_revocation(&client_valid, Some(&valid_crl), true).unwrap();
+    assert!(
+        runtime.block_on(quic_accepts(server_ocsp, client_require_ocsp, "qaxon")),
+        "a valid stapled OCSP response satisfies the client requirement"
+    );
+    let tcp_server_ocsp =
+        build_tcp_server_revocation(&server_valid, Some(&valid_crl), Some(&good_ocsp)).unwrap();
+    let tcp_client_require_ocsp =
+        build_tcp_client_revocation(&client_valid, Some(&valid_crl), true).unwrap();
+    assert!(
+        runtime.block_on(tcp_accepts(
+            tcp_server_ocsp,
+            tcp_client_require_ocsp,
+            "qaxon"
+        )),
+        "a valid stapled OCSP response satisfies the TCP/TLS client requirement"
+    );
+    let server_no_ocsp =
+        build_quic_server_revocation(&server_valid, Some(&valid_crl), None).unwrap();
+    let client_require_ocsp =
+        build_quic_client_revocation(&client_valid, Some(&valid_crl), true).unwrap();
+    assert!(
+        !runtime.block_on(quic_accepts(server_no_ocsp, client_require_ocsp, "qaxon")),
+        "a server without an OCSP staple must fail when the client requires OCSP"
+    );
+
     clear_tls_env();
     let _ = pinned_other;
 
@@ -496,6 +942,170 @@ fn mtls_quic_and_tcp_positive_and_negative_cases() {
         server_id,
         client_id,
     ));
+
+    // Authenticated UDP discovery HELLO: a TLS-signed HELLO verifies the chain,
+    // binds the certificate fingerprint to the claimed daemon id, and rejects
+    // tampered or unsigned HELLOs when mTLS is configured.
+    let hello = HelloDaemon {
+        daemon_id: server_id,
+        quic_port: 7402,
+        domains: vec![0],
+        generation: 7,
+        qkd_sae_id: None,
+        security_mode: SecurityMode::Classic,
+        gateway_version: 7,
+        broker_port: 48000,
+        bulk_port: 48001,
+        transport: BrokerTransport::Quic,
+    };
+    apply_env(&server_valid);
+    let signed_hello = encode_hello_daemon_authenticated(&hello);
+    assert_ne!(
+        signed_hello.len(),
+        qaxon_core::daemon::peer_discovery::encode_hello_daemon(&hello).len()
+    );
+    let verifier = HelloAuthVerifier {
+        local_daemon_id: client_id,
+        security_mode: SecurityMode::Classic,
+        require_tls_auth: true,
+    };
+    assert_eq!(
+        verify_hello_packet(&signed_hello, &verifier).unwrap(),
+        hello
+    );
+    clear_tls_env();
+
+    apply_env(&server_valid);
+    let mut tampered_hello = signed_hello.clone();
+    tampered_hello[15] ^= 0x01;
+    assert!(verify_hello_packet(&tampered_hello, &verifier).is_err());
+    let unsigned_hello = qaxon_core::daemon::peer_discovery::encode_hello_daemon(&hello);
+    assert!(verify_hello_packet(&unsigned_hello, &verifier).is_err());
+    let mut wrong_id_hello = hello.clone();
+    wrong_id_hello.daemon_id = client_id;
+    let wrong_id_signed = encode_hello_daemon_authenticated(&wrong_id_hello);
+    assert!(verify_hello_packet(&wrong_id_signed, &verifier).is_err());
+    let relaxed = HelloAuthVerifier {
+        require_tls_auth: false,
+        ..verifier.clone()
+    };
+    assert!(verify_hello_packet(&unsigned_hello, &relaxed).is_ok());
+    clear_tls_env();
+
+    // Runtime TLS trust/material reload for a live QUIC server endpoint.
+    let (reload_key1, reload_cert1) =
+        make_leaf(&ca1_key, &ca1_cert, "qaxon-reload1", "qaxon", -1, 30);
+    let (reload_key2, reload_cert2) =
+        make_leaf(&ca1_key, &ca1_cert, "qaxon-reload2", "qaxon", -1, 30);
+    let reload_files = write_cert_pair(root, "reload", &reload_key1, &reload_cert1);
+    let reload_ca = root.join("reload_ca.pem");
+    std::fs::write(&reload_ca, ca1_cert.to_pem().unwrap()).unwrap();
+    let reload_side = Side {
+        ca: Some(&reload_ca),
+        files: &reload_files,
+        pin: None,
+        server_name: None,
+    };
+    let ca2_client_side = Side {
+        ca: Some(&ca1_path),
+        files: &other,
+        pin: None,
+        server_name: None,
+    };
+    let pin1_client_side = Side {
+        ca: None,
+        files: &cli,
+        pin: Some(pin_of(reload_cert1.to_der().unwrap().as_slice())),
+        server_name: None,
+    };
+    let pin2_client_side = Side {
+        ca: None,
+        files: &cli,
+        pin: Some(pin_of(reload_cert2.to_der().unwrap().as_slice())),
+        server_name: None,
+    };
+    let ca1_client_cfg = build_quic_client(&client_valid);
+    let ca2_client_cfg = build_quic_client(&ca2_client_side);
+    let pin1_client_cfg = build_quic_client(&pin1_client_side);
+    let pin2_client_cfg = build_quic_client(&pin2_client_side);
+
+    apply_env(&reload_side);
+    let initial_cfg = qaxon_core::quic_transport::configure_server_from_env().unwrap();
+    let endpoint = runtime.block_on(async {
+        quinn::Endpoint::server(initial_cfg, "127.0.0.1:0".parse().unwrap()).unwrap()
+    });
+    let mut tls_state = Some(tls_source_fingerprint(None).unwrap_or(None));
+    assert!(
+        !runtime.block_on(quic_endpoint_accepts(
+            &endpoint,
+            ca2_client_cfg.clone(),
+            "qaxon"
+        )),
+        "initial CA must reject a CA2 client"
+    );
+    assert!(runtime.block_on(quic_endpoint_accepts(
+        &endpoint,
+        ca1_client_cfg.clone(),
+        "qaxon"
+    )));
+    assert!(runtime.block_on(quic_endpoint_accepts(
+        &endpoint,
+        pin1_client_cfg.clone(),
+        "qaxon"
+    )));
+
+    std::fs::write(&reload_ca, ca2_cert.to_pem().unwrap()).unwrap();
+    assert!(reload_quic_server_tls(&endpoint, &mut tls_state).unwrap());
+    assert!(
+        !runtime.block_on(quic_endpoint_accepts(
+            &endpoint,
+            ca1_client_cfg.clone(),
+            "qaxon"
+        )),
+        "after trusting CA2, a CA1 client must be rejected"
+    );
+    assert!(
+        runtime.block_on(quic_endpoint_accepts(&endpoint, ca2_client_cfg, "qaxon")),
+        "after CA hot reload, a CA2 client must be accepted"
+    );
+
+    std::fs::write(&reload_ca, ca1_cert.to_pem().unwrap()).unwrap();
+    std::fs::write(&reload_files.cert, reload_cert2.to_pem().unwrap()).unwrap();
+    std::fs::write(
+        &reload_files.key,
+        reload_key2.private_key_to_pem_pkcs8().unwrap(),
+    )
+    .unwrap();
+    assert!(reload_quic_server_tls(&endpoint, &mut tls_state).unwrap());
+    assert!(
+        !runtime.block_on(quic_endpoint_accepts(&endpoint, pin1_client_cfg, "qaxon")),
+        "after certificate hot reload, the old pinned certificate must be rejected"
+    );
+    assert!(runtime.block_on(quic_endpoint_accepts(
+        &endpoint,
+        pin2_client_cfg.clone(),
+        "qaxon"
+    )));
+    assert!(runtime.block_on(quic_endpoint_accepts(
+        &endpoint,
+        ca1_client_cfg.clone(),
+        "qaxon"
+    )));
+
+    std::fs::write(&reload_files.cert, b"not a certificate").unwrap();
+    assert!(reload_quic_server_tls(&endpoint, &mut tls_state).is_err());
+    assert!(
+        !runtime.block_on(quic_endpoint_accepts(
+            &endpoint,
+            ca1_client_cfg.clone(),
+            "qaxon"
+        )),
+        "a malformed TLS reload must disable new handshakes fail-closed"
+    );
+    std::fs::write(&reload_files.cert, reload_cert2.to_pem().unwrap()).unwrap();
+    assert!(reload_quic_server_tls(&endpoint, &mut tls_state).unwrap());
+    assert!(runtime.block_on(quic_endpoint_accepts(&endpoint, ca1_client_cfg, "qaxon")));
+    clear_tls_env();
 }
 
 async fn broker_identity_checks(

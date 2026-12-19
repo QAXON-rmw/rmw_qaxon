@@ -20,7 +20,7 @@ jobs:
       - name: Install OpenSSL development headers
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libssl-dev pkg-config
+          sudo apt-get install -y --no-install-recommends libssl-dev openssl pkg-config
 
       - name: Cache cargo registry and build
         uses: actions/cache@v4

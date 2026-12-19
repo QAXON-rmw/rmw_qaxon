@@ -221,7 +221,10 @@ The script checks:
 - denied endpoint creation for unauthorized topics and graph filtering that
   hides unauthorized endpoints;
 - tampered `permissions.xml`, missing `permissions.p7s`, `QAXON_TLS_CA_FILE`
-  without cert/key, and malformed `QAXON_TLS_PINNED_SHA256` all fail closed.
+  without cert/key, and malformed `QAXON_TLS_PINNED_SHA256` all fail closed;
+- encrypted creator/slot SHM metadata and per-enclave key discovery are covered
+  by `security_env`/Rust unit tests, and hot reload/CRL/OCSP/HELLO by
+  `security_tls`.
 
 For an explicit-certificate deployment without a keystore, set the same
 variables on every host and enclave process:
@@ -237,14 +240,45 @@ export QAXON_TLS_SERVER_NAME=qaxon
 
 A mismatched CA, wrong server name, expired certificate, missing client
 certificate, or mismatched pin must fail the QUIC/TCP connection and emit a
-`peer_rejected` audit event when `QAXON_AUDIT_LOG` is set. The Rust
-`security_tls` integration test exercises these handshakes in-process; the
-single-host script does not exercise cross-host broker connections because
-same-host traffic uses SHM. For a privileged two-host check, run the talker and
-listener in isolated network/mount/IPC namespaces with the same keystore or
-explicit TLS files mounted into both, set `QAXON_TLS_SERVER_NAME` identically,
-and confirm the broker log shows a successful authenticated peer connection and
-remote sample delivery.
+`peer_rejected` audit event when `QAXON_AUDIT_LOG` is set. Add revocation and
+rotation settings as needed:
+
+```bash
+# PEM bundle or DER CRL covering every non-root certificate in the peer chain
+export QAXON_TLS_CRL_FILE=/path/to/crl.pem
+# Server-side DER OCSP staple for this host's leaf certificate
+export QAXON_TLS_OCSP_RESPONSE_FILE=/path/to/this-host.ocsp.der
+# Client-side requirement that servers staple a valid OCSP response
+export QAXON_TLS_REQUIRE_OCSP=1
+```
+
+CRL/OCSP failures, a missing required OCSP staple, or unsigned discovery HELLOs
+in an mTLS deployment must reject/ignore the peer and emit audit events. TLS
+listener files are content-fingerprinted and reloaded by `qaxon_daemon` and
+`qaxon_broker`; malformed/removed reloads fail closed for new handshakes.
+Keystore permissions/certificates reload similarly
+(`QAXON_SECURITY_RELOAD_MS`, default 250 ms) and malformed/tampered updates make
+active policies deny until restored.
+
+The Rust `security_tls` integration test exercises these handshakes in-process;
+the single-host script does not exercise cross-host broker connections because
+same-host traffic uses SHM. For a privileged two-host check in isolated
+network/mount/IPC namespaces, run:
+
+```bash
+source /opt/ros/${ROS_DISTRO}/setup.bash
+source install/setup.bash
+QAXON_TWO_HOST_FUNCTIONAL=1 .github/scripts/functional_test.sh
+./.github/scripts/two_host_security_test.sh
+```
+
+The first creates two namespaces joined by a veth pair and validates cross-host
+broker relay plus QoS filtering. The second generates a per-host CA, signed
+certificates, CRL, and stapled OCSP responses, validates cross-host mTLS broker
+relay with `QAXON_TLS_REQUIRE_OCSP=1`, and checks that an unsigned discovery
+HELLO is rejected and audited. Both require `unshare`/`nsenter`/`ip` and
+`CAP_SYS_ADMIN` (for example `docker run --privileged` with the workspace
+mounted and built).
 
 ## 6. End-to-end QKD test
 

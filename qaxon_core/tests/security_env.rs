@@ -6,11 +6,11 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
-use qaxon_core::local::{remove_ring_storage, LocalPubSub};
+use qaxon_core::local::{remove_ring_storage, LocalPubSub, RingBuffer};
 use qaxon_core::qos::QosProfile;
-use qaxon_core::security_config::{audit_event, load_shm_key};
+use qaxon_core::security_config::{audit_event, load_shm_key, load_shm_key_for_id};
 use qaxon_core::session::Session;
-use qaxon_core::types::{fxhash, AclDirection};
+use qaxon_core::types::{fxhash, AclDirection, SourceQos};
 
 fn temp_path(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -114,6 +114,82 @@ fn shm_encryption_opt_out_key_hardening_and_audit_log() {
     assert!(log.contains("permission_denied"), "audit log: {log}");
     assert!(log.contains(&denied_topic), "audit log: {log}");
     std::env::remove_var("QAXON_AUDIT_LOG");
+
+    // 4. Keystore deployments derive a distinct SHM key per enclave and
+    // rediscover the right key when attaching without any plaintext creator
+    // enclave in the ring header.
+    let keystore = root.join("keystore");
+    for (enclave, seed) in [("talker", [0x11u8; 32]), ("listener", [0x22u8; 32])] {
+        let dir = keystore.join("enclaves").join(enclave);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("key.pem"), seed).unwrap();
+    }
+    std::env::set_var("ROS_SECURITY_KEYSTORE", &keystore);
+    let talker_key_path = keystore.join("enclaves/talker/key.pem");
+    std::fs::set_permissions(&talker_key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::env::set_var("QAXON_STRICT_KEY_PERMISSIONS", "1");
+    let talker_key = load_shm_key(Some("/talker")).unwrap().unwrap();
+    std::fs::set_permissions(&talker_key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(
+        load_shm_key(Some("/talker")).is_err(),
+        "strict key permissions must reject group/world-readable private keys"
+    );
+    std::fs::set_permissions(&talker_key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::env::remove_var("QAXON_STRICT_KEY_PERMISSIONS");
+    let listener_key = load_shm_key(Some("/listener")).unwrap().unwrap();
+    assert_ne!(talker_key.key, listener_key.key);
+    assert_ne!(talker_key.key_id, listener_key.key_id);
+    let discovered = load_shm_key_for_id(&talker_key.key_id).unwrap().unwrap();
+    assert_eq!(discovered.key, talker_key.key);
+    assert!(load_shm_key_for_id(&listener_key.key_id).unwrap().is_some());
+    let mut missing_id = talker_key.key_id;
+    missing_id[0] ^= 0xff;
+    assert!(load_shm_key_for_id(&missing_id).unwrap().is_none());
+
+    let ring_name = format!("qaxon_env_ks_ring_{}", std::process::id());
+    remove_ring_storage(&ring_name);
+    let source_qos = SourceQos {
+        tag: qaxon_core::types::SOURCE_QOS_VALID | 1,
+        deadline_ns: 42,
+        lifespan_ns: 43,
+        lease_ns: 44,
+    };
+    let source_gid = [0x5Au8; 16];
+    {
+        let ring = RingBuffer::create_with_creator(
+            &ring_name,
+            4,
+            64,
+            false,
+            Some(("/talker", AclDirection::Publish)),
+        )
+        .unwrap();
+        assert_eq!(ring.creator_enclave(), "/talker");
+        assert_eq!(ring.creator_direction(), Some(AclDirection::Publish));
+        let header = unsafe { &*ring.header_ptr() };
+        assert_eq!(header.encryption_key_id, talker_key.key_id);
+        assert!(!header
+            .creator_cipher
+            .windows(b"/talker".len())
+            .any(|window| window == b"/talker"));
+        assert_eq!(
+            ring.write_with_source_and_gid(b"keystore-secret", Some(source_qos), Some(source_gid))
+                .unwrap(),
+            0
+        );
+    }
+    {
+        let attached = LocalPubSub::open_existing(&ring_name, false).unwrap();
+        assert_eq!(attached.creator_enclave(), "/talker");
+        assert_eq!(attached.creator_direction(), Some(AclDirection::Publish));
+        assert_eq!(attached.source_qos_at(0), Some(source_qos));
+        assert_eq!(attached.source_gid_at(0), Some(source_gid));
+        let mut out = [0u8; 64];
+        let n = attached.receive(0, &mut out).unwrap();
+        assert_eq!(&out[..n], b"keystore-secret");
+    }
+    remove_ring_storage(&ring_name);
+    std::env::remove_var("ROS_SECURITY_KEYSTORE");
 
     let _ = std::fs::remove_dir_all(&root);
 }

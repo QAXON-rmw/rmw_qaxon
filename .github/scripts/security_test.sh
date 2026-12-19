@@ -271,4 +271,43 @@ if QAXON_TLS_PINNED_SHA256="not-a-pin" \
 fi
 echo "  [ok] tampered keystore and malformed mTLS configuration fail closed"
 
+# 4) Runtime permission reload: an already-running publisher is denied after
+# its signed permissions are regenerated without the topic, and the denial is
+# audited without restarting the process.
+reset_state
+hot_keystore="$log_dir/hot_keystore"
+cp -a "$keystore" "$hot_keystore"
+hot_audit="$log_dir/audit_hot_reload.log"
+hot_pub_log="$log_dir/hot_pub.log"
+ROS_SECURITY_KEYSTORE="$hot_keystore" ROS_SECURITY_ENCLAVE_OVERRIDE=/restricted \
+  QAXON_AUDIT_LOG="$hot_audit" timeout 20 \
+  python3 "$helper" pub --topic /qaxon_security/secret --count 180 --rate 10 \
+  --timeout 18 >"$hot_pub_log" 2>&1 &
+hot_pub_pid=$!
+pids+=("$hot_pub_pid")
+wait_for_log "$hot_pub_log" "PUB 0" 10 ||
+  fail "hot-reload publisher did not start: $(cat "$hot_pub_log")"
+
+revoked_policy="$log_dir/policy_revoked.xml"
+sed 's#<topic>/qaxon_security/secret</topic>#<topic>/qaxon_security/revoked</topic>#' \
+  "$policy_file" >"$revoked_policy"
+ros2 security create_permission "$hot_keystore" /restricted "$revoked_policy" \
+  >"$log_dir/create_permission_revoked.log" 2>&1 ||
+  fail "could not regenerate revoked permissions"
+waited=0
+while ! grep -q "permission_denied.*qaxon_security/secret" "$hot_audit" 2>/dev/null; do
+  sleep 0.1
+  waited=$((waited + 1))
+  if ((waited >= 50)); then
+    echo "== hot reload publisher log ==" >&2
+    tail -n 30 "$hot_pub_log" >&2 || true
+    echo "== hot reload audit log ==" >&2
+    cat "$hot_audit" >&2 || true
+    fail "runtime permission reload did not deny the running publisher"
+  fi
+done
+kill -9 "$hot_pub_pid" 2>/dev/null || true
+wait "$hot_pub_pid" 2>/dev/null || true
+echo "  [ok] runtime permission hot reload denies active endpoints"
+
 echo "== all rmw_qaxon security tests passed =="

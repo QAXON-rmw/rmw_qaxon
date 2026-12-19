@@ -24,13 +24,21 @@ AES-256-GCM with a per-user or per-enclave key. See
   certificate fingerprints. SROS2 enclave certificates and signed governance and
   permissions bind the identity to an authorization policy.
 - Certificate-authenticated deployments verify daemon identity against the
-  certificate fingerprint in broker handshakes and replay-protected graph sync.
+  certificate fingerprint in broker handshakes, replay-protected graph sync, and
+  signed UDP discovery HELLOs. Configured CRLs and server-stapled OCSP responses
+  are validated during TLS handshakes, and listener TLS material can reload when
+  files change.
 - With a standard SROS2 keystore, governance and permissions XML signatures are
   cryptographically verified against the keystore permissions CA and enforced
   at endpoint creation, graph queries, broker relay planning, service routing,
-  and local SHM ring attach.
-- Local SHM payload slots are authenticated-encrypted by default
-  (`QAXON_SHM_ENCRYPTION=1`); ring headers and metadata remain plaintext.
+  and local SHM ring attach. Permission files and certificates can hot-reload
+  with fail-closed behavior on malformed/tampered updates. DDS `<partitions>`
+  criteria are enforced against QAXON's default partition `""`; unsupported
+  `<data_tags>` are rejected fail-closed.
+- Local SHM payload slots, creator enclave/direction metadata, and per-slot
+  timestamps/source QoS/GIDs are authenticated-encrypted by default
+  (`QAXON_SHM_ENCRYPTION=1`); structural ring header fields and ring/topic names
+  remain plaintext.
 - QKD mode imports a 256-bit KME key into TLS 1.3 as an external PSK and proves
   possession through the TLS binder.
 - Both modes restrict ROS 1-RTT traffic to ChaCha20-Poly1305 or AES-256-GCM.
@@ -46,14 +54,22 @@ AES-256-GCM with a per-user or per-enclave key. See
   self-signed certificate is accepted without a trust root or pinned peer
   identity; without `QAXON_TLS_*` or a keystore, active man-in-the-middle
   protection is not provided. A startup warning identifies this mode.
-- **UDP discovery announcements are unauthenticated.** Broker and graph-sync
-  connections authenticate their peers, but HELLO metadata can be spoofed.
-- **Certificate revocation is not checked.** CRL/OCSP and runtime CA rotation are
-  not implemented; update configured trust material and restart peers.
+- **Zero-config classic discovery remains unauthenticated.** When TLS
+  credentials are configured, discovery HELLOs are signed and verified; without
+  TLS material, classic HELLO metadata can be spoofed and must be treated as a
+  discovery hint. QKD bootstrap HELLOs before the session PSK exists are hints
+  authenticated later by the QUIC PSK handshake.
+- **Revocation and rotation are local, poll-based, and do not tear down existing
+  connections.** CRL/OCSP are enforced from configured local files and stapled
+  responses without online fetching or delta CRLs. Malformed reloads fail closed
+  for new handshakes; existing peers stay connected until reconnect.
 - **Same-UID SHM isolation is not a cryptographic enclave boundary.** Keystore
-  key files are readable by processes running as the same Unix user. Enclave
-  ring checks are enforced by QAXON software policy; use separate Unix users or
-  OS sandboxes for hard isolation. SHM headers/metadata are plaintext.
+  key files are readable by processes running as the same Unix user, and those
+  processes can map rings or override the enclave selector. Metadata encryption
+  and per-enclave keys prevent plaintext disclosure and cross-key mixing, and
+  ownership/mode checks warn or enforce with `QAXON_STRICT_KEY_PERMISSIONS=1`,
+  but mutually hostile same-UID processes require separate Unix accounts or OS
+  sandboxes. Structural ring headers and ring/topic names remain plaintext.
 - **A QKD simulator is not physical QKD.** QuKayDee validates the ETSI API and
   key-lifecycle integration, not a quantum optical channel.
 - **Bundled beta SAE credentials are not production identity provisioning.**
@@ -68,9 +84,11 @@ AES-256-GCM with a per-user or per-enclave key. See
   session. TLS certificates are not exchanged in PSK-only QKD handshakes; QKD
   authentication relies on the PSK while keystore policies and SHM keys still
   apply locally.
-- **SROS2 coverage has limits.** Standard topics, services, and ROS action
-  topics are enforced; DDS partitions and policy extensions outside the parsed
-  governance/permissions fields are not, and permissions are not hot-reloaded.
+- **SROS2 coverage has limits.** Standard topics, services, action topics, and
+  partition criteria are enforced; `<data_tags>` and unsupported metadata-only
+  policy elements are rejected fail-closed because ROS/QAXON endpoints do not
+  expose DDS data tags. Full DDS governance protection-kind semantics beyond the
+  parsed authenticated-join/domain rules are not implemented.
 
 ## Recommended scientific wording
 
@@ -78,8 +96,9 @@ Describe classic mode as providing **hybrid post-quantum key establishment and
 encrypted transport against passive capture, under the security assumptions of
 ML-KEM-768**. When mutual TLS or pinned identities are configured, describe it
 as **mutually authenticated hybrid post-quantum key establishment with
-certificate/identity verification**; state the trust anchor, pin, and
-revocation limitations explicitly.
+certificate/identity verification**; state the trust anchor, pin, CRL/OCSP
+configuration, and the fact that authentication signatures themselves remain
+classical unless a post-quantum signature scheme is added.
 
 Describe QKD mode as an **ETSI GS QKD 014 integration that imports KME-derived
 key material into TLS 1.3 external-PSK key establishment**. State whether the
