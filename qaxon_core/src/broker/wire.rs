@@ -3,7 +3,120 @@
 //! Layout: `domain_id: u32 | topic_hash: u64 | len: u32 | data`. `data` is the
 //! compressed payload; encryption is layered in Phase 4.
 
-use crate::types::TopicHash;
+use crate::types::{SourceQos, TopicHash, SOURCE_QOS_VALID};
+
+/// Magic prefix for the optional source metadata header prepended to
+/// cross-host topic payloads. It survives compression/encryption because it is
+/// part of the opaque broker payload and is stripped only after decompression.
+const SOURCE_QOS_MAGIC: &[u8; 8] = b"QXQOS001";
+const SOURCE_QOS_VERSION: u8 = 2;
+const SOURCE_META_FLAG_GID: u8 = 0x01;
+/// Minimum header length: magic (8) + version (1) + tag (1) + flags (1) +
+/// reserved (3) + three u64 durations.
+pub const SOURCE_QOS_HEADER_LEN: usize = 38;
+/// Maximum header length including the optional 16-byte publisher GID.
+pub const SOURCE_META_MAX_HEADER_LEN: usize = SOURCE_QOS_HEADER_LEN + 16;
+
+/// Wrap an outbound payload with its offered-QoS and optional publisher-GID
+/// metadata when either is present.
+pub fn wrap_source_meta(
+    data: &[u8],
+    source_qos: Option<SourceQos>,
+    source_gid: Option<[u8; 16]>,
+) -> std::borrow::Cow<'_, [u8]> {
+    use std::borrow::Cow;
+    let source_gid = source_gid.filter(|gid| *gid != [0u8; 16]);
+    let Some(qos) = source_qos else {
+        if source_gid.is_none() {
+            return Cow::Borrowed(data);
+        }
+        let gid = source_gid.unwrap();
+        let mut out = Vec::with_capacity(SOURCE_QOS_HEADER_LEN + 16 + data.len());
+        write_meta_header(&mut out, SourceQos::default(), Some(gid));
+        out.extend_from_slice(data);
+        return Cow::Owned(out);
+    };
+    let mut out = Vec::with_capacity(
+        SOURCE_QOS_HEADER_LEN + if source_gid.is_some() { 16 } else { 0 } + data.len(),
+    );
+    write_meta_header(&mut out, qos, source_gid);
+    out.extend_from_slice(data);
+    Cow::Owned(out)
+}
+
+fn write_meta_header(out: &mut Vec<u8>, qos: SourceQos, gid: Option<[u8; 16]>) {
+    out.extend_from_slice(SOURCE_QOS_MAGIC);
+    out.push(SOURCE_QOS_VERSION);
+    out.push(qos.tag);
+    out.push(if gid.is_some() {
+        SOURCE_META_FLAG_GID
+    } else {
+        0
+    });
+    out.extend_from_slice(&[0u8; 3]);
+    out.extend_from_slice(&qos.deadline_ns.to_be_bytes());
+    out.extend_from_slice(&qos.lifespan_ns.to_be_bytes());
+    out.extend_from_slice(&qos.lease_ns.to_be_bytes());
+    if let Some(gid) = gid {
+        out.extend_from_slice(&gid);
+    }
+}
+
+/// Wrap an outbound payload with only its offered-QoS metadata.
+pub fn wrap_source_qos(data: &[u8], source_qos: Option<SourceQos>) -> std::borrow::Cow<'_, [u8]> {
+    wrap_source_meta(data, source_qos, None)
+}
+
+/// Split an optional source metadata header from a decoded payload.
+pub fn split_source_meta(data: &[u8]) -> (Option<SourceQos>, Option<[u8; 16]>, &[u8]) {
+    if data.len() < SOURCE_QOS_HEADER_LEN
+        || &data[..8] != SOURCE_QOS_MAGIC
+        || data[8] != SOURCE_QOS_VERSION
+        || data[11..14] != [0u8; 3]
+    {
+        return (None, None, data);
+    }
+    let flags = data[10];
+    if flags & !SOURCE_META_FLAG_GID != 0 {
+        return (None, None, data);
+    }
+    let header_len = if flags & SOURCE_META_FLAG_GID != 0 {
+        if data.len() < SOURCE_META_MAX_HEADER_LEN {
+            return (None, None, data);
+        }
+        SOURCE_META_MAX_HEADER_LEN
+    } else {
+        SOURCE_QOS_HEADER_LEN
+    };
+    let tag = data[9];
+    let qos = if (tag & SOURCE_QOS_VALID) != 0 {
+        Some(SourceQos {
+            tag,
+            deadline_ns: u64::from_be_bytes(data[14..22].try_into().unwrap()),
+            lifespan_ns: u64::from_be_bytes(data[22..30].try_into().unwrap()),
+            lease_ns: u64::from_be_bytes(data[30..38].try_into().unwrap()),
+        })
+    } else {
+        None
+    };
+    let gid = if flags & SOURCE_META_FLAG_GID != 0 {
+        let mut value = [0u8; 16];
+        value.copy_from_slice(&data[SOURCE_QOS_HEADER_LEN..SOURCE_META_MAX_HEADER_LEN]);
+        Some(value)
+    } else {
+        None
+    };
+    if qos.is_none() && gid.is_none() {
+        return (None, None, data);
+    }
+    (qos, gid, &data[header_len..])
+}
+
+/// Split an optional source-QoS header from a decoded payload.
+pub fn split_source_qos(data: &[u8]) -> (Option<SourceQos>, &[u8]) {
+    let (qos, _gid, payload) = split_source_meta(data);
+    (qos, payload)
+}
 
 /// Upper bound for the framed payload, shared with the QUIC wire cap so the
 /// two cannot drift apart.
@@ -345,5 +458,39 @@ mod tests {
     fn raw_wire_payload_materializes_with_zero_tag() {
         let payload = WirePayload::Raw(b"abc");
         assert_eq!(payload.into_tagged(), vec![0, b'a', b'b', b'c']);
+    }
+
+    #[test]
+    fn source_qos_header_round_trips_and_leaves_plain_payloads_alone() {
+        let qos = SourceQos {
+            tag: SOURCE_QOS_VALID | crate::types::SOURCE_QOS_RELIABLE,
+            deadline_ns: 123,
+            lifespan_ns: u64::MAX,
+            lease_ns: 456,
+        };
+        let wrapped = wrap_source_qos(b"payload", Some(qos));
+        assert_eq!(wrapped.len(), SOURCE_QOS_HEADER_LEN + 7);
+        let (decoded, payload) = split_source_qos(&wrapped);
+        assert_eq!(decoded, Some(qos));
+        assert_eq!(payload, b"payload");
+
+        let plain = b"not wrapped";
+        let (decoded, payload) = split_source_qos(plain);
+        assert_eq!(decoded, None);
+        assert_eq!(payload, plain);
+        assert_eq!(wrap_source_qos(plain, None).as_ref(), plain);
+
+        let gid = [7u8; 16];
+        let wrapped = wrap_source_meta(b"payload", Some(qos), Some(gid));
+        assert_eq!(wrapped.len(), SOURCE_META_MAX_HEADER_LEN + 7);
+        let (decoded_qos, decoded_gid, payload) = split_source_meta(&wrapped);
+        assert_eq!(decoded_qos, Some(qos));
+        assert_eq!(decoded_gid, Some(gid));
+        assert_eq!(payload, b"payload");
+        let wrapped_gid_only = wrap_source_meta(b"x", None, Some(gid));
+        let (decoded_qos, decoded_gid, payload) = split_source_meta(&wrapped_gid_only);
+        assert_eq!(decoded_qos, None);
+        assert_eq!(decoded_gid, Some(gid));
+        assert_eq!(payload, b"x");
     }
 }

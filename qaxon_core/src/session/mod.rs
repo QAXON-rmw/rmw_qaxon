@@ -987,6 +987,9 @@ pub struct Session {
     /// `rmw_destroy_node` clear the graph entry once the last node is gone
     /// instead of leaving a ghost node until the process exits.
     live_node_names: Mutex<Vec<(String, String)>>,
+    /// Monotonic endpoint sequence used to derive distinct GIDs for multiple
+    /// publishers/subscriptions of the same topic in one session.
+    next_endpoint_gid: AtomicU64,
     /// Known node-to-address mapping.
     known_addrs: Arc<RwLock<HashMap<NodeId, SocketAddr>>>,
     /// Topics advertised to peers via discovery.
@@ -1070,6 +1073,14 @@ pub struct Session {
 }
 
 impl Session {
+    /// Allocate a distinct 16-byte GID for a local endpoint.
+    pub(crate) fn next_endpoint_gid(&self, prefix: &str, topic_hash: TopicHash) -> [u8; 16] {
+        let seq = self
+            .next_endpoint_gid
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::types::make_gid_with_seq(prefix, self.node_id, topic_hash, seq)
+    }
+
     /// Create a local-only session.
     ///
     /// # Arguments
@@ -1105,6 +1116,7 @@ impl Session {
             graph_cache: GraphCache::new(&node_name),
             node_name_shared,
             live_node_names: Mutex::new(Vec::new()),
+            next_endpoint_gid: AtomicU64::new(1),
             known_addrs: Arc::new(RwLock::new(HashMap::new())),
             published_topics: Arc::new(RwLock::new(Vec::new())),
             subscribed_topics: Arc::new(RwLock::new(Vec::new())),
@@ -3180,6 +3192,74 @@ mod tests {
         session.add_acl(AclDirection::Publish, "other_topic", true);
         let result = session.send_request(0x60, b"test");
         assert!(result.is_err(), "ACL should deny publish on request topic");
+    }
+
+    #[test]
+    fn test_service_endpoint_creation_enforces_both_acl_directions() {
+        let allowed_id: ServiceId = 0x5e5151a1;
+        let denied_id: ServiceId = 0x5e5151a2;
+        cleanup_topic_shm(service_request_topic(allowed_id));
+        cleanup_topic_shm(service_response_topic(allowed_id));
+        cleanup_topic_shm(service_request_topic(denied_id));
+        cleanup_topic_shm(service_response_topic(denied_id));
+        let session = Session::new(0x781, 0);
+        let qos = QosProfile::default_sensor();
+        session.add_acl(AclDirection::Subscribe, "/allowed_srv", true);
+        session.add_acl(AclDirection::Publish, "/allowed_srv", true);
+        assert!(
+            session
+                .create_named_service(allowed_id, "/allowed_srv", "t", &qos)
+                .is_ok(),
+            "matching subscribe+publish ACL must allow a service server"
+        );
+        assert!(
+            session
+                .create_named_client(allowed_id, "/allowed_srv", "t", &qos)
+                .is_ok(),
+            "matching publish+subscribe ACL must allow a service client"
+        );
+        assert!(
+            session
+                .create_named_service(denied_id, "/denied_srv", "t", &qos)
+                .is_err(),
+            "service server creation must be denied without matching ACLs"
+        );
+        assert!(
+            session
+                .create_named_client(denied_id, "/denied_srv", "t", &qos)
+                .is_err(),
+            "service client creation must be denied without matching ACLs"
+        );
+    }
+
+    #[test]
+    fn test_service_receive_and_response_acl_enforced() {
+        let sid: ServiceId = 0x5e5151a3;
+        cleanup_topic_shm(service_request_topic(sid));
+        cleanup_topic_shm(service_response_topic(sid));
+        let session = Session::new(0x782, 0);
+        let qos = QosProfile::default_sensor();
+        session
+            .create_named_service(sid, "/guarded_srv", "t", &qos)
+            .unwrap();
+        session
+            .create_named_client(sid, "/guarded_srv", "t", &qos)
+            .unwrap();
+        session.add_acl(AclDirection::Subscribe, "/other_srv", true);
+        session.add_acl(AclDirection::Publish, "/other_srv", true);
+        let mut out = [0u8; 16];
+        assert!(
+            session.take_request(sid, 0, &mut out).is_err(),
+            "service request take must respect the subscribe ACL"
+        );
+        assert!(
+            session.take_response(sid, 0, &mut out).is_err(),
+            "service response take must respect the subscribe ACL"
+        );
+        assert!(
+            session.send_response(sid, b"x").is_err(),
+            "service response publish must respect the publish ACL"
+        );
     }
 
     #[test]

@@ -17,10 +17,14 @@ out of this repository.
   and shutdown of `qaxon_broker`; it uses private SHM names and a private daemon
   multicast port so it does not depend on a clean host.
 - The ROS 2 functional script covers pub/sub, an AddTwoInts service call, and
-  graph introspection through `rmw_qaxon`. With
-  `QAXON_TWO_HOST_FUNCTIONAL=1` it also runs an isolated two-host pass through
-  `qaxon_broker`; that pass needs `unshare`/`nsenter` and fails closed when the
-  namespaces cannot be created.
+  graph introspection through `rmw_qaxon`. The stress script covers
+  publisher/subscriber, service, and action kill+respawn, daemon SIGKILL
+  recovery, graceful ghost-node removal, overflow topic registration, large
+  multi-slot payloads, parameters, and same-host QoS incompatibility filtering.
+  With `QAXON_TWO_HOST_FUNCTIONAL=1` the functional script also runs an
+  isolated two-host pass through `qaxon_broker`, including cross-host QoS
+  incompatibility filtering; that pass needs `unshare`/`nsenter`/`ip` and fails
+  closed when the namespaces cannot be created.
 - The QKD QUIC integration test exercises the external-PSK handshake and
   rejects missing or mismatched key material.
 - The broker link suite includes a real 1 MiB striped-QUIC reassembly test,
@@ -39,7 +43,15 @@ out of this repository.
   network and empty `QAXON_DAEMON_PEERS`: each daemon logs the other's
   `_qaxon._udp.local.` address and completes the HELLO exchange.
 - The Jazzy image builds with the dynamic-message take and serialization
-  support paths. Humble does not expose those RMW APIs.
+  support paths. Humble does not expose those RMW APIs. C and C++
+  introspection content filters filter scalar top-level fields on typed take
+  paths, and the implementation also applies them to serialized and dynamic
+  take paths; array/nested fields and expression parameters remain unsupported.
+- Unique per-endpoint GIDs are checked in Rust graph/SHM/broker/direct tests
+  and live `rmw_take_with_info` metadata: two publishers on one topic report
+  distinct non-zero 128-bit GIDs. The two-host pass is validated in a
+  privileged Docker container with `unshare`/`nsenter`/`ip`; fail-closed
+  behavior is checked on hosts without namespace privileges.
 - The separate QUIC bulk link is exercised by the 1 MiB Wi-Fi cell on all
   five QAXON transports: **20/20 at ~459 ms**, versus 0-10% and multi-second
   stalls before. The 30 Hz camera and daemon-restart checks keep high-rate
@@ -141,6 +153,7 @@ source /opt/ros/humble/setup.bash
 colcon build --packages-select rmw_qaxon
 source install/setup.bash
 .github/scripts/functional_test.sh
+.github/scripts/stress_test.sh
 ```
 
 Add the isolated cross-host broker pass:

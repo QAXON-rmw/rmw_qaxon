@@ -43,6 +43,13 @@ rmw_ret_t rmw_init(const rmw_init_options_t *options, rmw_context_t *context) {
     RMW_SET_ERROR_MSG("qaxon_session_create failed");
     return RMW_RET_ERROR;
   }
+  const char *enclave =
+      (options->enclave && options->enclave[0] != '\0') ? options->enclave : "/";
+  if (qaxon_session_set_enclave((uint64_t)sid, enclave) != 0) {
+    qaxon_session_destroy((uint64_t)sid);
+    RMW_SET_ERROR_MSG("qaxon_session_set_enclave failed");
+    return RMW_RET_ERROR;
+  }
 
   qaxon_context_impl_t *impl =
       (qaxon_context_impl_t *)malloc(sizeof(qaxon_context_impl_t));

@@ -220,7 +220,11 @@ at the newest sample to avoid echoing remote samples after a restart. Each
 inbound frame is written into the same-named ring and marked so the outbound
 reader does not forward it back to the originating host. Outbound frames use a
 persistent QUIC stream per `(domain, topic)`, with small best-effort samples
-sent as unreliable QUIC datagrams; `GATEWAY_VERSION` is 5. Large best-effort
+sent as unreliable QUIC datagrams; `GATEWAY_VERSION` is 6. Cross-host payloads
+may carry a compact `QXQOS001` v2 metadata header with the original publisher's
+offered QoS and endpoint GID; the receiver strips it after decompression and
+stores both in the destination ring slot so QoS filtering and publisher GIDs
+survive the broker hop and direct sessions. Large best-effort
 frames are distributed across four persistent stripes by default so a lost
 packet on one stream cannot head-of-line block the rest; low-rate frames may
 instead use the separate bulk link. Reliable topics always use one ordered
@@ -442,9 +446,10 @@ with type-bounded allocation
 ([`session/service.rs`](../../qaxon_core/src/session/service.rs)). Actions build on
 services and topics and need no separate transport.
 
-Known limitation: endpoints created by several nodes in one process are
-attributed to the most recently created node, so `ros2 topic info -v` can
-misattribute endpoints of component containers.
+Nodes in one context share a discovery slot: the local graph reports every live
+node and each endpoint keeps the node that created it (including services and
+clients), while a remote peer syncing a process with no endpoints can only see
+the session's latest node identity.
 
 QAXON implements the statically typed RMW paths exercised by its supported ROS 2
 distributions. On Jazzy and newer it also provides dynamic-message takes and
@@ -597,10 +602,13 @@ wait set.
 - A service request is relayed to exactly one remote host, the lowest matching
   daemon id. Multiple remote servers for the same service are not load-balanced
   or broadcast.
-- Gateway relay interest is decided per remote host and topic. Once a host is
-  attached, every local subscription to that topic reads the same SHM ring, so
-  an incompatible subscription on that host can still observe samples when
-  another subscription on the same host is compatible.
+- Gateway relay interest is decided per remote host and topic. Every local
+  subscription on that host reads the same SHM ring; incompatible subscriptions
+  are filtered per session using the source QoS metadata stored in each ring
+  slot and carried across the wire. Several subscriptions with different QoS on
+  the same topic in one session share one per-topic QoS cache, so that
+  same-session multi-QoS corner case can still observe samples from the other
+  subscription's offered QoS.
 - The broker reaps its outbound link and queued samples when the daemon removes
   a peer host record, and prunes closed inbound-only links on each reconnect
   tick. A link with an in-flight retry worker is kept until the registry says
@@ -623,18 +631,22 @@ wait set.
   Jazzy and newer; Humble has no such RMW API. On-new message/request/response
   and QoS event callbacks are supported. Typed publisher and subscription
   loans are supported through message introspection.
-- Content filters run on the deserialized message only for C-introspection
-  type supports. C++ type supports may accept the filter API but ignore the
-  expression; the serialized-take paths do not apply filters.
-- Publisher GIDs are derived from node and topic, not from the individual
-  publisher endpoint. Remote samples in a subscriber-only process report an
-  all-zero publisher GID.
-- `rmw_get_node_names_with_enclaves` reports `/` for every node because the
-  graph does not carry enclave information.
+- Content filters support scalar top-level fields using either C or C++
+  introspection type supports and apply to typed, serialized, and dynamic take
+  paths. Array/sequence fields, nested message traversal, and expression
+  parameters (`%0` placeholders) are not evaluated; a message type with no
+  introspection handle still accepts the filter API without filtering.
+- Publisher and subscription GIDs are unique per endpoint and carried in SHM
+  slot metadata and cross-host/direct payload metadata. Legacy pre-v6 peers can
+  still deliver untagged samples with fallback topic-scoped GIDs or zero GID.
+- Enclave identity from `rmw_init_options_t` is carried through local discovery
+  and peer graph sync and returned by `rmw_get_node_names_with_enclaves`; it is
+  informational only and is not enforced as an authorization boundary.
 - Two service servers with the same name in one session share the request
   ring, so both can observe and execute the same request.
-- Endpoints created by several nodes in one process are attributed to the most
-  recently created node in graph introspection.
+- A process with several nodes uses one discovery slot. Local graph queries
+  report all live nodes and endpoint ownership; a remote peer syncing a node
+  with no endpoints only sees the session's latest node identity.
 
 ## Where the tests are
 
@@ -689,11 +701,19 @@ trip, and graph introspection. It is shared by every per-distro CI workflow in
 [`.github/workflows/`](../../.github/workflows) and can be run locally after
 sourcing the workspace.
 
+[`.github/scripts/stress_test.sh`](../../.github/scripts/stress_test.sh)
+covers the longer-running ROS 2 scenarios: publisher/subscriber, service, and
+action kill+respawn; daemon SIGKILL recovery; graceful ghost-node removal;
+overflow topic registration; large multi-slot payloads; parameters; and QoS
+incompatibility filtering. Per-distro CI workflows run it after the functional
+script.
+
 Setting `QAXON_TWO_HOST_FUNCTIONAL=1` adds a cross-host pass that creates two
 isolated IPC/mount/network namespaces joined by a veth pair, runs a daemon, its
-broker, and a node in each, and asserts that a sample crosses the broker. It
-requires `unshare`/`nsenter` and `CAP_SYS_ADMIN` (or equivalent) and fails
-closed when the namespaces cannot be created. It is not enabled in CI.
+broker, and a node in each, asserts that a sample crosses the broker, and checks
+that cross-host best-effort/reliable QoS metadata filtering works. It requires
+`unshare`/`nsenter`/`ip` (iproute2) and `CAP_SYS_ADMIN` (or equivalent) and
+fails closed when the namespaces cannot be created. It is not enabled in CI.
 
 CI runs `rust.yml` for the Rust core (unit, deterministic integration, QUIC,
 and broker suites), `docs.yml` for the `-D warnings` rustdoc build, and

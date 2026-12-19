@@ -86,6 +86,7 @@ rmw_service_t *rmw_create_service(
   }
 
   std::string type_name = get_service_type_name(type_support);
+  qaxon_session_set_node_name(sid, node->name, node->namespace_);
   if (qaxon_session_create_service_with_qos(
           sid, service_name, type_name.c_str(), reliability, durability,
           history_kind, depth, deadline.sec, deadline.nsec, lifespan.sec,
@@ -346,6 +347,7 @@ rmw_client_t *rmw_create_client(
     return NULL;
   }
   std::string type_name = get_service_type_name(type_support);
+  qaxon_session_set_node_name(sid, node->name, node->namespace_);
   if (qaxon_session_create_client_with_qos(
           sid, service_name, type_name.c_str(), reliability, durability,
           history_kind, depth, deadline.sec, deadline.nsec, lifespan.sec,

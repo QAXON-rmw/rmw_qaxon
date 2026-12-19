@@ -103,7 +103,7 @@ impl Session {
                 .unwrap()
                 .insert(topic_hash, pubsub.clone());
         }
-        let gid = make_gid("sub", self.node_id, topic_hash);
+        let gid = self.next_endpoint_gid("sub", topic_hash);
         self.graph_cache.register_subscription(
             topic_hash,
             topic_name,
@@ -179,7 +179,9 @@ impl Session {
         if !subscribed_topics.contains(&topic_hash) {
             subscribed_topics.push(topic_hash);
         }
-        self.register_subscribed_topic_with_daemon(topic_hash, topic_name, topic_type, qos);
+        self.register_subscribed_topic_with_daemon_gid(
+            topic_hash, topic_name, topic_type, qos, gid,
+        );
         self.topic_name_cache
             .write()
             .unwrap()

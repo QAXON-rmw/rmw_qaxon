@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::broker::outbound::RelayPolicy;
 use crate::local::LocalPubSub;
+use crate::types::SourceQos;
 
 /// Maximum samples a single [`TopicBridge::drain`] call will forward, bounding
 /// how long a re-entrant sink can stall the outbound task.
@@ -210,6 +211,26 @@ impl TopicBridge {
     /// reliable non-stream topic can apply pressure to its publisher instead
     /// of dropping the oldest queued sample.
     pub fn drain_admitted(&self, forward: &mut dyn FnMut(Vec<u8>) -> bool) -> usize {
+        self.drain_admitted_with_qos(&mut |data, _source_qos| forward(data))
+    }
+
+    /// Drain samples together with their offered-QoS tags.
+    pub fn drain_admitted_with_qos(
+        &self,
+        forward: &mut dyn FnMut(Vec<u8>, Option<SourceQos>) -> bool,
+    ) -> usize {
+        self.drain_admitted_with_meta(&mut |data, source_qos, _source_gid| {
+            forward(data, source_qos)
+        })
+    }
+
+    /// Drain samples together with their offered-QoS tags and originating
+    /// publisher GID. The broker uses this to carry source metadata across
+    /// hosts.
+    pub fn drain_admitted_with_meta(
+        &self,
+        forward: &mut dyn FnMut(Vec<u8>, Option<SourceQos>, Option<[u8; 16]>) -> bool,
+    ) -> usize {
         let mut forwarded = 0usize;
         for _ in 0..MAX_DRAIN_BATCH {
             let (payload, resolved_start, total, next_cursor) = {
@@ -248,8 +269,10 @@ impl TopicBridge {
                 };
                 let next = self.pubsub.next_seq_for_read(resolved, len);
                 if state.skip.should_forward(resolved) {
+                    let source_qos = self.pubsub.source_qos_at(resolved);
+                    let source_gid = self.pubsub.source_gid_at(resolved);
                     buf.truncate(len);
-                    (Some(buf), resolved, len, next)
+                    (Some((buf, source_qos, source_gid)), resolved, len, next)
                 } else {
                     // Injected samples are consumed immediately and never sent
                     // back out; advance both the cursor and ring watermark.
@@ -257,8 +280,8 @@ impl TopicBridge {
                     (None, resolved, len, next)
                 }
             };
-            if let Some(data) = payload {
-                if !forward(data) {
+            if let Some((data, source_qos, source_gid)) = payload {
+                if !forward(data, source_qos, source_gid) {
                     // Leave state.cursor and the ring watermark untouched so
                     // the sample is retried and the publisher sees backpressure.
                     return forwarded;
@@ -281,6 +304,23 @@ impl TopicBridge {
     /// and the mark so a concurrent `drain` cannot forward the sample before it
     /// is recorded as injected.
     pub fn inject(&self, data: &[u8]) -> Result<u64, &'static str> {
+        self.inject_with_meta(data, None, None)
+    }
+
+    pub fn inject_with_qos(
+        &self,
+        data: &[u8],
+        source_qos: Option<SourceQos>,
+    ) -> Result<u64, &'static str> {
+        self.inject_with_meta(data, source_qos, None)
+    }
+
+    pub fn inject_with_meta(
+        &self,
+        data: &[u8],
+        source_qos: Option<SourceQos>,
+        source_gid: Option<[u8; 16]>,
+    ) -> Result<u64, &'static str> {
         if self.policy.reliable
             && self.policy.pubsub
             && !(self.policy.stream && data.len() >= crate::session::stream_frame_bytes())
@@ -289,15 +329,34 @@ impl TopicBridge {
                 .pubsub
                 .wait_for_space(data.len(), crate::session::reliable_backpressure_timeout());
         }
-        self.inject_no_wait(data)
+        self.inject_no_wait_with_meta(data, source_qos, source_gid)
     }
 
     /// Inject without the pre-wait. Callers that can drop the bridge lock must
     /// use [`wait_for_ring_space`] first; waiting while holding the broker-wide
     /// bridge mutex stalls every other topic and direction.
     pub fn inject_no_wait(&self, data: &[u8]) -> Result<u64, &'static str> {
+        self.inject_no_wait_with_meta(data, None, None)
+    }
+
+    pub fn inject_no_wait_with_qos(
+        &self,
+        data: &[u8],
+        source_qos: Option<SourceQos>,
+    ) -> Result<u64, &'static str> {
+        self.inject_no_wait_with_meta(data, source_qos, None)
+    }
+
+    pub fn inject_no_wait_with_meta(
+        &self,
+        data: &[u8],
+        source_qos: Option<SourceQos>,
+        source_gid: Option<[u8; 16]>,
+    ) -> Result<u64, &'static str> {
         let mut state = self.state.lock().unwrap();
-        let seq = self.pubsub.publish_shared(data)?;
+        let seq = self
+            .pubsub
+            .publish_shared_with_source_and_gid(data, source_qos, source_gid)?;
         state.skip.mark(seq);
         Ok(seq)
     }
@@ -306,6 +365,23 @@ impl TopicBridge {
     /// fill directly. Pauses outbound draining until the returned guard is
     /// committed or dropped.
     pub fn begin_inject(&self, total_len: usize) -> Option<InjectWrite> {
+        self.begin_inject_with_meta(total_len, None, None)
+    }
+
+    pub fn begin_inject_with_qos(
+        &self,
+        total_len: usize,
+        source_qos: Option<SourceQos>,
+    ) -> Option<InjectWrite> {
+        self.begin_inject_with_meta(total_len, source_qos, None)
+    }
+
+    pub fn begin_inject_with_meta(
+        &self,
+        total_len: usize,
+        source_qos: Option<SourceQos>,
+        source_gid: Option<[u8; 16]>,
+    ) -> Option<InjectWrite> {
         if self.policy.reliable
             && self.policy.pubsub
             && !(self.policy.stream && total_len >= crate::session::stream_frame_bytes())
@@ -314,14 +390,34 @@ impl TopicBridge {
                 .pubsub
                 .wait_for_space(total_len, crate::session::reliable_backpressure_timeout());
         }
-        self.begin_inject_no_wait(total_len)
+        self.begin_inject_no_wait_with_meta(total_len, source_qos, source_gid)
     }
 
     /// Reserve an inbound span without the pre-wait; see [`Self::inject_no_wait`].
     pub fn begin_inject_no_wait(&self, total_len: usize) -> Option<InjectWrite> {
+        self.begin_inject_no_wait_with_meta(total_len, None, None)
+    }
+
+    pub fn begin_inject_no_wait_with_qos(
+        &self,
+        total_len: usize,
+        source_qos: Option<SourceQos>,
+    ) -> Option<InjectWrite> {
+        self.begin_inject_no_wait_with_meta(total_len, source_qos, None)
+    }
+
+    pub fn begin_inject_no_wait_with_meta(
+        &self,
+        total_len: usize,
+        source_qos: Option<SourceQos>,
+        source_gid: Option<[u8; 16]>,
+    ) -> Option<InjectWrite> {
         let mut state = self.state.lock().unwrap();
         state.pending += 1;
-        match self.pubsub.begin_write(total_len) {
+        match self
+            .pubsub
+            .begin_write_with_source_and_gid(total_len, source_qos, source_gid)
+        {
             Ok(write) => Some(InjectWrite {
                 write: Some(write),
                 state: Arc::clone(&self.state),
@@ -335,6 +431,11 @@ impl TopicBridge {
 }
 
 type Sink = Box<dyn Fn(u32, u64, &[u64], RelayPolicy, Vec<u8>) + Send + Sync>;
+type SinkQos = Box<
+    dyn Fn(u32, u64, &[u64], RelayPolicy, Vec<u8>, Option<SourceQos>, Option<[u8; 16]>)
+        + Send
+        + Sync,
+>;
 
 /// Admission check run before a local sample is removed from its ring and
 /// handed to the outbound queues. Returning false leaves the sample in the
@@ -372,12 +473,14 @@ struct PendingInbound {
     domain: u32,
     topic: u64,
     data: Vec<u8>,
+    source_qos: Option<SourceQos>,
+    source_gid: Option<[u8; 16]>,
     queued: Instant,
 }
 
 /// Owns all attached `TopicBridge`s and reconciles them against an interest set.
 pub struct RingBridge {
-    sink: Sink,
+    sink: SinkQos,
     admit: Admit,
     topics: HashMap<(u32, u64), TopicBridge>,
     /// Frames that arrived before their ring was attached. Retried on the next
@@ -391,10 +494,20 @@ const MAX_PUMP_BATCHES: usize = 16;
 
 impl RingBridge {
     pub fn new(sink: Sink) -> Self {
-        Self::with_admission(Box::new(|_, _, _, _, _| true), sink)
+        let sink_qos: SinkQos = Box::new(move |domain, topic, hosts, policy, data, _qos, _gid| {
+            sink(domain, topic, hosts, policy, data)
+        });
+        Self::with_qos_admission(Box::new(|_, _, _, _, _| true), sink_qos)
     }
 
     pub fn with_admission(admit: Admit, sink: Sink) -> Self {
+        let sink_qos: SinkQos = Box::new(move |domain, topic, hosts, policy, data, _qos, _gid| {
+            sink(domain, topic, hosts, policy, data)
+        });
+        Self::with_qos_admission(admit, sink_qos)
+    }
+
+    pub fn with_qos_admission(admit: Admit, sink: SinkQos) -> Self {
         Self {
             sink,
             admit,
@@ -551,8 +664,31 @@ impl RingBridge {
     /// Returns false when the topic is not attached or the ring write fails
     /// (for example when the payload is larger than the ring slot).
     pub fn inject(&self, domain_id: u32, topic_hash: u64, data: &[u8]) -> bool {
+        self.inject_with_meta(domain_id, topic_hash, data, None, None)
+    }
+
+    pub fn inject_with_qos(
+        &self,
+        domain_id: u32,
+        topic_hash: u64,
+        data: &[u8],
+        source_qos: Option<SourceQos>,
+    ) -> bool {
+        self.inject_with_meta(domain_id, topic_hash, data, source_qos, None)
+    }
+
+    pub fn inject_with_meta(
+        &self,
+        domain_id: u32,
+        topic_hash: u64,
+        data: &[u8],
+        source_qos: Option<SourceQos>,
+        source_gid: Option<[u8; 16]>,
+    ) -> bool {
         match self.topics.get(&(domain_id, topic_hash)) {
-            Some(bridge) => bridge.inject(data).is_ok(),
+            Some(bridge) => bridge
+                .inject_with_meta(data, source_qos, source_gid)
+                .is_ok(),
             None => false,
         }
     }
@@ -574,8 +710,31 @@ impl RingBridge {
 
     /// Inject without the in-lock wait, for callers that pre-waited.
     pub fn inject_no_wait(&self, domain_id: u32, topic_hash: u64, data: &[u8]) -> bool {
+        self.inject_no_wait_with_meta(domain_id, topic_hash, data, None, None)
+    }
+
+    pub fn inject_no_wait_with_qos(
+        &self,
+        domain_id: u32,
+        topic_hash: u64,
+        data: &[u8],
+        source_qos: Option<SourceQos>,
+    ) -> bool {
+        self.inject_no_wait_with_meta(domain_id, topic_hash, data, source_qos, None)
+    }
+
+    pub fn inject_no_wait_with_meta(
+        &self,
+        domain_id: u32,
+        topic_hash: u64,
+        data: &[u8],
+        source_qos: Option<SourceQos>,
+        source_gid: Option<[u8; 16]>,
+    ) -> bool {
         match self.topics.get(&(domain_id, topic_hash)) {
-            Some(bridge) => bridge.inject_no_wait(data).is_ok(),
+            Some(bridge) => bridge
+                .inject_no_wait_with_meta(data, source_qos, source_gid)
+                .is_ok(),
             None => false,
         }
     }
@@ -587,9 +746,32 @@ impl RingBridge {
         topic_hash: u64,
         total_len: usize,
     ) -> Option<InjectWrite> {
+        self.begin_inject_no_wait_with_meta(domain_id, topic_hash, total_len, None, None)
+    }
+
+    pub fn begin_inject_no_wait_with_qos(
+        &self,
+        domain_id: u32,
+        topic_hash: u64,
+        total_len: usize,
+        source_qos: Option<SourceQos>,
+    ) -> Option<InjectWrite> {
+        self.begin_inject_no_wait_with_meta(domain_id, topic_hash, total_len, source_qos, None)
+    }
+
+    pub fn begin_inject_no_wait_with_meta(
+        &self,
+        domain_id: u32,
+        topic_hash: u64,
+        total_len: usize,
+        source_qos: Option<SourceQos>,
+        source_gid: Option<[u8; 16]>,
+    ) -> Option<InjectWrite> {
         self.topics
             .get(&(domain_id, topic_hash))
-            .and_then(|bridge| bridge.begin_inject_no_wait(total_len))
+            .and_then(|bridge| {
+                bridge.begin_inject_no_wait_with_meta(total_len, source_qos, source_gid)
+            })
     }
 
     /// Inject a frame, forcing one planner reconcile if the topic is not
@@ -603,11 +785,34 @@ impl RingBridge {
         topic_hash: u64,
         data: &[u8],
     ) -> bool {
-        if self.inject(domain_id, topic_hash, data) {
+        self.inject_or_reconcile_with_meta(shm, domain_id, topic_hash, data, None, None)
+    }
+
+    pub fn inject_or_reconcile_with_qos(
+        &mut self,
+        shm: &crate::daemon::discovery_shm::ShmDiscovery,
+        domain_id: u32,
+        topic_hash: u64,
+        data: &[u8],
+        source_qos: Option<SourceQos>,
+    ) -> bool {
+        self.inject_or_reconcile_with_meta(shm, domain_id, topic_hash, data, source_qos, None)
+    }
+
+    pub fn inject_or_reconcile_with_meta(
+        &mut self,
+        shm: &crate::daemon::discovery_shm::ShmDiscovery,
+        domain_id: u32,
+        topic_hash: u64,
+        data: &[u8],
+        source_qos: Option<SourceQos>,
+        source_gid: Option<[u8; 16]>,
+    ) -> bool {
+        if self.inject_with_meta(domain_id, topic_hash, data, source_qos, source_gid) {
             return true;
         }
         self.reconcile_from_shm(shm, domain_id);
-        if self.inject(domain_id, topic_hash, data) {
+        if self.inject_with_meta(domain_id, topic_hash, data, source_qos, source_gid) {
             return true;
         }
         crate::qaxon_trace!(
@@ -616,7 +821,7 @@ impl RingBridge {
             topic_hash,
             data.len()
         );
-        self.queue_pending(domain_id, topic_hash, data);
+        self.queue_pending_with_meta(domain_id, topic_hash, data, source_qos, source_gid);
         false
     }
 
@@ -629,11 +834,36 @@ impl RingBridge {
         topic_hash: u64,
         data: &[u8],
     ) -> bool {
-        if self.inject_no_wait(domain_id, topic_hash, data) {
+        self.inject_or_reconcile_no_wait_with_meta(shm, domain_id, topic_hash, data, None, None)
+    }
+
+    pub fn inject_or_reconcile_no_wait_with_qos(
+        &mut self,
+        shm: &crate::daemon::discovery_shm::ShmDiscovery,
+        domain_id: u32,
+        topic_hash: u64,
+        data: &[u8],
+        source_qos: Option<SourceQos>,
+    ) -> bool {
+        self.inject_or_reconcile_no_wait_with_meta(
+            shm, domain_id, topic_hash, data, source_qos, None,
+        )
+    }
+
+    pub fn inject_or_reconcile_no_wait_with_meta(
+        &mut self,
+        shm: &crate::daemon::discovery_shm::ShmDiscovery,
+        domain_id: u32,
+        topic_hash: u64,
+        data: &[u8],
+        source_qos: Option<SourceQos>,
+        source_gid: Option<[u8; 16]>,
+    ) -> bool {
+        if self.inject_no_wait_with_meta(domain_id, topic_hash, data, source_qos, source_gid) {
             return true;
         }
         self.reconcile_from_shm(shm, domain_id);
-        if self.inject_no_wait(domain_id, topic_hash, data) {
+        if self.inject_no_wait_with_meta(domain_id, topic_hash, data, source_qos, source_gid) {
             return true;
         }
         crate::qaxon_trace!(
@@ -642,26 +872,40 @@ impl RingBridge {
             topic_hash,
             data.len()
         );
-        self.queue_pending(domain_id, topic_hash, data);
+        self.queue_pending_with_meta(domain_id, topic_hash, data, source_qos, source_gid);
         false
     }
 
+    #[cfg(test)]
     fn queue_pending(&mut self, domain: u32, topic: u64, data: &[u8]) {
+        self.queue_pending_with_meta(domain, topic, data, None, None);
+    }
+
+    fn queue_pending_with_meta(
+        &mut self,
+        domain: u32,
+        topic: u64,
+        data: &[u8],
+        source_qos: Option<SourceQos>,
+        source_gid: Option<[u8; 16]>,
+    ) {
+        if data.len() > MAX_PENDING_BYTES {
+            return;
+        }
         let mut bytes: usize = self.pending.iter().map(|item| item.data.len()).sum();
-        while (!self.pending.is_empty())
+        while !self.pending.is_empty()
             && (self.pending.len() >= MAX_PENDING_FRAMES || bytes + data.len() > MAX_PENDING_BYTES)
         {
             if let Some(dropped) = self.pending.pop_front() {
                 bytes = bytes.saturating_sub(dropped.data.len());
             }
         }
-        if data.len() > MAX_PENDING_BYTES {
-            return;
-        }
         self.pending.push_back(PendingInbound {
             domain,
             topic,
             data: data.to_vec(),
+            source_qos,
+            source_gid,
             queued: Instant::now(),
         });
     }
@@ -676,7 +920,13 @@ impl RingBridge {
             if now.duration_since(item.queued) > PENDING_TTL {
                 continue;
             }
-            if self.inject(item.domain, item.topic, &item.data) {
+            if self.inject_with_meta(
+                item.domain,
+                item.topic,
+                &item.data,
+                item.source_qos,
+                item.source_gid,
+            ) {
                 crate::qaxon_trace!(
                     "event=broker_flush_pending domain={} topic={} bytes={}",
                     item.domain,
@@ -702,6 +952,29 @@ impl RingBridge {
         self.topics
             .get(&(domain_id, topic_hash))
             .and_then(|bridge| bridge.begin_inject(total_len))
+    }
+
+    pub fn begin_inject_with_qos(
+        &self,
+        domain_id: u32,
+        topic_hash: u64,
+        total_len: usize,
+        source_qos: Option<SourceQos>,
+    ) -> Option<InjectWrite> {
+        self.begin_inject_with_meta(domain_id, topic_hash, total_len, source_qos, None)
+    }
+
+    pub fn begin_inject_with_meta(
+        &self,
+        domain_id: u32,
+        topic_hash: u64,
+        total_len: usize,
+        source_qos: Option<SourceQos>,
+        source_gid: Option<[u8; 16]>,
+    ) -> Option<InjectWrite> {
+        self.topics
+            .get(&(domain_id, topic_hash))
+            .and_then(|bridge| bridge.begin_inject_with_meta(total_len, source_qos, source_gid))
     }
 
     /// Drain every attached topic, forwarding outbound samples to the sink.
@@ -731,13 +1004,16 @@ impl RingBridge {
             }
             let mut batches = 0;
             loop {
-                let forwarded = bridge.drain_admitted(&mut |data| {
-                    if !(self.admit)(*domain, *topic, &targets, policy, &data) {
-                        return false;
-                    }
-                    (self.sink)(*domain, *topic, &targets, policy, data);
-                    true
-                });
+                let forwarded =
+                    bridge.drain_admitted_with_meta(&mut |data, source_qos, source_gid| {
+                        if !(self.admit)(*domain, *topic, &targets, policy, &data) {
+                            return false;
+                        }
+                        (self.sink)(
+                            *domain, *topic, &targets, policy, data, source_qos, source_gid,
+                        );
+                        true
+                    });
                 total += forwarded;
                 if forwarded < MAX_DRAIN_BATCH || batches + 1 >= MAX_PUMP_BATCHES {
                     break;
@@ -865,6 +1141,53 @@ mod topic_bridge_tests {
         ring.publish(b"b").unwrap();
         assert_eq!(tb.drain(&mut |_| {}), 2);
         assert_eq!(tb.drain(&mut |_| {}), 0);
+    }
+
+    #[test]
+    fn drain_admitted_with_qos_carries_ring_metadata() {
+        let name = unique_name("drain_qos");
+        let (ring, tb) = bridge(&name, 16, 256);
+        let qos = crate::types::SourceQos {
+            tag: crate::types::SOURCE_QOS_VALID | crate::types::SOURCE_QOS_RELIABLE,
+            deadline_ns: 125_000_000,
+            lifespan_ns: u64::MAX,
+            lease_ns: u64::MAX,
+        };
+        let gid = [0x7fu8; 16];
+        ring.publish_with_gid_and_source(b"tagged", gid, Some(qos))
+            .unwrap();
+        let mut forwarded = Vec::new();
+        assert_eq!(
+            tb.drain_admitted_with_meta(&mut |data, source_qos, source_gid| {
+                forwarded.push((data, source_qos, source_gid));
+                true
+            }),
+            1
+        );
+        assert_eq!(forwarded.len(), 1);
+        assert_eq!(forwarded[0].0, b"tagged");
+        assert_eq!(forwarded[0].1, Some(qos));
+        assert_eq!(forwarded[0].2, Some(gid));
+    }
+
+    #[test]
+    fn inject_with_qos_tags_the_ring_slot() {
+        let name = unique_name("inject_qos");
+        let (ring, tb) = bridge(&name, 16, 256);
+        let qos = crate::types::SourceQos {
+            tag: crate::types::SOURCE_QOS_VALID | crate::types::SOURCE_QOS_TRANSIENT_LOCAL,
+            deadline_ns: u64::MAX,
+            lifespan_ns: 3_000_000_000,
+            lease_ns: u64::MAX,
+        };
+        let gid = [0x71u8; 16];
+        tb.inject_with_meta(b"remote", Some(qos), Some(gid))
+            .unwrap();
+        let mut out = [0u8; 32];
+        let n = ring.receive(0, &mut out).unwrap();
+        assert_eq!(&out[..n], b"remote");
+        assert_eq!(ring.source_qos_at(0), Some(qos));
+        assert_eq!(ring.source_gid_at(0), Some(gid));
     }
 
     #[test]

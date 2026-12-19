@@ -25,10 +25,13 @@ use crate::broker::hello::{
 use crate::broker::link::usable_addrs;
 use crate::broker::registry::{broker_hosts_shm_name, ShmBrokerHosts};
 use crate::broker::transport::BrokerTransport;
-use crate::broker::wire::MAX_FRAME_PAYLOAD;
+use crate::broker::wire::{
+    split_source_meta, wrap_source_meta, MAX_FRAME_PAYLOAD, SOURCE_META_MAX_HEADER_LEN,
+    SOURCE_QOS_HEADER_LEN,
+};
 use crate::local::LocalPubSub;
 use crate::security_mode::{QuicCipher, SecurityMode};
-use crate::types::TopicHash;
+use crate::types::{SourceQos, TopicHash};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
@@ -341,6 +344,20 @@ impl DirectBulk {
         topic_hash: u64,
         data: &[u8],
     ) -> Result<(), String> {
+        self.send_with_qos(hosts, domain_id, topic_hash, data, None, None)
+    }
+
+    pub fn send_with_qos(
+        &self,
+        hosts: &[u64],
+        domain_id: u32,
+        topic_hash: u64,
+        data: &[u8],
+        source_qos: Option<SourceQos>,
+        source_gid: Option<[u8; 16]>,
+    ) -> Result<(), String> {
+        let wrapped = wrap_source_meta(data, source_qos, source_gid);
+        let data: &[u8] = &wrapped;
         let debug = self.debug;
         let mut delivered = 0usize;
         let mut last_error = "no direct bulk host".to_string();
@@ -495,7 +512,16 @@ impl TcpDirectSessionSender {
     /// Deliver one frame to every peer. Returns `Ok` when at least one peer
     /// accepted it; failing peers are dropped from the connection cache and
     /// retried on the next publish.
-    pub fn send(&self, peers: &[DirectPeer], topic_hash: u64, data: &[u8]) -> Result<(), String> {
+    pub fn send_with_qos(
+        &self,
+        peers: &[DirectPeer],
+        topic_hash: u64,
+        data: &[u8],
+        source_qos: Option<SourceQos>,
+        source_gid: Option<[u8; 16]>,
+    ) -> Result<(), String> {
+        let wrapped = wrap_source_meta(data, source_qos, source_gid);
+        let data: &[u8] = &wrapped;
         let mut delivered = 0usize;
         let mut last_error = "no direct session peer".to_string();
         for peer in peers {
@@ -517,12 +543,16 @@ impl TcpDirectSessionSender {
     /// Deliver to all peers or report failure. Connections are established
     /// before the first write so a connect failure falls back before any host
     /// sees a partial service frame.
-    pub fn send_all(
+    pub fn send_all_with_qos(
         &self,
         peers: &[DirectPeer],
         topic_hash: u64,
         data: &[u8],
+        source_qos: Option<SourceQos>,
+        source_gid: Option<[u8; 16]>,
     ) -> Result<(), String> {
+        let wrapped = wrap_source_meta(data, source_qos, source_gid);
+        let data: &[u8] = &wrapped;
         for peer in peers {
             let mut connections = self.connections.lock().unwrap();
             if let std::collections::hash_map::Entry::Vacant(entry) =
@@ -683,7 +713,16 @@ impl QuicDirectSessionSender {
     /// Deliver one frame to every peer. Returns `Ok` when at least one peer
     /// accepted it; failing peers are dropped from the connection cache and
     /// retried on the next publish.
-    pub fn send(&self, peers: &[DirectPeer], topic_hash: u64, data: &[u8]) -> Result<(), String> {
+    pub fn send_with_qos(
+        &self,
+        peers: &[DirectPeer],
+        topic_hash: u64,
+        data: &[u8],
+        source_qos: Option<SourceQos>,
+        source_gid: Option<[u8; 16]>,
+    ) -> Result<(), String> {
+        let wrapped = wrap_source_meta(data, source_qos, source_gid);
+        let data: &[u8] = &wrapped;
         // Sends on one session are serialized so the caller can drive the
         // current connection state and the stream map without interleaving.
         let _guard = self.send_lock.lock().unwrap();
@@ -708,12 +747,16 @@ impl QuicDirectSessionSender {
     /// Deliver to all peers or report failure. Connections and streams are
     /// established before the first write so a connect failure falls back
     /// before any host sees a partial service frame.
-    pub fn send_all(
+    pub fn send_all_with_qos(
         &self,
         peers: &[DirectPeer],
         topic_hash: u64,
         data: &[u8],
+        source_qos: Option<SourceQos>,
+        source_gid: Option<[u8; 16]>,
     ) -> Result<(), String> {
+        let wrapped = wrap_source_meta(data, source_qos, source_gid);
+        let data: &[u8] = &wrapped;
         let _guard = self.send_lock.lock().unwrap();
         let mut prepared = Vec::with_capacity(peers.len());
         for peer in peers {
@@ -937,23 +980,40 @@ impl DirectSessionSender {
     }
 
     /// Deliver one frame to every peer.
-    pub fn send(&self, peers: &[DirectPeer], topic_hash: u64, data: &[u8]) -> Result<(), String> {
-        match self {
-            Self::Tcp(sender) => sender.send(peers, topic_hash, data),
-            Self::Quic(sender) => sender.send(peers, topic_hash, data),
-        }
-    }
-
-    /// Deliver to all peers or report failure.
-    pub fn send_all(
+    pub fn send_with_qos(
         &self,
         peers: &[DirectPeer],
         topic_hash: u64,
         data: &[u8],
+        source_qos: Option<SourceQos>,
+        source_gid: Option<[u8; 16]>,
     ) -> Result<(), String> {
         match self {
-            Self::Tcp(sender) => sender.send_all(peers, topic_hash, data),
-            Self::Quic(sender) => sender.send_all(peers, topic_hash, data),
+            Self::Tcp(sender) => {
+                sender.send_with_qos(peers, topic_hash, data, source_qos, source_gid)
+            }
+            Self::Quic(sender) => {
+                sender.send_with_qos(peers, topic_hash, data, source_qos, source_gid)
+            }
+        }
+    }
+
+    /// Deliver to all peers or report failure.
+    pub fn send_all_with_qos(
+        &self,
+        peers: &[DirectPeer],
+        topic_hash: u64,
+        data: &[u8],
+        source_qos: Option<SourceQos>,
+        source_gid: Option<[u8; 16]>,
+    ) -> Result<(), String> {
+        match self {
+            Self::Tcp(sender) => {
+                sender.send_all_with_qos(peers, topic_hash, data, source_qos, source_gid)
+            }
+            Self::Quic(sender) => {
+                sender.send_all_with_qos(peers, topic_hash, data, source_qos, source_gid)
+            }
         }
     }
 }
@@ -1351,15 +1411,33 @@ async fn handle_quic_direct_frame(
     }
     let subscription = subscriptions.lock().unwrap().get(&topic).cloned();
     if tag[0] == 0 {
+        let payload_len = wire_len - 1;
+        let prefix_len = payload_len.min(SOURCE_META_MAX_HEADER_LEN);
+        let mut prefix = [0u8; SOURCE_META_MAX_HEADER_LEN];
+        if prefix_len > 0
+            && read_exact_timeout(stream, &mut prefix[..prefix_len])
+                .await
+                .is_err()
+        {
+            return false;
+        }
+        let (source_qos, source_gid, header_len) = detect_source_qos(&prefix[..prefix_len]);
         if let Some(subscription) = subscription {
-            if let Ok(mut write) = subscription.begin_write(wire_len - 1) {
-                for index in 0..write.fragment_count() {
-                    let Some(fragment) = write.fragment_mut(index) else {
-                        return false;
-                    };
-                    if read_exact_timeout(stream, fragment).await.is_err() {
-                        return false;
-                    }
+            if let Ok(mut write) = subscription.begin_write_with_source_and_gid(
+                payload_len - header_len,
+                source_qos,
+                source_gid,
+            ) {
+                let initial = if header_len == 0 {
+                    &prefix[..prefix_len]
+                } else {
+                    &[]
+                };
+                if fill_ring_write_quic(&mut write, initial, stream, payload_len - prefix_len)
+                    .await
+                    .is_err()
+                {
+                    return false;
                 }
                 if write.commit_shared_if_current().is_none() {
                     tracing::warn!(topic, "session direct frame was overwritten");
@@ -1380,12 +1458,68 @@ async fn handle_quic_direct_frame(
         Ok(data) => data,
         Err(_) => return false,
     };
+    let (source_qos, source_gid, payload) = split_source_meta(&data);
     if let Some(subscription) = subscription {
-        if subscription.publish_shared(&data).is_err() {
-            tracing::warn!(topic, bytes = data.len(), "session direct publish failed");
+        if subscription
+            .publish_shared_with_source_and_gid(payload, source_qos, source_gid)
+            .is_err()
+        {
+            tracing::warn!(
+                topic,
+                bytes = payload.len(),
+                "session direct publish failed"
+            );
         }
     }
     true
+}
+
+fn detect_source_qos(prefix: &[u8]) -> (Option<SourceQos>, Option<[u8; 16]>, usize) {
+    let (qos, gid, _) = split_source_meta(prefix);
+    let header_len = if gid.is_some() {
+        SOURCE_META_MAX_HEADER_LEN
+    } else if qos.is_some() {
+        SOURCE_QOS_HEADER_LEN
+    } else {
+        0
+    };
+    (qos, gid, header_len)
+}
+
+async fn fill_ring_write_quic(
+    write: &mut crate::local::RingWrite,
+    prefix: &[u8],
+    stream: &mut quinn::RecvStream,
+    mut remaining: usize,
+) -> Result<(), String> {
+    let mut prefix_pos = 0usize;
+    for index in 0..write.fragment_count() {
+        let Some(fragment) = write.fragment_mut(index) else {
+            return Err("session direct ring span disappeared".to_string());
+        };
+        let mut filled = 0usize;
+        if prefix_pos < prefix.len() {
+            let take = (prefix.len() - prefix_pos).min(fragment.len());
+            fragment[..take].copy_from_slice(&prefix[prefix_pos..prefix_pos + take]);
+            prefix_pos += take;
+            filled += take;
+        }
+        if filled < fragment.len() {
+            let want = (fragment.len() - filled).min(remaining);
+            if want > 0 {
+                read_exact_timeout(stream, &mut fragment[filled..filled + want]).await?;
+                remaining -= want;
+                filled += want;
+            }
+        }
+        if filled != fragment.len() {
+            return Err("session direct frame shorter than reserved span".to_string());
+        }
+    }
+    if prefix_pos != prefix.len() || remaining != 0 {
+        return Err("session direct frame length mismatch".to_string());
+    }
+    Ok(())
 }
 
 async fn read_exact_timeout(
@@ -1611,29 +1745,54 @@ fn handle_direct_connection(
             }
             continue;
         }
-        if domain == domain_id && tag[0] == 0 {
-            let subscription = subscriptions.lock().unwrap().get(&topic).cloned();
-            if let Some(subscription) = subscription {
-                if let Ok(mut write) = subscription.begin_write(wire_len - 1) {
-                    for index in 0..write.fragment_count() {
-                        let Some(fragment) = write.fragment_mut(index) else {
-                            return;
-                        };
-                        if stream.read_exact(fragment).is_err() {
-                            return;
-                        }
-                    }
-                    if write.commit_shared_if_current().is_none() {
-                        tracing::warn!(topic, "session direct frame was overwritten");
-                    }
-                    continue;
-                }
-            }
-        }
-
         let mut wire = vec![0u8; wire_len];
         wire[0] = tag[0];
-        if wire_len > 1 && stream.read_exact(&mut wire[1..]).is_err() {
+        if domain == domain_id && tag[0] == 0 {
+            let payload_len = wire_len - 1;
+            let prefix_len = payload_len.min(SOURCE_META_MAX_HEADER_LEN);
+            let mut prefix = [0u8; SOURCE_META_MAX_HEADER_LEN];
+            if prefix_len > 0 && stream.read_exact(&mut prefix[..prefix_len]).is_err() {
+                return;
+            }
+            let (source_qos, source_gid, header_len) = detect_source_qos(&prefix[..prefix_len]);
+            let subscription = subscriptions.lock().unwrap().get(&topic).cloned();
+            if let Some(subscription) = subscription {
+                if let Ok(mut write) = subscription.begin_write_with_source_and_gid(
+                    payload_len - header_len,
+                    source_qos,
+                    source_gid,
+                ) {
+                    let initial = if header_len == 0 {
+                        &prefix[..prefix_len]
+                    } else {
+                        &[]
+                    };
+                    if read_into_ring_write(
+                        &mut write,
+                        initial,
+                        &mut stream,
+                        payload_len - prefix_len,
+                    ) {
+                        if write.commit_shared_if_current().is_none() {
+                            tracing::warn!(topic, "session direct frame was overwritten");
+                        }
+                        continue;
+                    }
+                    return;
+                }
+            }
+            wire.extend_from_slice(&prefix[..prefix_len]);
+            let mut remaining = payload_len - prefix_len;
+            while remaining > 0 {
+                let take = remaining.min(64 * 1024);
+                let start = wire.len();
+                wire.resize(start + take, 0);
+                if stream.read_exact(&mut wire[start..]).is_err() {
+                    return;
+                }
+                remaining -= take;
+            }
+        } else if wire_len > 1 && stream.read_exact(&mut wire[1..]).is_err() {
             return;
         }
         if domain != domain_id {
@@ -1643,13 +1802,59 @@ fn handle_direct_connection(
             Ok(data) => data,
             Err(_) => continue,
         };
+        let (source_qos, source_gid, payload) = split_source_meta(&data);
         let subscription = subscriptions.lock().unwrap().get(&topic).cloned();
         if let Some(subscription) = subscription {
-            if subscription.publish_shared(&data).is_err() {
-                tracing::warn!(topic, bytes = data.len(), "session direct publish failed");
+            if subscription
+                .publish_shared_with_source_and_gid(payload, source_qos, source_gid)
+                .is_err()
+            {
+                tracing::warn!(
+                    topic,
+                    bytes = payload.len(),
+                    "session direct publish failed"
+                );
             }
         }
     }
+}
+
+fn read_into_ring_write<R: Read + ?Sized>(
+    write: &mut crate::local::RingWrite,
+    prefix: &[u8],
+    reader: &mut R,
+    mut remaining: usize,
+) -> bool {
+    let mut prefix_pos = 0usize;
+    for index in 0..write.fragment_count() {
+        let Some(fragment) = write.fragment_mut(index) else {
+            return false;
+        };
+        let mut filled = 0usize;
+        if prefix_pos < prefix.len() {
+            let take = (prefix.len() - prefix_pos).min(fragment.len());
+            fragment[..take].copy_from_slice(&prefix[prefix_pos..prefix_pos + take]);
+            prefix_pos += take;
+            filled += take;
+        }
+        if filled < fragment.len() {
+            let want = (fragment.len() - filled).min(remaining);
+            if want > 0 {
+                if reader
+                    .read_exact(&mut fragment[filled..filled + want])
+                    .is_err()
+                {
+                    return false;
+                }
+                remaining -= want;
+                filled += want;
+            }
+        }
+        if filled != fragment.len() {
+            return false;
+        }
+    }
+    prefix_pos == prefix.len() && remaining == 0
 }
 
 fn write_hello<S: Read + Write + ?Sized>(
@@ -1994,9 +2199,22 @@ mod tests {
             port: listener.port(),
         };
         // First frame: compressible data exercises the decode-into-ring path.
+        let path_qos = crate::types::SourceQos {
+            tag: crate::types::SOURCE_QOS_VALID | crate::types::SOURCE_QOS_RELIABLE,
+            deadline_ns: u64::MAX,
+            lifespan_ns: 2_000_000_000,
+            lease_ns: u64::MAX,
+        };
+        let path_gid = [0x5au8; 16];
         let compressed_payload = vec![7u8; 4096];
         sender
-            .send(std::slice::from_ref(&peer), topic, &compressed_payload)
+            .send_with_qos(
+                std::slice::from_ref(&peer),
+                topic,
+                &compressed_payload,
+                Some(path_qos),
+                Some(path_gid),
+            )
             .unwrap();
 
         // Second frame: high-entropy data stays raw and exercises the direct
@@ -2011,7 +2229,13 @@ mod tests {
             })
             .collect();
         sender
-            .send(std::slice::from_ref(&peer), topic, &raw_payload)
+            .send_with_qos(
+                std::slice::from_ref(&peer),
+                topic,
+                &raw_payload,
+                Some(path_qos),
+                Some(path_gid),
+            )
             .unwrap();
 
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -2023,6 +2247,8 @@ mod tests {
                     Ok(len) => {
                         assert_eq!(len, expected.len());
                         assert_eq!(&out[..len], expected.as_slice());
+                        assert_eq!(ring.source_qos_at(seq), Some(path_qos));
+                        assert_eq!(ring.source_gid_at(seq), Some(path_gid));
                         seq += 1;
                         break;
                     }
@@ -2054,9 +2280,22 @@ mod tests {
             addrs: vec![[127, 0, 0, 1]],
             port: listener.port(),
         };
+        let path_qos = crate::types::SourceQos {
+            tag: crate::types::SOURCE_QOS_VALID | crate::types::SOURCE_QOS_RELIABLE,
+            deadline_ns: 100_000_000,
+            lifespan_ns: u64::MAX,
+            lease_ns: u64::MAX,
+        };
+        let path_gid = [0x3cu8; 16];
         let compressed_payload = vec![9u8; 4096];
         sender
-            .send(std::slice::from_ref(&peer), topic, &compressed_payload)
+            .send_with_qos(
+                std::slice::from_ref(&peer),
+                topic,
+                &compressed_payload,
+                Some(path_qos),
+                Some(path_gid),
+            )
             .unwrap();
 
         let mut state = 0x85eb_ca6bu32;
@@ -2069,7 +2308,13 @@ mod tests {
             })
             .collect();
         sender
-            .send_all(std::slice::from_ref(&peer), topic, &raw_payload)
+            .send_all_with_qos(
+                std::slice::from_ref(&peer),
+                topic,
+                &raw_payload,
+                Some(path_qos),
+                Some(path_gid),
+            )
             .unwrap();
         if let DirectSessionSender::Quic(sender) = &sender {
             assert_eq!(
@@ -2090,6 +2335,8 @@ mod tests {
                     Ok(len) => {
                         assert_eq!(len, expected.len());
                         assert_eq!(&out[..len], expected.as_slice());
+                        assert_eq!(ring.source_qos_at(seq), Some(path_qos));
+                        assert_eq!(ring.source_gid_at(seq), Some(path_gid));
                         seq += 1;
                         break;
                     }
@@ -2190,7 +2437,13 @@ mod tests {
             port: listener.port(),
         };
         sender
-            .send(std::slice::from_ref(&peer), topic, b"must not be injected")
+            .send_with_qos(
+                std::slice::from_ref(&peer),
+                topic,
+                b"must not be injected",
+                None,
+                None,
+            )
             .unwrap();
         std::thread::sleep(Duration::from_millis(100));
 

@@ -17,6 +17,7 @@ pub struct GraphCache {
     pub local_clients: RwLock<HashMap<u64, ClientEntity>>,
     pub node_name: RwLock<String>,
     pub node_namespace: RwLock<String>,
+    pub enclave: RwLock<String>,
 }
 
 impl GraphCache {
@@ -29,6 +30,7 @@ impl GraphCache {
             local_clients: RwLock::new(HashMap::new()),
             node_name: RwLock::new(node_name.to_string()),
             node_namespace: RwLock::new("/".to_string()),
+            enclave: RwLock::new("/".to_string()),
         }
     }
 
@@ -129,6 +131,8 @@ impl GraphCache {
                 service_type: service_type.to_string(),
                 service_id,
                 node_id,
+                node_name: self.node_name.read().unwrap().clone(),
+                node_namespace: self.node_namespace.read().unwrap().clone(),
             },
         );
         self.bump();
@@ -148,6 +152,8 @@ impl GraphCache {
                 service_type: service_type.to_string(),
                 client_id,
                 node_id,
+                node_name: self.node_name.read().unwrap().clone(),
+                node_namespace: self.node_namespace.read().unwrap().clone(),
             },
         );
         self.bump();

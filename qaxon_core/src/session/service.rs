@@ -203,6 +203,11 @@ impl Session {
         let depth = service_ring_depth(qos, service_type);
         let req_topic = service_request_topic(service_id);
         let res_topic = service_response_topic(service_id);
+        if !self.acl_allows_service(AclDirection::Subscribe, service_name, req_topic)
+            || !self.acl_allows_service(AclDirection::Publish, service_name, res_topic)
+        {
+            return Err("access denied".into());
+        }
 
         let req_name = super::local_channel_name(self.domain_id, req_topic);
         let res_name = super::local_channel_name(self.domain_id, res_topic);
@@ -299,7 +304,7 @@ impl Session {
             .insert((self.node_id, res_topic), RemoteQos::from_qos_profile(qos));
         self.graph_cache
             .register_service(service_id, service_name, service_type, self.node_id);
-        let res_gid = make_gid("pub", self.node_id, res_topic);
+        let res_gid = self.next_endpoint_gid("pub", res_topic);
         self.graph_cache.register_publisher(
             res_topic,
             &format!("{:x}", res_topic),
@@ -308,7 +313,7 @@ impl Session {
             *qos,
             res_gid,
         );
-        let req_gid = make_gid("sub", self.node_id, req_topic);
+        let req_gid = self.next_endpoint_gid("sub", req_topic);
         self.graph_cache.register_subscription(
             req_topic,
             &format!("{:x}", req_topic),
@@ -317,17 +322,19 @@ impl Session {
             *qos,
             req_gid,
         );
-        self.register_published_topic_with_daemon(
+        self.register_published_topic_with_daemon_gid(
             res_topic,
             &format!("{}{}", super::SERVICE_RESPONSE_PREFIX, service_name),
             service_type,
             qos,
+            res_gid,
         );
-        self.register_subscribed_topic_with_daemon(
+        self.register_subscribed_topic_with_daemon_gid(
             req_topic,
             &format!("{}{}", super::SERVICE_REQUEST_PREFIX, service_name),
             service_type,
             qos,
+            req_gid,
         );
 
         self.signal_graph_eventfds();
@@ -411,6 +418,11 @@ impl Session {
         let depth = service_ring_depth(qos, service_type);
         let req_topic = service_request_topic(service_id);
         let res_topic = service_response_topic(service_id);
+        if !self.acl_allows_service(AclDirection::Publish, service_name, req_topic)
+            || !self.acl_allows_service(AclDirection::Subscribe, service_name, res_topic)
+        {
+            return Err("access denied".into());
+        }
 
         let req_name = super::local_channel_name(self.domain_id, req_topic);
         let res_name = super::local_channel_name(self.domain_id, res_topic);
@@ -499,7 +511,7 @@ impl Session {
             .insert((self.node_id, res_topic), RemoteQos::from_qos_profile(qos));
         self.graph_cache
             .register_client(service_id, service_name, service_type, self.node_id);
-        let req_gid = make_gid("pub", self.node_id, req_topic);
+        let req_gid = self.next_endpoint_gid("pub", req_topic);
         self.graph_cache.register_publisher(
             req_topic,
             &format!("{:x}", req_topic),
@@ -508,7 +520,7 @@ impl Session {
             *qos,
             req_gid,
         );
-        let res_gid = make_gid("sub", self.node_id, res_topic);
+        let res_gid = self.next_endpoint_gid("sub", res_topic);
         self.graph_cache.register_subscription(
             res_topic,
             &format!("{:x}", res_topic),
@@ -517,17 +529,19 @@ impl Session {
             *qos,
             res_gid,
         );
-        self.register_published_topic_with_daemon(
+        self.register_published_topic_with_daemon_gid(
             req_topic,
             &format!("{}{}", super::SERVICE_REQUEST_PREFIX, service_name),
             service_type,
             qos,
+            req_gid,
         );
-        self.register_subscribed_topic_with_daemon(
+        self.register_subscribed_topic_with_daemon_gid(
             res_topic,
             &format!("{}{}", super::SERVICE_RESPONSE_PREFIX, service_name),
             service_type,
             qos,
+            res_gid,
         );
         self.signal_graph_eventfds();
         Ok(())
@@ -747,6 +761,9 @@ impl Session {
 
     /// Peek the size of a service request message without consuming it.
     pub fn request_message_size(&self, service_id: ServiceId, seq: u64) -> Result<usize, String> {
+        if !self.acl_allows(AclDirection::Subscribe, service_request_topic(service_id)) {
+            return Err("access denied".into());
+        }
         self.ensure_request_sub(service_id);
         let pubsub = {
             let subs = self.service_request_subs.lock().unwrap();
@@ -766,6 +783,9 @@ impl Session {
 
     /// Peek the size of a service response message without consuming it.
     pub fn response_message_size(&self, service_id: ServiceId, seq: u64) -> Result<usize, String> {
+        if !self.acl_allows(AclDirection::Subscribe, service_response_topic(service_id)) {
+            return Err("access denied".into());
+        }
         self.ensure_response_sub(service_id);
         let pubsub = {
             let subs = self.service_response_subs.lock().unwrap();
@@ -818,6 +838,9 @@ impl Session {
         seq: u64,
         out: &mut [u8],
     ) -> Result<ServiceRequestTake, String> {
+        if !self.acl_allows(AclDirection::Subscribe, service_request_topic(service_id)) {
+            return Err("access denied".into());
+        }
         self.ensure_request_sub(service_id);
         let pubsub = {
             let subs = self.service_request_subs.lock().unwrap();
@@ -1224,6 +1247,9 @@ impl Session {
         seq: u64,
         out: &mut [u8],
     ) -> Result<usize, String> {
+        if !self.acl_allows(AclDirection::Subscribe, service_response_topic(service_id)) {
+            return Err("access denied".into());
+        }
         self.ensure_response_sub(service_id);
         let pubsub = {
             let subs = self.service_response_subs.lock().unwrap();
@@ -1261,6 +1287,9 @@ impl Session {
         client_gid: [u8; 16],
         out: &mut [u8],
     ) -> Result<ServiceResponseTake, String> {
+        if !self.acl_allows(AclDirection::Subscribe, service_response_topic(service_id)) {
+            return Err("access denied".into());
+        }
         self.ensure_response_sub(service_id);
         let pubsub = {
             let subs = self.service_response_subs.lock().unwrap();

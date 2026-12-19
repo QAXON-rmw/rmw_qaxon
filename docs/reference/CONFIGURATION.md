@@ -282,7 +282,10 @@ export QAXON_ACL_SUBSCRIBE="/robot1/*"
 
 ACL globs match the ROS topic name, with a hex topic-hash fallback for topics
 whose names are not yet registered. Only allow rules exist; there is no deny
-list.
+list. Service endpoints use the same rules with the bare service name: a server
+needs `Subscribe` (request receive) and `Publish` (response send), while a
+client needs `Publish` (request send) and `Subscribe` (response receive); request
+and response take/send calls re-check the ACL as well.
 
 ## Bundled rustls fork
 

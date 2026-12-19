@@ -19,7 +19,7 @@ struct GraphSnapshot {
   bool nodes_loaded = false;
   std::vector<std::pair<std::string, std::string>> topics;
   std::vector<std::pair<std::string, std::string>> services;
-  std::vector<std::tuple<std::string, std::string>> nodes;
+  std::vector<std::tuple<std::string, std::string, std::string>> nodes;
   std::unordered_map<std::string, uint32_t> publisher_counts;
   std::unordered_map<std::string, uint32_t> subscriber_counts;
 };
@@ -158,13 +158,17 @@ static void ensure_nodes_locked(uint64_t session_id, GraphSnapshot &snapshot) {
   for (uint32_t i = 0; i < count; ++i) {
     const char *name = nullptr;
     const char *node_namespace = nullptr;
+    const char *enclave = nullptr;
     size_t name_len = 0;
     size_t namespace_len = 0;
+    size_t enclave_len = 0;
     if (!qaxon_next_c_string(p, end, name, name_len) ||
-        !qaxon_next_c_string(p, end, node_namespace, namespace_len))
+        !qaxon_next_c_string(p, end, node_namespace, namespace_len) ||
+        !qaxon_next_c_string(p, end, enclave, enclave_len))
       break;
     snapshot.nodes.emplace_back(std::string(name, name_len),
-                                std::string(node_namespace, namespace_len));
+                                std::string(node_namespace, namespace_len),
+                                std::string(enclave, enclave_len));
   }
   snapshot.nodes_loaded = true;
 }
@@ -178,7 +182,7 @@ rmw_ret_t rmw_get_node_names(const rmw_node_t *node,
   uint64_t session_id =
       node->data ? ((qaxon_node_data_t *)node->data)->session_id : 0;
 
-  std::vector<std::tuple<std::string, std::string>> nodes;
+  std::vector<std::tuple<std::string, std::string, std::string>> nodes;
   {
     std::lock_guard<std::mutex> lock(g_graph_mutex);
     GraphSnapshot &snapshot = graph_snapshot_locked(session_id);
@@ -226,7 +230,7 @@ rmw_ret_t rmw_get_node_names_with_enclaves(
     return RMW_RET_INVALID_ARGUMENT;
   uint64_t sid = node->data ? ((qaxon_node_data_t *)node->data)->session_id : 0;
 
-  std::vector<std::tuple<std::string, std::string>> nodes;
+  std::vector<std::tuple<std::string, std::string, std::string>> nodes;
   {
     std::lock_guard<std::mutex> lock(g_graph_mutex);
     GraphSnapshot &snapshot = graph_snapshot_locked(sid);
@@ -254,7 +258,7 @@ rmw_ret_t rmw_get_node_names_with_enclaves(
   for (uint32_t i = 0; i < count; ++i) {
     node_names->data[i] = strdup(std::get<0>(nodes[i]).c_str());
     node_namespaces->data[i] = strdup(std::get<1>(nodes[i]).c_str());
-    enclaves->data[i] = strdup("/");
+    enclaves->data[i] = strdup(std::get<2>(nodes[i]).c_str());
     if (!node_names->data[i] || !node_namespaces->data[i] ||
         !enclaves->data[i]) {
       rcutils_ret_t _rc1 = rcutils_string_array_fini(enclaves);

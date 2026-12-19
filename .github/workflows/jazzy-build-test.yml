@@ -28,6 +28,7 @@ jobs:
             ros-${ROS_DISTRO}-ament-cmake-ros \
             ros-${ROS_DISTRO}-demo-nodes-cpp \
             ros-${ROS_DISTRO}-example-interfaces \
+            ros-${ROS_DISTRO}-action-tutorials-interfaces \
             ros-${ROS_DISTRO}-pluginlib \
             ros-${ROS_DISTRO}-rcutils \
             ros-${ROS_DISTRO}-rmw \
@@ -61,3 +62,10 @@ jobs:
           source /opt/ros/${ROS_DISTRO}/setup.bash
           source install/setup.bash
           ./.github/scripts/functional_test.sh
+
+      - name: Stress scenarios (kill/respawn, daemon restart, overflow, QoS)
+        shell: bash
+        run: |
+          source /opt/ros/${ROS_DISTRO}/setup.bash
+          source install/setup.bash
+          ./.github/scripts/stress_test.sh

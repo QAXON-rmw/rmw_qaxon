@@ -10,8 +10,9 @@ use crate::security_mode::{QuicCipher, SecurityMode};
 /// Broker wire version. Bump when stream framing or relay semantics change:
 /// version 4 adds striped bulk chunks for large best-effort QUIC frames on
 /// top of version 3's persistent streams/datagrams. Version 5 adds the
-/// separate bulk connection role.
-pub const GATEWAY_VERSION: u8 = 5;
+/// separate bulk connection role. Version 6 carries source QoS and endpoint
+/// GID metadata inside relayed topic payloads.
+pub const GATEWAY_VERSION: u8 = 6;
 pub const BROKER_HELLO_MAGIC: u8 = 0xb7;
 /// Encoder and decoder must agree, or the trailing fields shift.
 const MAX_DOMAINS: usize = 64;
@@ -246,6 +247,6 @@ mod tests {
 
     #[test]
     fn gateway_version_is_five() {
-        assert_eq!(GATEWAY_VERSION, 5);
+        assert_eq!(GATEWAY_VERSION, 6);
     }
 }

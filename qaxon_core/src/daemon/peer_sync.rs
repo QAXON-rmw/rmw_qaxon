@@ -6,8 +6,8 @@ use quinn::SendStream;
 
 use crate::daemon::discovery_shm::{
     futex_wake, node_published_topics, node_subscribed_topics, MatchEntry, NodeTableEntry,
-    ShmDiscovery, TopicEntry, MAX_MATCHES, MAX_NODE_NAME_LEN, MAX_NODE_NS_LEN, MAX_QUIC_ADDRS,
-    MAX_TOPICS_PER_NODE, MAX_TOPIC_NAME_LEN, MAX_TOPIC_TYPE_LEN,
+    ShmDiscovery, TopicEntry, MAX_ENCLAVE_LEN, MAX_MATCHES, MAX_NODE_NAME_LEN, MAX_NODE_NS_LEN,
+    MAX_QUIC_ADDRS, MAX_TOPICS_PER_NODE, MAX_TOPIC_NAME_LEN, MAX_TOPIC_TYPE_LEN,
 };
 
 pub const PEER_HEARTBEAT_MS: u64 = 10000;
@@ -52,6 +52,7 @@ pub struct PeerTopicInfo {
     pub topic_type: String,
     pub node_name: String,
     pub node_namespace: String,
+    pub gid: [u8; 16],
 }
 
 #[derive(Debug, Clone)]
@@ -64,6 +65,7 @@ pub struct PeerNodeInfo {
     pub quic_addrs: Vec<[u8; 4]>,
     pub node_name: String,
     pub node_namespace: String,
+    pub node_enclave: String,
 }
 
 #[derive(Debug)]
@@ -140,6 +142,7 @@ fn topic_entry_to_peer_info(
         } else {
             topic_node_namespace.to_string()
         },
+        gid: t.gid,
     }
 }
 
@@ -167,6 +170,19 @@ pub fn node_entry_to_info(
             .to_vec(),
         node_name: node_name.to_string(),
         node_namespace: node_namespace.to_string(),
+        node_enclave: {
+            let end = entry
+                .node_enclave
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(MAX_ENCLAVE_LEN);
+            let value = std::str::from_utf8(&entry.node_enclave[..end]).unwrap_or("/");
+            if value.is_empty() {
+                "/".to_string()
+            } else {
+                value.to_string()
+            }
+        },
     }
 }
 
@@ -202,8 +218,14 @@ pub fn collect_domain_nodes(shm: &ShmDiscovery, domain_id: u32) -> Vec<PeerNodeI
             .iter()
             .position(|&b| b == 0)
             .unwrap_or(MAX_NODE_NS_LEN);
+        let enclave_end = entry
+            .node_enclave
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(MAX_ENCLAVE_LEN);
         let name = std::str::from_utf8(&entry.node_name[..name_end]).unwrap_or("");
         let ns = std::str::from_utf8(&entry.node_namespace[..ns_end]).unwrap_or("/");
+        let enclave = std::str::from_utf8(&entry.node_enclave[..enclave_end]).unwrap_or("/");
         let published_topics = node_published_topics(table, idx)
             .map(|t| topic_entry_to_peer_info(t, name, ns))
             .collect();
@@ -220,6 +242,11 @@ pub fn collect_domain_nodes(shm: &ShmDiscovery, domain_id: u32) -> Vec<PeerNodeI
                 .to_vec(),
             node_name: name.to_string(),
             node_namespace: ns.to_string(),
+            node_enclave: if enclave.is_empty() {
+                "/".to_string()
+            } else {
+                enclave.to_string()
+            },
         });
     }
     nodes
@@ -290,6 +317,9 @@ fn encode_node(buf: &mut Vec<u8>, node: &PeerNodeInfo) {
     let ns_bytes = node.node_namespace.as_bytes();
     buf.extend(&(ns_bytes.len() as u16).to_le_bytes());
     buf.extend(ns_bytes);
+    let enclave_bytes = node.node_enclave.as_bytes();
+    buf.extend(&(enclave_bytes.len() as u16).to_le_bytes());
+    buf.extend(enclave_bytes);
     let pub_count = node.published_topics.len() as u32;
     buf.extend(&pub_count.to_le_bytes());
     for topic in &node.published_topics {
@@ -334,6 +364,7 @@ fn encode_topic(buf: &mut Vec<u8>, topic: &PeerTopicInfo) {
     let ns = topic.node_namespace.as_bytes();
     buf.extend(&(ns.len() as u16).to_le_bytes());
     buf.extend(ns);
+    buf.extend(topic.gid);
 }
 
 pub fn encode_sync_response(domain_id: u32, nodes: &[PeerNodeInfo]) -> Vec<u8> {
@@ -400,6 +431,12 @@ pub fn decode_sync_response(buf: &[u8]) -> Result<(u32, Vec<PeerNodeInfo>), &'st
         let topic_type = read_string(buf, off)?;
         let node_name = read_string(buf, off)?;
         let node_namespace = read_string(buf, off)?;
+        if *off + 16 > buf.len() {
+            return Err("truncated topic gid");
+        }
+        let mut gid = [0u8; 16];
+        gid.copy_from_slice(&buf[*off..*off + 16]);
+        *off += 16;
         Ok(PeerTopicInfo {
             hash,
             type_hash,
@@ -418,6 +455,7 @@ pub fn decode_sync_response(buf: &[u8]) -> Result<(u32, Vec<PeerNodeInfo>), &'st
             topic_type,
             node_name,
             node_namespace,
+            gid,
         })
     }
 
@@ -442,6 +480,7 @@ pub fn decode_sync_response(buf: &[u8]) -> Result<(u32, Vec<PeerNodeInfo>), &'st
         off += 12;
         let node_name = read_string(buf, &mut off)?;
         let node_namespace = read_string(buf, &mut off)?;
+        let node_enclave = read_string(buf, &mut off)?;
         if off + 4 > buf.len() {
             return Err("truncated pub count");
         }
@@ -504,6 +543,11 @@ pub fn decode_sync_response(buf: &[u8]) -> Result<(u32, Vec<PeerNodeInfo>), &'st
             quic_addrs,
             node_name,
             node_namespace,
+            node_enclave: if node_enclave.is_empty() {
+                "/".to_string()
+            } else {
+                node_enclave
+            },
         });
     }
     Ok((domain_id, nodes))
@@ -537,6 +581,7 @@ fn topic_info_to_entry(topic: &PeerTopicInfo) -> TopicEntry {
     copy_str::<MAX_TOPIC_TYPE_LEN>(&mut entry.topic_type, &topic.topic_type);
     copy_str::<MAX_NODE_NAME_LEN>(&mut entry.node_name, &topic.node_name);
     copy_str::<MAX_NODE_NS_LEN>(&mut entry.node_namespace, &topic.node_namespace);
+    entry.gid = topic.gid;
     entry
 }
 
@@ -625,6 +670,7 @@ fn clear_node_entry(entry: &mut NodeTableEntry) {
     entry.overflow_of = 0;
     entry.node_name = [0u8; MAX_NODE_NAME_LEN];
     entry.node_namespace = [0u8; MAX_NODE_NS_LEN];
+    entry.node_enclave = [0u8; MAX_ENCLAVE_LEN];
     for topic in entry.published_topics.iter_mut() {
         *topic = TopicEntry::default();
     }
@@ -816,6 +862,7 @@ pub fn merge_remote_nodes(
         entry.overflow_of = 0;
         copy_str::<MAX_NODE_NAME_LEN>(&mut entry.node_name, &node.node_name);
         copy_str::<MAX_NODE_NS_LEN>(&mut entry.node_namespace, &node.node_namespace);
+        copy_str::<MAX_ENCLAVE_LEN>(&mut entry.node_enclave, &node.node_enclave);
         entry.pub_count = 0;
         entry.sub_count = 0;
 
@@ -837,6 +884,7 @@ pub fn merge_remote_nodes(
             entry.overflow_of = owner_tag;
             copy_str::<MAX_NODE_NAME_LEN>(&mut entry.node_name, &node.node_name);
             copy_str::<MAX_NODE_NS_LEN>(&mut entry.node_namespace, &node.node_namespace);
+            copy_str::<MAX_ENCLAVE_LEN>(&mut entry.node_enclave, &node.node_enclave);
         }
 
         for (chunk_idx, chunk) in node
@@ -966,6 +1014,7 @@ mod tests {
                 topic_type: "std_msgs/msg/String".into(),
                 node_name: "camera_node".into(),
                 node_namespace: "/sensors".into(),
+                gid: [0u8; 16],
             }],
             subscribed_topics: vec![PeerTopicInfo {
                 hash: 0x43,
@@ -985,11 +1034,13 @@ mod tests {
                 topic_type: "std_msgs/msg/Int32".into(),
                 node_name: "consumer_node".into(),
                 node_namespace: "/tools".into(),
+                gid: [0u8; 16],
             }],
             quic_port: 12345,
             quic_addrs: vec![[127, 0, 0, 1], [192, 168, 1, 1]],
             node_name: "my_node".into(),
             node_namespace: "/".into(),
+            node_enclave: "/robot".into(),
         }];
         let encoded = encode_sync_response(0, &nodes);
         let (dom, decoded) = decode_sync_response(&encoded).unwrap();
@@ -997,6 +1048,7 @@ mod tests {
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].node_id, 0x1001);
         assert_eq!(decoded[0].node_name, "my_node");
+        assert_eq!(decoded[0].node_enclave, "/robot");
         assert_eq!(decoded[0].published_topics[0].hash, 0x42);
         assert_eq!(decoded[0].published_topics[0].name, "topic_a");
         assert_eq!(decoded[0].published_topics[0].node_name, "camera_node");
@@ -1053,6 +1105,7 @@ mod tests {
             quic_addrs: vec![[172, 17, 0, 2]],
             node_name: "docker_node".into(),
             node_namespace: "/docker".into(),
+            node_enclave: "/".into(),
         }];
         let encoded = encode_sync_request_with_nodes(42, 0x9abc, &nodes);
 
@@ -1125,12 +1178,14 @@ mod tests {
                 topic_type: "std_msgs/msg/String".into(),
                 node_name: "remote_node".into(),
                 node_namespace: "/".into(),
+                gid: [0u8; 16],
             }],
             subscribed_topics: Vec::new(),
             quic_port: 17400,
             quic_addrs: vec![[192, 168, 1, 20]],
             node_name: "remote_node".into(),
             node_namespace: "/".into(),
+            node_enclave: "/".into(),
         };
 
         merge_remote_nodes(&shm, daemon_origin, 42, std::slice::from_ref(&remote));
@@ -1188,6 +1243,7 @@ mod tests {
             topic_type: "sensor_msgs/msg/Image".into(),
             node_name: "robcraft".into(),
             node_namespace: "/".into(),
+            gid: [0u8; 16],
         };
         let pub_total = MAX_TOPICS_PER_NODE + 5;
         let sub_total = MAX_TOPICS_PER_NODE + 3;
@@ -1200,6 +1256,7 @@ mod tests {
             quic_addrs: vec![[192, 168, 1, 20]],
             node_name: "robcraft".into(),
             node_namespace: "/".into(),
+            node_enclave: "/".into(),
         };
 
         let encoded = encode_sync_response(42, std::slice::from_ref(&node));
@@ -1257,6 +1314,7 @@ mod tests {
             quic_addrs: vec![[192, 168, 1, 20]],
             node_name: "remote_node".into(),
             node_namespace: "/".into(),
+            node_enclave: "/".into(),
         };
         let node42 = remote_node(0x111, 42);
         let node43 = remote_node(0x222, 43);

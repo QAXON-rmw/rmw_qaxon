@@ -52,9 +52,13 @@
 #define QAXON_FASTCDR_GET_LENGTH(cdr) (cdr).getSerializedDataLength()
 #endif
 
+#include "rosidl_runtime_cpp/message_initialization.hpp"
 #include "rosidl_typesupport_introspection_c/field_types.h"
 #include "rosidl_typesupport_introspection_c/identifier.h"
 #include "rosidl_typesupport_introspection_c/message_introspection.h"
+#include "rosidl_typesupport_introspection_cpp/field_types.hpp"
+#include "rosidl_typesupport_introspection_cpp/identifier.hpp"
+#include "rosidl_typesupport_introspection_cpp/message_introspection.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -184,6 +188,8 @@ extern int32_t qaxon_session_destroy(uint64_t session_id);
 extern int32_t qaxon_session_set_node_name(uint64_t session_id,
                                            const char *name,
                                            const char *namespace_);
+extern int32_t qaxon_session_set_enclave(uint64_t session_id,
+                                         const char *enclave);
 extern int32_t qaxon_session_register_node(uint64_t session_id,
                                            const char *name,
                                            const char *namespace_);
@@ -204,6 +210,13 @@ extern int32_t qaxon_session_create_publisher_with_qos(
     int32_t depth, uint64_t deadline_s, uint32_t deadline_ns,
     uint64_t lifespan_s, uint32_t lifespan_ns, int32_t liveliness,
     uint64_t liveliness_lease_s, uint32_t liveliness_lease_ns);
+extern int32_t qaxon_session_create_publisher_with_qos_and_gid(
+    uint64_t session_id, const char *topic, const char *topic_type,
+    int32_t reliability, int32_t durability, int32_t history_kind,
+    int32_t depth, uint64_t deadline_s, uint32_t deadline_ns,
+    uint64_t lifespan_s, uint32_t lifespan_ns, int32_t liveliness,
+    uint64_t liveliness_lease_s, uint32_t liveliness_lease_ns,
+    uint8_t *gid_out);
 extern int32_t qaxon_session_destroy_publisher(uint64_t session_id,
                                                const char *topic);
 extern int64_t
@@ -546,6 +559,8 @@ typedef struct qaxon_publisher_data {
   /// the typesupport on every publish cost a library lookup and error-state
   /// churn in the per-message path.
   const message_type_support_callbacks_t *callbacks;
+  /// Unique GID of this publisher endpoint.
+  uint8_t gid[16];
 } qaxon_publisher_data_t;
 
 /// Shared state between an endpoint and the on-new-data callback dispatcher.
@@ -1169,7 +1184,7 @@ parse_filter_expression(const std::string &expression,
   return true;
 }
 
-/// Get introspection members for a type support, or NULL if unavailable.
+/// Get C introspection members for a type support, or NULL if unavailable.
 static inline const rosidl_typesupport_introspection_c__MessageMembers *
 get_introspection_members(const rosidl_message_type_support_t *type_support) {
   if (!type_support)
@@ -1184,106 +1199,261 @@ get_introspection_members(const rosidl_message_type_support_t *type_support) {
   return NULL;
 }
 
-/// Read a field value from a ROS message struct using introspection metadata.
-/// Returns true if the field was found and read.
-static inline bool read_field_value(
-    const void *ros_message,
-    const rosidl_typesupport_introspection_c__MessageMember &member,
-    FilterConstraint::ValueType &out_type, int64_t &out_int, double &out_double,
-    std::string &out_str) {
-  const uint8_t *base =
-      static_cast<const uint8_t *>(ros_message) + member.offset_;
-  switch (member.type_id_) {
+/// Get C++ introspection members for a type support, or NULL if unavailable.
+static inline const rosidl_typesupport_introspection_cpp::MessageMembers *
+get_introspection_members_cpp(
+    const rosidl_message_type_support_t *type_support) {
+  if (!type_support)
+    return NULL;
+  const rosidl_message_type_support_t *ts = dispatch_message_typesupport(
+      type_support, rosidl_typesupport_introspection_cpp::typesupport_identifier);
+  if (ts && ts->data) {
+    return static_cast<
+        const rosidl_typesupport_introspection_cpp::MessageMembers *>(
+        ts->data);
+  }
+  rcutils_reset_error();
+  return NULL;
+}
+
+/// Storage layout of a scalar field read by a content filter. C and C++
+/// introspection share type ids and offsets; C++ strings are `std::string`
+/// objects while C strings are `char *` pointers.
+enum class QaxonFilterFieldStorage : uint8_t {
+  BOOL,
+  UINT8,
+  INT8,
+  UINT16,
+  INT16,
+  UINT32,
+  INT32,
+  UINT64,
+  INT64,
+  FLOAT32,
+  FLOAT64,
+  C_STRING,
+  CPP_STRING,
+};
+
+/// Resolved field metadata cached at filter-install time. Resolving the field
+/// table once avoids walking the introspection metadata per sample and lets
+/// the same evaluator run on both C and C++ message layouts.
+struct QaxonFilterField {
+  std::string name;
+  uint32_t offset;
+  QaxonFilterFieldStorage storage;
+};
+
+/// Parsed filter cache stored in `qaxon_subscription_data_t`.
+struct QaxonFilterCache {
+  std::vector<std::vector<FilterConstraint>> clauses;
+  std::vector<QaxonFilterField> fields;
+  size_t message_size = 0;
+  const rosidl_typesupport_introspection_c__MessageMembers *c_members =
+      nullptr;
+  const rosidl_typesupport_introspection_cpp::MessageMembers *cpp_members =
+      nullptr;
+};
+
+/// Map an introspection type id to the storage needed to read it.
+static inline bool qaxon_filter_field_storage(uint8_t type_id, bool cpp_string,
+                                              bool is_array,
+                                              QaxonFilterFieldStorage &out) {
+  if (is_array) {
+    return false;
+  }
+  switch (type_id) {
   case rosidl_typesupport_introspection_c__ROS_TYPE_BOOL:
-    out_type = FilterConstraint::INT64;
-    out_int = *reinterpret_cast<const bool *>(base) ? 1 : 0;
+    out = QaxonFilterFieldStorage::BOOL;
     return true;
   case rosidl_typesupport_introspection_c__ROS_TYPE_OCTET:
   case rosidl_typesupport_introspection_c__ROS_TYPE_UINT8:
-    out_type = FilterConstraint::INT64;
-    out_int = *reinterpret_cast<const uint8_t *>(base);
+    out = QaxonFilterFieldStorage::UINT8;
     return true;
   case rosidl_typesupport_introspection_c__ROS_TYPE_INT8:
   case rosidl_typesupport_introspection_c__ROS_TYPE_CHAR:
+    out = QaxonFilterFieldStorage::INT8;
+    return true;
+  case rosidl_typesupport_introspection_c__ROS_TYPE_UINT16:
+    out = QaxonFilterFieldStorage::UINT16;
+    return true;
+  case rosidl_typesupport_introspection_c__ROS_TYPE_INT16:
+    out = QaxonFilterFieldStorage::INT16;
+    return true;
+  case rosidl_typesupport_introspection_c__ROS_TYPE_UINT32:
+    out = QaxonFilterFieldStorage::UINT32;
+    return true;
+  case rosidl_typesupport_introspection_c__ROS_TYPE_INT32:
+    out = QaxonFilterFieldStorage::INT32;
+    return true;
+  case rosidl_typesupport_introspection_c__ROS_TYPE_UINT64:
+    out = QaxonFilterFieldStorage::UINT64;
+    return true;
+  case rosidl_typesupport_introspection_c__ROS_TYPE_INT64:
+    out = QaxonFilterFieldStorage::INT64;
+    return true;
+  case rosidl_typesupport_introspection_c__ROS_TYPE_FLOAT:
+    out = QaxonFilterFieldStorage::FLOAT32;
+    return true;
+  case rosidl_typesupport_introspection_c__ROS_TYPE_DOUBLE:
+    out = QaxonFilterFieldStorage::FLOAT64;
+    return true;
+  case rosidl_typesupport_introspection_c__ROS_TYPE_STRING:
+    out = cpp_string ? QaxonFilterFieldStorage::CPP_STRING
+                     : QaxonFilterFieldStorage::C_STRING;
+    return true;
+  default:
+    return false;
+  }
+}
+
+/// Populate a filter cache from C or C++ introspection metadata. Prefer the
+/// layout that matches the type-support handle, then fall back to the other.
+static inline bool qaxon_init_filter_cache(
+    const rosidl_message_type_support_t *type_support,
+    QaxonFilterCache &cache) {
+  if (!type_support) {
+    return false;
+  }
+  const bool prefer_c =
+      is_c_typesupport(type_support->typesupport_identifier);
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    const bool use_c = (attempt == 0) ? prefer_c : !prefer_c;
+    if (use_c) {
+      const auto *members = get_introspection_members(type_support);
+      if (!members) {
+        continue;
+      }
+      cache.c_members = members;
+      cache.cpp_members = nullptr;
+      cache.message_size = members->size_of_;
+      for (uint32_t i = 0; i < members->member_count_; ++i) {
+        const auto &member = members->members_[i];
+        QaxonFilterFieldStorage storage;
+        if (!member.name_ ||
+            !qaxon_filter_field_storage(member.type_id_, false,
+                                        member.is_array_, storage)) {
+          continue;
+        }
+        cache.fields.push_back(
+            QaxonFilterField{member.name_, member.offset_, storage});
+      }
+      return true;
+    }
+    const auto *members = get_introspection_members_cpp(type_support);
+    if (!members) {
+      continue;
+    }
+    cache.cpp_members = members;
+    cache.c_members = nullptr;
+    cache.message_size = members->size_of_;
+    for (uint32_t i = 0; i < members->member_count_; ++i) {
+      const auto &member = members->members_[i];
+      QaxonFilterFieldStorage storage;
+      if (!member.name_ ||
+          !qaxon_filter_field_storage(member.type_id_, true, member.is_array_,
+                                      storage)) {
+        continue;
+      }
+      cache.fields.push_back(
+          QaxonFilterField{member.name_, member.offset_, storage});
+    }
+    return true;
+  }
+  return false;
+}
+
+/// Read a field value from a ROS message struct using resolved metadata.
+/// Returns true if the field was found and read.
+static inline bool read_field_value(
+    const void *ros_message, const QaxonFilterField &field,
+    FilterConstraint::ValueType &out_type, int64_t &out_int, double &out_double,
+    std::string &out_str) {
+  const uint8_t *base =
+      static_cast<const uint8_t *>(ros_message) + field.offset;
+  switch (field.storage) {
+  case QaxonFilterFieldStorage::BOOL:
+    out_type = FilterConstraint::INT64;
+    out_int = *reinterpret_cast<const bool *>(base) ? 1 : 0;
+    return true;
+  case QaxonFilterFieldStorage::UINT8:
+    out_type = FilterConstraint::INT64;
+    out_int = *reinterpret_cast<const uint8_t *>(base);
+    return true;
+  case QaxonFilterFieldStorage::INT8:
     out_type = FilterConstraint::INT64;
     out_int = *reinterpret_cast<const int8_t *>(base);
     return true;
-  case rosidl_typesupport_introspection_c__ROS_TYPE_UINT16:
+  case QaxonFilterFieldStorage::UINT16:
     out_type = FilterConstraint::INT64;
     out_int = *reinterpret_cast<const uint16_t *>(base);
     return true;
-  case rosidl_typesupport_introspection_c__ROS_TYPE_INT16:
+  case QaxonFilterFieldStorage::INT16:
     out_type = FilterConstraint::INT64;
     out_int = *reinterpret_cast<const int16_t *>(base);
     return true;
-  case rosidl_typesupport_introspection_c__ROS_TYPE_UINT32:
+  case QaxonFilterFieldStorage::UINT32:
     out_type = FilterConstraint::INT64;
     out_int = *reinterpret_cast<const uint32_t *>(base);
     return true;
-  case rosidl_typesupport_introspection_c__ROS_TYPE_INT32:
+  case QaxonFilterFieldStorage::INT32:
     out_type = FilterConstraint::INT64;
     out_int = *reinterpret_cast<const int32_t *>(base);
     return true;
-  case rosidl_typesupport_introspection_c__ROS_TYPE_UINT64:
+  case QaxonFilterFieldStorage::UINT64:
     out_type = FilterConstraint::INT64;
     out_int = static_cast<int64_t>(*reinterpret_cast<const uint64_t *>(base));
     return true;
-  case rosidl_typesupport_introspection_c__ROS_TYPE_INT64:
+  case QaxonFilterFieldStorage::INT64:
     out_type = FilterConstraint::INT64;
     out_int = *reinterpret_cast<const int64_t *>(base);
     return true;
-  case rosidl_typesupport_introspection_c__ROS_TYPE_FLOAT: {
+  case QaxonFilterFieldStorage::FLOAT32: {
     float f = 0.0f;
     memcpy(&f, base, sizeof(f));
     out_type = FilterConstraint::DOUBLE;
     out_double = f;
     return true;
   }
-  case rosidl_typesupport_introspection_c__ROS_TYPE_DOUBLE: {
+  case QaxonFilterFieldStorage::FLOAT64: {
     double d = 0.0;
     memcpy(&d, base, sizeof(d));
     out_type = FilterConstraint::DOUBLE;
     out_double = d;
     return true;
   }
-  case rosidl_typesupport_introspection_c__ROS_TYPE_STRING: {
+  case QaxonFilterFieldStorage::C_STRING: {
     const char *str = *reinterpret_cast<const char *const *>(base);
     out_type = FilterConstraint::STRING;
     out_str = str ? str : "";
     return true;
   }
-  default:
-    return false;
+  case QaxonFilterFieldStorage::CPP_STRING: {
+    const auto *str = reinterpret_cast<const std::string *>(base);
+    out_type = FilterConstraint::STRING;
+    out_str = *str;
+    return true;
   }
+  }
+  return false;
 }
-
-/// Parsed filter cache stored in `qaxon_subscription_data_t`.
-struct QaxonFilterCache {
-  std::vector<std::vector<FilterConstraint>> clauses;
-  const rosidl_typesupport_introspection_c__MessageMembers *members;
-};
 
 /// Evaluate a single constraint against a ROS message.
 /// Returns true if the message satisfies the constraint.
-static inline bool evaluate_constraint(
-    const void *ros_message,
-    const rosidl_typesupport_introspection_c__MessageMembers *members,
-    const FilterConstraint &c) {
-  // Find member by name
-  for (uint32_t i = 0; i < members->member_count_; i++) {
-    if (members->members_[i].name_ &&
-        c.field_name == members->members_[i].name_) {
+static inline bool evaluate_constraint(const void *ros_message,
+                                       const QaxonFilterCache &cache,
+                                       const FilterConstraint &c) {
+  for (const auto &field : cache.fields) {
+    if (c.field_name == field.name) {
       FilterConstraint::ValueType field_type;
       int64_t field_int = 0;
       double field_double = 0.0;
       std::string field_str;
-      if (!read_field_value(ros_message, members->members_[i], field_type,
-                            field_int, field_double, field_str))
+      if (!read_field_value(ros_message, field, field_type, field_int,
+                            field_double, field_str))
         return false;
-      // Compare
       if (c.value_type == FilterConstraint::STRING ||
           field_type == FilterConstraint::STRING) {
-        // String comparison
         int cmp = field_str.compare(c.str_val);
         switch (c.op) {
         case FilterOp::EQ:
@@ -1301,7 +1471,6 @@ static inline bool evaluate_constraint(
         }
       } else if (c.value_type == FilterConstraint::DOUBLE ||
                  field_type == FilterConstraint::DOUBLE) {
-        // Float comparison
         double fv = (field_type == FilterConstraint::DOUBLE)
                         ? field_double
                         : static_cast<double>(field_int);
@@ -1323,7 +1492,6 @@ static inline bool evaluate_constraint(
           return fv >= cv;
         }
       } else {
-        // Integer comparison
         switch (c.op) {
         case FilterOp::EQ:
           return field_int == c.int_val;
@@ -1339,10 +1507,9 @@ static inline bool evaluate_constraint(
           return field_int >= c.int_val;
         }
       }
-      return false; // unknown op
+      return false;
     }
   }
-  // Field not found — constraint fails
   return false;
 }
 
@@ -1350,16 +1517,14 @@ static inline bool evaluate_constraint(
 /// Returns true if the message passes the filter (or no filter is set).
 /// `clauses` is disjunctive normal form, so the message passes when any
 /// clause's constraints all match.
-static inline bool evaluate_filter(
-    const void *ros_message,
-    const rosidl_typesupport_introspection_c__MessageMembers *members,
-    const std::vector<std::vector<FilterConstraint>> &clauses) {
-  if (clauses.empty())
+static inline bool evaluate_filter(const void *ros_message,
+                                   const QaxonFilterCache &cache) {
+  if (cache.clauses.empty())
     return true;
-  for (const auto &clause : clauses) {
+  for (const auto &clause : cache.clauses) {
     bool all_match = true;
     for (const auto &c : clause) {
-      if (!evaluate_constraint(ros_message, members, c)) {
+      if (!evaluate_constraint(ros_message, cache, c)) {
         all_match = false;
         break;
       }
@@ -1368,6 +1533,44 @@ static inline bool evaluate_filter(
       return true;
   }
   return false;
+}
+
+/// Evaluate a content filter on a serialized CDR sample. Deserializes into a
+/// temporary message initialized from the introspection metadata so serialized
+/// and dynamic take paths honor the same filters as typed rmw_take.
+static inline bool qaxon_filter_accepts_serialized(
+    const QaxonFilterCache *cache,
+    const message_type_support_callbacks_t *callbacks, const uint8_t *buffer,
+    uint32_t length) {
+  if (!cache || cache->clauses.empty())
+    return true;
+  if (!callbacks || cache->message_size == 0)
+    return true;
+  void *message = malloc(cache->message_size);
+  if (!message)
+    return false;
+  bool initialized = false;
+  if (cache->c_members && cache->c_members->init_function) {
+    cache->c_members->init_function(message, ROSIDL_RUNTIME_C_MSG_INIT_ALL);
+    initialized = true;
+  } else if (cache->cpp_members && cache->cpp_members->init_function) {
+    cache->cpp_members->init_function(
+        message, rosidl_runtime_cpp::MessageInitialization::ALL);
+    initialized = true;
+  }
+  bool accepted = false;
+  if (initialized && deserialize_message(callbacks, buffer, length, message)) {
+    accepted = evaluate_filter(message, *cache);
+  }
+  if (initialized) {
+    if (cache->c_members && cache->c_members->fini_function) {
+      cache->c_members->fini_function(message);
+    } else if (cache->cpp_members && cache->cpp_members->fini_function) {
+      cache->cpp_members->fini_function(message);
+    }
+  }
+  free(message);
+  return accepted;
 }
 
 #endif // RMW_QAXON__INTERNAL_HPP_

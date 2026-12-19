@@ -568,70 +568,86 @@ rmw_ret_t rmw_take_serialized_message_with_info(
 
   uint32_t out_len = 0;
   int64_t source_ts = 0, recv_ts = 0, seq_num = 0;
-  int32_t ret = -1;
-  for (int resize_attempt = 0; resize_attempt < 8; ++resize_attempt) {
-    out_len = static_cast<uint32_t>(serialized_message->buffer_capacity);
-    ret = qaxon_session_take_serialized_message_with_info_next(
-        data->session_id, data->topic_name, &data->next_seq,
-        serialized_message->buffer, &out_len, &source_ts, &recv_ts, &seq_num);
-    if (ret == 0) {
-      break;
+  auto *filter_cache = static_cast<QaxonFilterCache *>(data->filter_cache);
+  const bool has_filter =
+      filter_cache != nullptr && !filter_cache->clauses.empty();
+  for (int attempts = 0; attempts < 1024; ++attempts) {
+    int32_t ret = -1;
+    for (int resize_attempt = 0; resize_attempt < 8; ++resize_attempt) {
+      out_len = static_cast<uint32_t>(serialized_message->buffer_capacity);
+      ret = qaxon_session_take_serialized_message_with_info_next(
+          data->session_id, data->topic_name, &data->next_seq,
+          serialized_message->buffer, &out_len, &source_ts, &recv_ts,
+          &seq_num);
+      if (ret == 0) {
+        break;
+      }
+      if (out_len <= serialized_message->buffer_capacity) {
+        break;
+      }
+      r = qaxon_ensure_serialized_message_capacity(serialized_message, out_len);
+      if (r != RMW_RET_OK) {
+        *taken = false;
+        return r;
+      }
     }
-    if (out_len <= serialized_message->buffer_capacity) {
-      break;
-    }
-    r = qaxon_ensure_serialized_message_capacity(serialized_message, out_len);
-    if (r != RMW_RET_OK) {
-      *taken = false;
-      return r;
-    }
-  }
 
-  if (ret == -1) {
-    *taken = false;
-    serialized_message->buffer_length = 0;
-    RMW_SET_ERROR_MSG(
-        "qaxon_session_take_serialized_message_with_info_next failed");
-    return RMW_RET_ERROR;
-  }
-  if (ret == -2) {
-    *taken = false;
-    serialized_message->buffer_length = 0;
-    RMW_SET_ERROR_MSG(
-        "serialized message larger than maximum supported buffer");
-    return RMW_RET_ERROR;
-  }
-  // -4 means the sample was skipped after a receive error; the cursor has
-  // advanced and no sample is returned.
-  if (ret == -3 || ret == -4) {
-    *taken = false;
-    serialized_message->buffer_length = 0;
+    if (ret == -1) {
+      *taken = false;
+      serialized_message->buffer_length = 0;
+      RMW_SET_ERROR_MSG(
+          "qaxon_session_take_serialized_message_with_info_next failed");
+      return RMW_RET_ERROR;
+    }
+    if (ret == -2) {
+      *taken = false;
+      serialized_message->buffer_length = 0;
+      RMW_SET_ERROR_MSG(
+          "serialized message larger than maximum supported buffer");
+      return RMW_RET_ERROR;
+    }
+    if (ret == -4) {
+      continue; // skipped after a receive error
+    }
+    if (ret == -3) {
+      *taken = false;
+      serialized_message->buffer_length = 0;
+      return RMW_RET_OK;
+    }
+    if (has_filter &&
+        !qaxon_filter_accepts_serialized(filter_cache, data->callbacks,
+                                         serialized_message->buffer,
+                                         out_len)) {
+      continue; // filtered out — try the next queued sample
+    }
+    *taken = true;
+    serialized_message->buffer_length = out_len;
+    message_info->received_timestamp = recv_ts;
+    message_info->publication_sequence_number = seq_num;
+    message_info->reception_sequence_number = seq_num;
+    message_info->from_intra_process = false;
+    // The per-sequence publisher GID and wall-clock publish timestamp are the
+    // real values recorded by the producing session (falling back to the
+    // topic-level GID / receive time when unavailable, e.g. for remote
+    // samples that do not carry them on the wire).
+    int64_t real_source_ts = 0;
+    if (qaxon_session_publish_timestamp(data->session_id, data->topic_name,
+                                        seq_num, &real_source_ts) == 0 &&
+        real_source_ts > 0) {
+      message_info->source_timestamp = real_source_ts;
+    } else {
+      message_info->source_timestamp = recv_ts;
+    }
+    message_info->publisher_gid.implementation_identifier = "rmw_qaxon";
+    if (qaxon_session_publisher_gid_for_seq(
+            data->session_id, data->topic_name, seq_num,
+            message_info->publisher_gid.data) != 0) {
+      memset(message_info->publisher_gid.data, 0, RMW_GID_STORAGE_SIZE);
+    }
     return RMW_RET_OK;
   }
-  *taken = true;
-  serialized_message->buffer_length = out_len;
-  message_info->received_timestamp = recv_ts;
-  message_info->publication_sequence_number = seq_num;
-  message_info->reception_sequence_number = seq_num;
-  message_info->from_intra_process = false;
-  // The per-sequence publisher GID and wall-clock publish timestamp are the
-  // real values recorded by the producing session (falling back to the
-  // topic-level GID / receive time when unavailable, e.g. for remote
-  // samples that do not carry them on the wire).
-  int64_t real_source_ts = 0;
-  if (qaxon_session_publish_timestamp(data->session_id, data->topic_name,
-                                      seq_num, &real_source_ts) == 0 &&
-      real_source_ts > 0) {
-    message_info->source_timestamp = real_source_ts;
-  } else {
-    message_info->source_timestamp = recv_ts;
-  }
-  message_info->publisher_gid.implementation_identifier = "rmw_qaxon";
-  if (qaxon_session_publisher_gid_for_seq(
-          data->session_id, data->topic_name, seq_num,
-          message_info->publisher_gid.data) != 0) {
-    memset(message_info->publisher_gid.data, 0, RMW_GID_STORAGE_SIZE);
-  }
+  *taken = false;
+  serialized_message->buffer_length = 0;
   return RMW_RET_OK;
 }
 

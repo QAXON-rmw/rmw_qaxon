@@ -17,8 +17,10 @@ limits are documented in [`CRYPTOGRAPHY.md`](CRYPTOGRAPHY.md) and
 - `qkd` mode authenticates possession of an external PSK through the TLS
   binder. It has no independent Diffie-Hellman forward secrecy and is not a
   replacement for SROS2.
-- Discovery carries node names, topics, and QoS, but no enclave identity.
-  `rmw_get_node_names_with_enclaves` currently reports `/` for every node.
+- Discovery and peer graph sync carry node names, topics, QoS, and the
+  `rmw_init_options_t` enclave string, and `rmw_get_node_names_with_enclaves`
+  reports it. Discovery is still unauthenticated, and enclave identity is
+  informational rather than an enforced SROS2 authorization boundary.
 - There are publish/subscribe ACL environment variables, but no keystore,
   governance, permissions XML, enclave certificates, or per-topic
   authorization.
@@ -101,6 +103,10 @@ Tests:
 - `QAXON_TLS_CA_FILE` with missing cert/key fails at startup, not at first use.
 
 ### 2. Enclave identity propagation
+
+Status: identity propagation through `rmw_init_options`, SHM discovery, peer
+graph sync, and `rmw_get_node_names_with_enclaves` is implemented; enclave
+authorization enforcement remains part of the permissions work below.
 
 - Read the enclave from `rmw_init_options_t` in `rmw_init`.
 - Store it in the session and include it in the local discovery node entry.

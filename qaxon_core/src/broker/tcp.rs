@@ -707,28 +707,51 @@ impl TcpLinkManager {
                 // Uncompressed classic-mode frames can be read straight into
                 // the destination ring slot.
                 if classic_identity {
+                    use crate::broker::wire::{
+                        split_source_meta, SOURCE_META_MAX_HEADER_LEN, SOURCE_QOS_HEADER_LEN,
+                    };
                     let payload_len = wire_len - 1;
-                    if let Some(mut write) = sink.begin(domain, topic, payload_len) {
-                        let mut ok = true;
-                        for index in 0..write.fragment_count() {
-                            let Some(fragment) = write.fragment_mut(index) else {
-                                ok = false;
-                                break;
-                            };
-                            match tokio::time::timeout(
-                                STREAM_IDLE_TIMEOUT,
-                                reader.read_exact(fragment),
-                            )
-                            .await
-                            {
-                                Ok(Ok(_)) => {}
-                                Ok(Err(_)) | Err(_) => {
-                                    ok = false;
-                                    break;
-                                }
-                            }
+                    let prefix_len = payload_len.min(SOURCE_META_MAX_HEADER_LEN);
+                    let mut prefix = [0u8; SOURCE_META_MAX_HEADER_LEN];
+                    if prefix_len > 0 {
+                        match tokio::time::timeout(
+                            STREAM_IDLE_TIMEOUT,
+                            reader.read_exact(&mut prefix[..prefix_len]),
+                        )
+                        .await
+                        {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(_)) | Err(_) => break,
                         }
-                        if ok {
+                    }
+                    let (source_qos, source_gid, _) = split_source_meta(&prefix[..prefix_len]);
+                    let header_len = if source_gid.is_some() {
+                        SOURCE_META_MAX_HEADER_LEN
+                    } else if source_qos.is_some() {
+                        SOURCE_QOS_HEADER_LEN
+                    } else {
+                        0
+                    };
+                    if let Some(mut write) = sink.begin_with_meta(
+                        domain,
+                        topic,
+                        payload_len - header_len,
+                        source_qos,
+                        source_gid,
+                    ) {
+                        let initial = if header_len == 0 {
+                            &prefix[..prefix_len]
+                        } else {
+                            &[]
+                        };
+                        if write_inject_prefix_and_tcp(
+                            &mut write,
+                            initial,
+                            &mut reader,
+                            payload_len - prefix_len,
+                        )
+                        .await
+                        {
                             if write.commit_if_current().is_none() {
                                 tracing::warn!(domain, topic, "dropping stale in-place TCP frame");
                             }
@@ -736,6 +759,38 @@ impl TcpLinkManager {
                         }
                         break;
                     }
+                    let mut wire = Vec::with_capacity(wire_len.min(64 * 1024));
+                    wire.push(0);
+                    wire.extend_from_slice(&prefix[..prefix_len]);
+                    let mut remaining = payload_len - prefix_len;
+                    while remaining > 0 {
+                        let take = remaining.min(64 * 1024);
+                        let start = wire.len();
+                        wire.resize(start + take, 0);
+                        match tokio::time::timeout(
+                            STREAM_IDLE_TIMEOUT,
+                            reader.read_exact(&mut wire[start..]),
+                        )
+                        .await
+                        {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(_)) | Err(_) => break,
+                        }
+                        remaining -= take;
+                    }
+                    if remaining != 0 {
+                        break;
+                    }
+                    self.handle_topic_frame(
+                        TopicFrame {
+                            domain_id: domain,
+                            topic_hash: topic,
+                            data: wire,
+                        },
+                        sink,
+                    )
+                    .await;
+                    continue;
                 }
                 let mut wire = vec![0u8; wire_len];
                 wire[0] = 0;
@@ -921,7 +976,14 @@ impl TcpLinkManager {
                 return;
             }
         };
-        sink.deliver(frame.domain_id, frame.topic_hash, &data);
+        let (source_qos, source_gid, payload) = crate::broker::wire::split_source_meta(&data);
+        sink.deliver_with_meta(
+            frame.domain_id,
+            frame.topic_hash,
+            payload,
+            source_qos,
+            source_gid,
+        );
     }
 
     pub async fn send_topic_mode(
@@ -1319,6 +1381,48 @@ impl TcpLinkManager {
     }
 }
 
+/// Fill a reserved TCP ring span from a buffered prefix followed by the socket.
+async fn write_inject_prefix_and_tcp<R: AsyncRead + Unpin>(
+    write: &mut crate::broker::bridge::InjectWrite,
+    prefix: &[u8],
+    reader: &mut R,
+    mut remaining: usize,
+) -> bool {
+    let mut prefix_pos = 0usize;
+    for index in 0..write.fragment_count() {
+        let Some(fragment) = write.fragment_mut(index) else {
+            return false;
+        };
+        let mut filled = 0usize;
+        if prefix_pos < prefix.len() {
+            let take = (prefix.len() - prefix_pos).min(fragment.len());
+            fragment[..take].copy_from_slice(&prefix[prefix_pos..prefix_pos + take]);
+            prefix_pos += take;
+            filled += take;
+        }
+        if filled < fragment.len() {
+            let want = (fragment.len() - filled).min(remaining);
+            if want > 0 {
+                match tokio::time::timeout(
+                    STREAM_IDLE_TIMEOUT,
+                    reader.read_exact(&mut fragment[filled..filled + want]),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(_)) | Err(_) => return false,
+                }
+                remaining -= want;
+                filled += want;
+            }
+        }
+        if filled != fragment.len() {
+            return false;
+        }
+    }
+    prefix_pos == prefix.len() && remaining == 0
+}
+
 /// Decode a compressed payload straight into a reserved destination ring span.
 /// Returns false when the sink cannot reserve the span or the payload is not a
 /// valid zstd frame of the declared length; the caller then falls back to the
@@ -1330,18 +1434,48 @@ fn inject_compressed(
     original_len: usize,
     compressed: &[u8],
 ) -> bool {
-    let Some(mut write) = sink.begin(domain, topic, original_len) else {
-        return false;
+    use crate::broker::wire::{
+        split_source_meta, SOURCE_META_MAX_HEADER_LEN, SOURCE_QOS_HEADER_LEN,
     };
     let Ok(mut decoder) = zstd::stream::read::Decoder::new(compressed) else {
         return false;
     };
+    let probe_len = original_len.min(SOURCE_META_MAX_HEADER_LEN);
+    let mut prefix = [0u8; SOURCE_META_MAX_HEADER_LEN];
+    let mut filled_prefix = 0usize;
+    while filled_prefix < probe_len {
+        match std::io::Read::read(&mut decoder, &mut prefix[filled_prefix..probe_len]) {
+            Ok(0) => return false,
+            Ok(read) => filled_prefix += read,
+            Err(_) => return false,
+        }
+    }
+    let (source_qos, source_gid, _) = split_source_meta(&prefix[..filled_prefix]);
+    let header_len = if source_gid.is_some() {
+        SOURCE_META_MAX_HEADER_LEN
+    } else if source_qos.is_some() {
+        SOURCE_QOS_HEADER_LEN
+    } else {
+        0
+    };
+    let logical_len = original_len - header_len;
+    let Some(mut write) = sink.begin_with_meta(domain, topic, logical_len, source_qos, source_gid)
+    else {
+        return false;
+    };
+    let mut prefix_pos = header_len;
     let mut total = 0usize;
     for index in 0..write.fragment_count() {
         let Some(fragment) = write.fragment_mut(index) else {
             return false;
         };
         let mut filled = 0usize;
+        if prefix_pos < filled_prefix {
+            let take = (filled_prefix - prefix_pos).min(fragment.len());
+            fragment[..take].copy_from_slice(&prefix[prefix_pos..prefix_pos + take]);
+            prefix_pos += take;
+            filled += take;
+        }
         while filled < fragment.len() {
             match std::io::Read::read(&mut decoder, &mut fragment[filled..]) {
                 Ok(0) => break,
@@ -1354,7 +1488,7 @@ fn inject_compressed(
         }
         total += filled;
     }
-    if total != original_len {
+    if total != logical_len {
         return false;
     }
     let mut trailing = [0u8; 1];
@@ -1486,11 +1620,32 @@ mod tests {
 
     impl crate::broker::link::TopicReceiver for DirectReceiver {
         fn deliver(&self, domain: u32, topic: u64, data: &[u8]) {
+            self.deliver_with_meta(domain, topic, data, None, None);
+        }
+
+        fn deliver_with_qos(
+            &self,
+            domain: u32,
+            topic: u64,
+            data: &[u8],
+            source_qos: Option<crate::types::SourceQos>,
+        ) {
+            self.deliver_with_meta(domain, topic, data, source_qos, None);
+        }
+
+        fn deliver_with_meta(
+            &self,
+            domain: u32,
+            topic: u64,
+            data: &[u8],
+            source_qos: Option<crate::types::SourceQos>,
+            source_gid: Option<[u8; 16]>,
+        ) {
             crate::broker::bridge::wait_for_ring_space(&self.bridge, domain, topic, data.len());
             self.bridge
                 .lock()
                 .unwrap()
-                .inject_no_wait(domain, topic, data);
+                .inject_no_wait_with_meta(domain, topic, data, source_qos, source_gid);
         }
 
         fn begin(
@@ -1499,10 +1654,31 @@ mod tests {
             topic: u64,
             total: usize,
         ) -> Option<crate::broker::bridge::InjectWrite> {
+            self.begin_with_meta(domain, topic, total, None, None)
+        }
+
+        fn begin_with_qos(
+            &self,
+            domain: u32,
+            topic: u64,
+            total: usize,
+            source_qos: Option<crate::types::SourceQos>,
+        ) -> Option<crate::broker::bridge::InjectWrite> {
+            self.begin_with_meta(domain, topic, total, source_qos, None)
+        }
+
+        fn begin_with_meta(
+            &self,
+            domain: u32,
+            topic: u64,
+            total: usize,
+            source_qos: Option<crate::types::SourceQos>,
+            source_gid: Option<[u8; 16]>,
+        ) -> Option<crate::broker::bridge::InjectWrite> {
             self.bridge
                 .lock()
                 .unwrap()
-                .begin_inject(domain, topic, total)
+                .begin_inject_with_meta(domain, topic, total, source_qos, source_gid)
         }
     }
 
@@ -1872,6 +2048,127 @@ mod tests {
         let n = ring.receive(0, &mut out).unwrap();
         assert_eq!(n, payload.len());
         assert_eq!(out, payload);
+    }
+
+    #[test]
+    fn compressed_payload_strips_and_applies_source_qos() {
+        use crate::broker::bridge::{RingBridge, TopicKind};
+
+        let name = format!("broker_tcp_compressed_qos_{}", std::process::id());
+        let ring = Arc::new(crate::local::LocalPubSub::new(&name, 16, 8192, false).unwrap());
+        let bridge = Arc::new(Mutex::new(RingBridge::new(Box::new(|_, _, _, _, _| {}))));
+        bridge.lock().unwrap().reconcile(&[RingBridge::interest(
+            0,
+            0x7b,
+            TopicKind::PubSub,
+            16,
+            8192,
+            false,
+            Some(name),
+            Vec::new(),
+        )]);
+        let sink: TopicSink = Arc::new(DirectReceiver {
+            bridge: bridge.clone(),
+        });
+
+        let qos = crate::types::SourceQos {
+            tag: crate::types::SOURCE_QOS_VALID
+                | crate::types::SOURCE_QOS_RELIABLE
+                | crate::types::SOURCE_QOS_TRANSIENT_LOCAL,
+            deadline_ns: 250_000_000,
+            lifespan_ns: 5_000_000_000,
+            lease_ns: 750_000_000,
+        };
+        let gid = [0x2bu8; 16];
+        let payload = vec![0u8; 2048];
+        let wrapped = crate::broker::wire::wrap_source_meta(&payload, Some(qos), Some(gid));
+        let compressed = zstd::bulk::compress(&wrapped, 1).unwrap();
+        assert!(inject_compressed(
+            &sink,
+            0,
+            0x7b,
+            wrapped.len(),
+            &compressed
+        ));
+
+        let mut out = vec![0u8; payload.len()];
+        let n = ring.receive(0, &mut out).unwrap();
+        assert_eq!(n, payload.len());
+        assert_eq!(out, payload);
+        assert_eq!(ring.source_qos_at(0), Some(qos));
+        assert_eq!(ring.source_gid_at(0), Some(gid));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn plaintext_link_preserves_source_qos_for_raw_and_compressed_frames() {
+        use crate::broker::bridge::{RingBridge, TopicKind};
+
+        let mut a_config = config(1);
+        a_config.transport = BrokerTransport::TcpPlain;
+        let mut b_config = config(2);
+        b_config.transport = BrokerTransport::TcpPlain;
+        let a = TcpLinkManager::bind(0, a_config).await.unwrap();
+        let b = TcpLinkManager::bind(0, b_config).await.unwrap();
+        let name = format!("broker_tcp_link_qos_{}", std::process::id());
+        let ring = Arc::new(crate::local::LocalPubSub::new(&name, 8, 8192, false).unwrap());
+        let bridge = Arc::new(Mutex::new(RingBridge::new(Box::new(|_, _, _, _, _| {}))));
+        bridge.lock().unwrap().reconcile(&[RingBridge::interest(
+            0,
+            0x7c,
+            TopicKind::PubSub,
+            8,
+            8192,
+            false,
+            Some(name),
+            Vec::new(),
+        )]);
+        b.spawn_accept_with_topic_sink(Arc::new(DirectReceiver {
+            bridge: bridge.clone(),
+        }));
+        connect_managers(&a, &b).await;
+
+        let qos = crate::types::SourceQos {
+            tag: crate::types::SOURCE_QOS_VALID | crate::types::SOURCE_QOS_RELIABLE,
+            deadline_ns: u64::MAX,
+            lifespan_ns: 1_000_000_000,
+            lease_ns: u64::MAX,
+        };
+        let gid = [0x4du8; 16];
+        let frames = [b"raw qos payload".to_vec(), vec![0u8; 2048]];
+        for payload in &frames {
+            let data =
+                crate::broker::wire::wrap_source_meta(payload, Some(qos), Some(gid)).into_owned();
+            a.send_topic_mode(
+                2,
+                &TopicFrame {
+                    domain_id: 0,
+                    topic_hash: 0x7c,
+                    data,
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut out = vec![0u8; 8192];
+        for (seq, payload) in frames.iter().enumerate() {
+            loop {
+                match ring.receive(seq as u64, &mut out) {
+                    Ok(len) => {
+                        assert_eq!(&out[..len], payload.as_slice());
+                        assert_eq!(ring.source_qos_at(seq as u64), Some(qos));
+                        assert_eq!(ring.source_gid_at(seq as u64), Some(gid));
+                        break;
+                    }
+                    Err(_) if std::time::Instant::now() < deadline => {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    Err(error) => panic!("QoS frame timed out: {error}"),
+                }
+            }
+        }
     }
 
     #[test]

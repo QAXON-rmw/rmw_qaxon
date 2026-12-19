@@ -39,6 +39,22 @@ impl Session {
         acl.check(direction, &format!("{:x}", topic_hash))
     }
 
+    /// Check ACL for a service endpoint before its internal topic names have
+    /// been cached. Glob rules match either the service name or the internal
+    /// topic hash string, matching [`acl_allows`](Self::acl_allows).
+    pub(crate) fn acl_allows_service(
+        &self,
+        direction: AclDirection,
+        service_name: &str,
+        topic_hash: TopicHash,
+    ) -> bool {
+        if !self.acl_active.load(std::sync::atomic::Ordering::Relaxed) {
+            return true;
+        }
+        let acl = self.acl_engine.lock().unwrap();
+        acl.check(direction, service_name) || acl.check(direction, &format!("{:x}", topic_hash))
+    }
+
     /// Manually add a remote route for a topic.
     ///
     /// # Arguments
@@ -145,6 +161,18 @@ impl Session {
         topic_hash: TopicHash,
         qos: &QosProfile,
     ) -> Result<(), String> {
+        self.create_publisher_with_gid(topic_name, topic_type, topic_hash, qos)
+            .map(|_| ())
+    }
+
+    /// Create a publisher and return the unique endpoint GID assigned to it.
+    pub fn create_publisher_with_gid(
+        &self,
+        topic_name: &str,
+        topic_type: &str,
+        topic_hash: TopicHash,
+        qos: &QosProfile,
+    ) -> Result<[u8; 16], String> {
         let (slot_size, effective_depth) = topic_ring_layout(qos, qos.max_message_size);
         let name = super::local_channel_name(self.domain_id, topic_hash);
         let slot_size = slot_size.min(u32::MAX as usize) as u32;
@@ -206,7 +234,7 @@ impl Session {
             .unwrap()
             .entry(topic_hash)
             .or_default() += 1;
-        let gid = make_gid("pub", self.node_id, topic_hash);
+        let gid = self.next_endpoint_gid("pub", topic_hash);
         self.graph_cache.register_publisher(
             topic_hash,
             topic_name,
@@ -216,7 +244,7 @@ impl Session {
             gid,
         );
         self.add_published_topic(topic_hash);
-        self.register_published_topic_with_daemon(topic_hash, topic_name, topic_type, qos);
+        self.register_published_topic_with_daemon_gid(topic_hash, topic_name, topic_type, qos, gid);
         self.topic_name_cache
             .write()
             .unwrap()
@@ -266,7 +294,7 @@ impl Session {
             }
         }
         self.signal_graph_eventfds();
-        Ok(())
+        Ok(gid)
     }
 
     /// Destroy one publisher endpoint for a topic.
@@ -403,15 +431,17 @@ impl Session {
             .get(&topic_hash)
             .cloned()
             .ok_or("publisher not found")?;
-        if let Some(result) = self.try_direct_publish(topic_hash, data) {
-            return result;
-        }
         let publisher_qos = self
             .publisher_qos_cache
             .read()
             .unwrap()
             .get(&(self.node_id, topic_hash))
             .copied();
+        let source_qos =
+            publisher_qos.map(|qos| SourceQos::from_qos_profile(&QosProfile::from(qos)));
+        if let Some(result) = self.try_direct_publish(topic_hash, data, source_qos, publisher_gid) {
+            return result;
+        }
         let reliable = publisher_qos.is_some_and(|qos| qos.reliability == Reliability::Reliable);
         // Short KEEP_LAST streams are latest-wins. A slow display or inference
         // node must not throttle the camera; small control messages keep the
@@ -421,8 +451,6 @@ impl Session {
         if reliable && !streaming {
             let _ = pubsub.wait_for_space(data.len(), super::reliable_backpressure_timeout());
         }
-        let source_qos =
-            publisher_qos.map(|qos| SourceQos::from_qos_profile(&QosProfile::from(qos)));
         let seq = pubsub
             .publish_with_gid_and_source(data, publisher_gid, source_qos)
             .map_err(|e| e.to_string())?;
@@ -614,8 +642,9 @@ impl Session {
             let _ = pubsub.wait_for_space(max_len, super::reliable_backpressure_timeout());
         }
         let source_qos = SourceQos::from_qos_profile(&QosProfile::from(qos));
+        let source_gid = (publisher_gid != [0u8; 16]).then_some(publisher_gid);
         let mut write = pubsub
-            .begin_write_with_source(max_len, Some(source_qos))
+            .begin_write_with_source_and_gid(max_len, Some(source_qos), source_gid)
             .map_err(|error| error.to_string())?;
         let buffer = write
             .span_mut()
@@ -699,6 +728,8 @@ impl Session {
             } else {
                 DirectKind::ServiceResponse
             },
+            None,
+            [0u8; 16],
         )
     }
 
@@ -706,8 +737,16 @@ impl Session {
         &self,
         topic_hash: TopicHash,
         data: &[u8],
+        source_qos: Option<SourceQos>,
+        publisher_gid: [u8; 16],
     ) -> Option<Result<u64, String>> {
-        self.try_direct_publish_inner(topic_hash, data, crate::session::direct::DirectKind::Topic)
+        self.try_direct_publish_inner(
+            topic_hash,
+            data,
+            crate::session::direct::DirectKind::Topic,
+            source_qos,
+            publisher_gid,
+        )
     }
 
     fn try_direct_publish_inner(
@@ -715,6 +754,8 @@ impl Session {
         topic_hash: TopicHash,
         data: &[u8],
         kind: crate::session::direct::DirectKind,
+        source_qos: Option<SourceQos>,
+        publisher_gid: [u8; 16],
     ) -> Option<Result<u64, String>> {
         use crate::session::direct::{
             select_direct_targets, select_service_direct_targets, DirectKind,
@@ -810,11 +851,12 @@ impl Session {
                 slot.clone()
             };
             if let Some(sender) = sender {
+                let source_gid = (publisher_gid != [0u8; 16]).then_some(publisher_gid);
                 let result = if service {
                     // A service response must reach every matched client host.
-                    sender.send_all(&peers, topic_hash, data)
+                    sender.send_all_with_qos(&peers, topic_hash, data, source_qos, source_gid)
                 } else {
-                    sender.send(&peers, topic_hash, data)
+                    sender.send_with_qos(&peers, topic_hash, data, source_qos, source_gid)
                 };
                 match result {
                     Ok(()) => delivered = true,
@@ -845,7 +887,15 @@ impl Session {
                 slot.clone()
             };
             if let Some(bulk) = bulk {
-                match bulk.send(&hosts, self.domain_id, topic_hash, data) {
+                let source_gid = (publisher_gid != [0u8; 16]).then_some(publisher_gid);
+                match bulk.send_with_qos(
+                    &hosts,
+                    self.domain_id,
+                    topic_hash,
+                    data,
+                    source_qos,
+                    source_gid,
+                ) {
                     Ok(()) => delivered = true,
                     Err(error) => {
                         direct_failed = true;
@@ -1030,21 +1080,29 @@ impl Session {
         topic_hash: TopicHash,
         seq: u64,
     ) -> Result<[u8; 16], String> {
-        let pubs = self.publishers.lock().unwrap();
-        let pubsub = pubs.get(&topic_hash).ok_or("publisher not found")?;
-        let per_seq = pubsub.publisher_gids.lock().unwrap().get(&seq).copied();
-        match per_seq {
-            Some(gid) => Ok(gid),
-            None => {
-                let graph = self.graph_cache.local_publishers.read().unwrap();
-                graph
-                    .values()
-                    .flatten()
-                    .find(|e| e.topic_hash == topic_hash)
-                    .map(|e| e.gid)
-                    .ok_or("no publisher gid for topic".into())
+        let pubsub = {
+            let pubs = self.publishers.lock().unwrap();
+            if let Some(p) = pubs.get(&topic_hash) {
+                Some(p.clone())
+            } else {
+                self.subscriptions.lock().unwrap().get(&topic_hash).cloned()
             }
         }
+        .ok_or("publisher not found")?;
+        let per_seq = pubsub.publisher_gids.lock().unwrap().get(&seq).copied();
+        if let Some(gid) = per_seq {
+            return Ok(gid);
+        }
+        if let Some(gid) = pubsub.source_gid_at(seq) {
+            return Ok(gid);
+        }
+        let graph = self.graph_cache.local_publishers.read().unwrap();
+        graph
+            .values()
+            .flatten()
+            .find(|e| e.topic_hash == topic_hash)
+            .map(|e| e.gid)
+            .ok_or("no publisher gid for topic".into())
     }
 
     /// Return the source timestamp and publisher GID for a taken sample with
@@ -1055,18 +1113,31 @@ impl Session {
         topic_hash: TopicHash,
         seq: u64,
     ) -> Result<(Option<i64>, Option<[u8; 16]>), String> {
-        let pubs = self.publishers.lock().unwrap();
-        let pubsub = pubs.get(&topic_hash).ok_or("publisher not found")?;
+        let pubsub = {
+            let pubs = self.publishers.lock().unwrap();
+            if let Some(p) = pubs.get(&topic_hash) {
+                Some(p.clone())
+            } else {
+                self.subscriptions.lock().unwrap().get(&topic_hash).cloned()
+            }
+        }
+        .ok_or("publisher not found")?;
         let timestamp = pubsub.publish_timestamp(seq);
-        let per_seq = pubsub.publisher_gids.lock().unwrap().get(&seq).copied();
-        let gid = per_seq.or_else(|| {
-            let graph = self.graph_cache.local_publishers.read().unwrap();
-            graph
-                .values()
-                .flatten()
-                .find(|e| e.topic_hash == topic_hash)
-                .map(|e| e.gid)
-        });
+        let gid = pubsub
+            .publisher_gids
+            .lock()
+            .unwrap()
+            .get(&seq)
+            .copied()
+            .or_else(|| pubsub.source_gid_at(seq))
+            .or_else(|| {
+                let graph = self.graph_cache.local_publishers.read().unwrap();
+                graph
+                    .values()
+                    .flatten()
+                    .find(|e| e.topic_hash == topic_hash)
+                    .map(|e| e.gid)
+            });
         Ok((timestamp, gid))
     }
 

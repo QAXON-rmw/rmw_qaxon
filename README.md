@@ -326,12 +326,20 @@ over the existing discovery segment, so live nodes and rings survive; deleting
   id), not broadcast to every remote server.
 - Dynamic message types are supported on Jazzy and newer through
   `rmw_take_dynamic_message`, `rmw_take_dynamic_message_with_info`, and
-  `rmw_serialization_support_init`; Humble has no dynamic RMW API. C++-
-  typesupport content filtering is still limited. On-new and QoS event
-  callbacks are supported. Typed publisher and subscription loans are
-  supported through the message introspection type support.
-- Publisher GIDs are topic-scoped, and remote samples can report a zero GID;
-  enclaves are not propagated through the graph.
+  `rmw_serialization_support_init`; Humble has no dynamic RMW API. Content
+  filters work with C and C++ introspection type supports on typed, serialized,
+  and dynamic takes for scalar top-level fields; array/nested fields and `%N`
+  expression parameters are not evaluated. On-new and QoS event callbacks are
+  supported. Typed publisher and subscription loans are supported through the
+  message introspection type support.
+- Publisher/subscription GIDs are unique per endpoint and carried in SHM and
+  cross-host metadata. Enclaves from `rmw_init_options_t` are propagated through
+  the graph and returned by `rmw_get_node_names_with_enclaves`, but are
+  informational rather than an enforced authorization boundary.
+- A context with several nodes reports all local nodes and per-endpoint owners;
+  a remote peer sees the session's latest node identity for a process with no
+  endpoints. Multiple subscriptions with different QoS on one topic in one
+  session share the per-topic QoS cache.
 
 See [Architecture](docs/reference/ARCHITECTURE.md) and
 [Cryptography](docs/security/CRYPTOGRAPHY.md) for the exact behaviour and
@@ -346,6 +354,9 @@ source /opt/ros/humble/setup.bash
 colcon build --packages-select rmw_qaxon
 source install/setup.bash
 .github/scripts/functional_test.sh
+
+# Longer-running kill/respawn, daemon recovery, overflow, payload, QoS checks
+.github/scripts/stress_test.sh
 
 # Optional isolated cross-host broker pass
 QAXON_TWO_HOST_FUNCTIONAL=1 .github/scripts/functional_test.sh

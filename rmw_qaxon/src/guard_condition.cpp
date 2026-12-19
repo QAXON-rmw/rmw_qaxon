@@ -259,8 +259,7 @@ rmw_ret_t rmw_subscription_set_content_filter(
   if (new_expression && new_expression[0]) {
     auto *cache = new (std::nothrow) QaxonFilterCache();
     if (cache) {
-      cache->members = get_introspection_members(sub_data->type_support);
-      if (cache->members &&
+      if (qaxon_init_filter_cache(sub_data->type_support, *cache) &&
           parse_filter_expression(new_expression, cache->clauses)) {
         sub_data->filter_cache = cache;
       } else {

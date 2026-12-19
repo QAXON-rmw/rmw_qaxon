@@ -174,21 +174,70 @@ impl Session {
             .collect()
     }
 
-    /// Return sorted node names paired with their namespaces.
-    pub fn get_node_names_and_namespaces(&self) -> Vec<(String, String)> {
+    fn normalize_graph_namespace(ns: &str) -> String {
+        let trimmed = ns.trim_end_matches('/');
+        if trimmed.is_empty() {
+            "/".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    fn node_identity_matches(name: &str, ns: &str, want_name: &str, want_ns: &str) -> bool {
+        name == want_name
+            && Self::normalize_graph_namespace(ns) == Self::normalize_graph_namespace(want_ns)
+    }
+
+    fn topic_entry_owner_matches(
+        te: &crate::daemon::discovery_shm::TopicEntry,
+        entry_name: &str,
+        entry_ns: &str,
+        want_name: &str,
+        want_ns: &str,
+    ) -> bool {
+        let owner_name = fixed_cstr(&te.node_name, "");
+        let owner_ns = fixed_cstr(&te.node_namespace, "");
+        let name = if owner_name.is_empty() {
+            entry_name
+        } else {
+            owner_name.as_str()
+        };
+        let ns = if owner_ns.is_empty() {
+            entry_ns
+        } else {
+            owner_ns.as_str()
+        };
+        Self::node_identity_matches(name, ns, want_name, want_ns)
+    }
+
+    /// Return sorted `(name, namespace, enclave)` triples for all known nodes.
+    pub fn get_node_names_with_enclaves(&self) -> Vec<(String, String, String)> {
         self.wait_for_discovery();
-        let mut names = Vec::new();
+        let mut nodes: Vec<(String, String, String)> = Vec::new();
+        let local_enclave = self.graph_cache.enclave.read().unwrap().clone();
         {
-            let local_name = self.graph_cache.node_name.read().unwrap().clone();
-            if !local_name.is_empty() {
-                let local_ns = self.graph_cache.node_namespace.read().unwrap().clone();
-                names.push((local_name, local_ns));
+            let live = self.live_node_names.lock().unwrap().clone();
+            for (name, ns) in live {
+                if !name.is_empty() {
+                    let entry = (name, ns, local_enclave.clone());
+                    if !nodes.contains(&entry) {
+                        nodes.push(entry);
+                    }
+                }
+            }
+            let current_name = self.graph_cache.node_name.read().unwrap().clone();
+            if !current_name.is_empty() {
+                let current_ns = self.graph_cache.node_namespace.read().unwrap().clone();
+                let entry = (current_name, current_ns, local_enclave);
+                if !nodes.contains(&entry) {
+                    nodes.push(entry);
+                }
             }
         }
         {
             if let Some(shm) = self.daemon_shm_view() {
                 use crate::daemon::discovery_shm::{
-                    MAX_NODE_NAME_LEN, MAX_NODE_NS_LEN, MAX_TOPIC_NAME_LEN,
+                    MAX_ENCLAVE_LEN, MAX_NODE_NAME_LEN, MAX_NODE_NS_LEN, MAX_TOPIC_NAME_LEN,
                 };
                 let _gen = shm.header().generation.load(Ordering::Acquire);
                 for entry in shm.node_table() {
@@ -216,20 +265,27 @@ impl Session {
                         .position(|&b| b == 0)
                         .unwrap_or(MAX_NODE_NS_LEN);
                     let ns = std::str::from_utf8(&entry.node_namespace[..ns_end]).unwrap_or("/");
-                    if name.is_empty() {
-                        continue;
-                    }
-                    let entry_name = (name.to_string(), ns.to_string());
-                    if !names.contains(&entry_name) {
-                        names.push(entry_name);
+                    let enclave_end = entry
+                        .node_enclave
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or(MAX_ENCLAVE_LEN);
+                    let enclave =
+                        std::str::from_utf8(&entry.node_enclave[..enclave_end]).unwrap_or("/");
+                    let enclave = if enclave.is_empty() { "/" } else { enclave };
+                    if !name.is_empty() {
+                        let triple = (name.to_string(), ns.to_string(), enclave.to_string());
+                        if !nodes.contains(&triple) {
+                            nodes.push(triple);
+                        }
                     }
                     for topic_entry in &entry.published_topics[..entry.pub_count as usize] {
                         let endpoint_name = fixed_cstr(&topic_entry.node_name, "");
                         if !endpoint_name.is_empty() {
                             let endpoint_ns = fixed_cstr(&topic_entry.node_namespace, "/");
-                            let endpoint_node = (endpoint_name, endpoint_ns);
-                            if !names.contains(&endpoint_node) {
-                                names.push(endpoint_node);
+                            let endpoint_node = (endpoint_name, endpoint_ns, enclave.to_string());
+                            if !nodes.contains(&endpoint_node) {
+                                nodes.push(endpoint_node);
                             }
                         }
                         let topic_end = topic_entry
@@ -247,8 +303,13 @@ impl Session {
                         else {
                             continue;
                         };
-                        if !names.contains(&node_from_service) {
-                            names.push(node_from_service);
+                        let triple = (
+                            node_from_service.0,
+                            node_from_service.1,
+                            enclave.to_string(),
+                        );
+                        if !nodes.contains(&triple) {
+                            nodes.push(triple);
                         }
                     }
                     for topic_entry in &entry.subscribed_topics[..entry.sub_count as usize] {
@@ -257,14 +318,26 @@ impl Session {
                             continue;
                         }
                         let endpoint_ns = fixed_cstr(&topic_entry.node_namespace, "/");
-                        let endpoint_node = (endpoint_name, endpoint_ns);
-                        if !names.contains(&endpoint_node) {
-                            names.push(endpoint_node);
+                        let endpoint_node = (endpoint_name, endpoint_ns, enclave.to_string());
+                        if !nodes.contains(&endpoint_node) {
+                            nodes.push(endpoint_node);
                         }
                     }
                 }
             }
         }
+        nodes.sort();
+        nodes.dedup();
+        nodes
+    }
+
+    /// Return sorted node names paired with their namespaces.
+    pub fn get_node_names_and_namespaces(&self) -> Vec<(String, String)> {
+        let mut names: Vec<(String, String)> = self
+            .get_node_names_with_enclaves()
+            .into_iter()
+            .map(|(name, ns, _)| (name, ns))
+            .collect();
         names.sort();
         names.dedup();
         names
@@ -753,72 +826,6 @@ impl Session {
         false
     }
 
-    /// Resolve a node name to a NodeId.
-    ///
-    /// # Arguments
-    /// * `node_name` - Human-readable node name
-    /// * `node_ns` - Node namespace
-    ///
-    /// # Returns
-    /// The NodeId if found, 0 otherwise.
-    fn resolve_node_id(&self, node_name: &str, node_ns: &str) -> NodeId {
-        let ns = if node_ns.is_empty() { "/" } else { node_ns };
-        let full_name = if ns == "/" {
-            node_name.to_string()
-        } else {
-            format!("{}/{}", ns.trim_end_matches('/'), node_name)
-        };
-        let local_name = self.graph_cache.node_name.read().unwrap().clone();
-        let local_namespace = self.graph_cache.node_namespace.read().unwrap().clone();
-        let local_full_name = if local_namespace == "/" {
-            local_name
-        } else {
-            format!("{}/{}", local_namespace.trim_end_matches('/'), local_name)
-        };
-        if !local_full_name.is_empty() && local_full_name == full_name {
-            return self.node_id;
-        }
-        {
-            if let Some(shm) = self.daemon_shm_view() {
-                use crate::daemon::discovery_shm::{MAX_NODE_NAME_LEN, MAX_NODE_NS_LEN};
-                let _gen = shm.header().generation.load(Ordering::Acquire);
-                for entry in shm.node_table() {
-                    if entry.state.load(Ordering::Acquire) != 2 {
-                        continue;
-                    }
-                    if entry.domain_id != self.domain_id && !self.include_all_domains {
-                        continue;
-                    }
-                    if entry.node_id == self.node_id {
-                        continue;
-                    }
-                    let name_end = entry
-                        .node_name
-                        .iter()
-                        .position(|&b| b == 0)
-                        .unwrap_or(MAX_NODE_NAME_LEN);
-                    let shm_name = std::str::from_utf8(&entry.node_name[..name_end]).unwrap_or("");
-                    let ns_end = entry
-                        .node_namespace
-                        .iter()
-                        .position(|&b| b == 0)
-                        .unwrap_or(MAX_NODE_NS_LEN);
-                    let shm_ns =
-                        std::str::from_utf8(&entry.node_namespace[..ns_end]).unwrap_or("/");
-                    let shm_full = if shm_ns == "/" {
-                        shm_name.to_string()
-                    } else {
-                        format!("{}/{}", shm_ns.trim_end_matches('/'), shm_name)
-                    };
-                    if shm_full == full_name {
-                        return entry.node_id;
-                    }
-                }
-            }
-        }
-        0
-    }
-
     /// Get publishers by node name.
     ///
     /// # Arguments
@@ -833,49 +840,70 @@ impl Session {
         node_ns: &str,
     ) -> Vec<(String, Vec<String>)> {
         self.wait_for_discovery();
-        let target_id = self.resolve_node_id(node_name, node_ns);
-        let pubs = self.graph_cache.local_publishers.read().unwrap();
         let mut result: std::collections::HashMap<String, Vec<String>> =
             std::collections::HashMap::new();
-        for p in pubs.values().flatten() {
-            if p.node_id == target_id && !self.is_internal_service_topic(p.topic_hash) {
-                result
-                    .entry(p.topic_name.clone())
-                    .or_insert_with(|| vec![p.topic_type.clone()]);
+        {
+            let pubs = self.graph_cache.local_publishers.read().unwrap();
+            for p in pubs.values().flatten() {
+                if Self::node_identity_matches(&p.node_name, &p.node_namespace, node_name, node_ns)
+                    && !self.is_internal_service_topic(p.topic_hash)
+                {
+                    result
+                        .entry(p.topic_name.clone())
+                        .or_insert_with(|| vec![p.topic_type.clone()]);
+                }
             }
         }
-        if target_id != 0 {
-            if let Some(shm) = self.daemon_shm_view() {
-                use crate::daemon::discovery_shm::MAX_TOPIC_NAME_LEN;
-                let _gen = shm.header().generation.load(Ordering::Acquire);
-                for entry in shm.node_table() {
-                    if entry.state.load(Ordering::Acquire) != 2 {
+        if let Some(shm) = self.daemon_shm_view() {
+            use crate::daemon::discovery_shm::{
+                MAX_NODE_NAME_LEN, MAX_NODE_NS_LEN, MAX_TOPIC_NAME_LEN, MAX_TOPIC_TYPE_LEN,
+            };
+            let _gen = shm.header().generation.load(Ordering::Acquire);
+            for entry in shm.node_table() {
+                if entry.state.load(Ordering::Acquire) != 2
+                    || entry.node_id == self.node_id
+                    || (entry.domain_id != self.domain_id && !self.include_all_domains)
+                    || !crate::daemon::discovery_shm::is_daemon_node_alive(entry)
+                {
+                    continue;
+                }
+                let name_end = entry
+                    .node_name
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(MAX_NODE_NAME_LEN);
+                let entry_name = std::str::from_utf8(&entry.node_name[..name_end]).unwrap_or("");
+                let ns_end = entry
+                    .node_namespace
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(MAX_NODE_NS_LEN);
+                let entry_ns = std::str::from_utf8(&entry.node_namespace[..ns_end]).unwrap_or("/");
+                for te in &entry.published_topics[..entry.pub_count as usize] {
+                    if !Self::topic_entry_owner_matches(
+                        te, entry_name, entry_ns, node_name, node_ns,
+                    ) {
                         continue;
                     }
-                    if entry.node_id != target_id {
+                    let name_end = te
+                        .topic_name
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or(MAX_TOPIC_NAME_LEN);
+                    let name = std::str::from_utf8(&te.topic_name[..name_end]).unwrap_or("");
+                    if name.is_empty() || super::is_service_topic_metadata(name) {
                         continue;
                     }
-                    for te in &entry.published_topics[..entry.pub_count as usize] {
-                        let name_end = te
-                            .topic_name
-                            .iter()
-                            .position(|&b| b == 0)
-                            .unwrap_or(MAX_TOPIC_NAME_LEN);
-                        let name = std::str::from_utf8(&te.topic_name[..name_end]).unwrap_or("");
-                        if name.is_empty() || super::is_service_topic_metadata(name) {
-                            continue;
-                        }
-                        let type_end = te
-                            .topic_type
-                            .iter()
-                            .position(|&b| b == 0)
-                            .unwrap_or(MAX_TOPIC_TYPE_LEN);
-                        let type_str =
-                            std::str::from_utf8(&te.topic_type[..type_end]).unwrap_or("unknown");
-                        result
-                            .entry(name.to_string())
-                            .or_insert_with(|| vec![type_str.to_string()]);
-                    }
+                    let type_end = te
+                        .topic_type
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or(MAX_TOPIC_TYPE_LEN);
+                    let type_str =
+                        std::str::from_utf8(&te.topic_type[..type_end]).unwrap_or("unknown");
+                    result
+                        .entry(name.to_string())
+                        .or_insert_with(|| vec![type_str.to_string()]);
                 }
             }
         }
@@ -896,49 +924,70 @@ impl Session {
         node_ns: &str,
     ) -> Vec<(String, Vec<String>)> {
         self.wait_for_discovery();
-        let target_id = self.resolve_node_id(node_name, node_ns);
-        let subs = self.graph_cache.local_subscriptions.read().unwrap();
         let mut result: std::collections::HashMap<String, Vec<String>> =
             std::collections::HashMap::new();
-        for s in subs.values().flatten() {
-            if s.node_id == target_id && !self.is_internal_service_topic(s.topic_hash) {
-                result
-                    .entry(s.topic_name.clone())
-                    .or_insert_with(|| vec![s.topic_type.clone()]);
+        {
+            let subs = self.graph_cache.local_subscriptions.read().unwrap();
+            for s in subs.values().flatten() {
+                if Self::node_identity_matches(&s.node_name, &s.node_namespace, node_name, node_ns)
+                    && !self.is_internal_service_topic(s.topic_hash)
+                {
+                    result
+                        .entry(s.topic_name.clone())
+                        .or_insert_with(|| vec![s.topic_type.clone()]);
+                }
             }
         }
-        if target_id != 0 {
-            if let Some(shm) = self.daemon_shm_view() {
-                use crate::daemon::discovery_shm::MAX_TOPIC_NAME_LEN;
-                let _gen = shm.header().generation.load(Ordering::Acquire);
-                for entry in shm.node_table() {
-                    if entry.state.load(Ordering::Acquire) != 2 {
+        if let Some(shm) = self.daemon_shm_view() {
+            use crate::daemon::discovery_shm::{
+                MAX_NODE_NAME_LEN, MAX_NODE_NS_LEN, MAX_TOPIC_NAME_LEN, MAX_TOPIC_TYPE_LEN,
+            };
+            let _gen = shm.header().generation.load(Ordering::Acquire);
+            for entry in shm.node_table() {
+                if entry.state.load(Ordering::Acquire) != 2
+                    || entry.node_id == self.node_id
+                    || (entry.domain_id != self.domain_id && !self.include_all_domains)
+                    || !crate::daemon::discovery_shm::is_daemon_node_alive(entry)
+                {
+                    continue;
+                }
+                let name_end = entry
+                    .node_name
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(MAX_NODE_NAME_LEN);
+                let entry_name = std::str::from_utf8(&entry.node_name[..name_end]).unwrap_or("");
+                let ns_end = entry
+                    .node_namespace
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(MAX_NODE_NS_LEN);
+                let entry_ns = std::str::from_utf8(&entry.node_namespace[..ns_end]).unwrap_or("/");
+                for te in &entry.subscribed_topics[..entry.sub_count as usize] {
+                    if !Self::topic_entry_owner_matches(
+                        te, entry_name, entry_ns, node_name, node_ns,
+                    ) {
                         continue;
                     }
-                    if entry.node_id != target_id {
+                    let name_end = te
+                        .topic_name
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or(MAX_TOPIC_NAME_LEN);
+                    let name = std::str::from_utf8(&te.topic_name[..name_end]).unwrap_or("");
+                    if name.is_empty() || super::is_service_topic_metadata(name) {
                         continue;
                     }
-                    for te in &entry.subscribed_topics[..entry.sub_count as usize] {
-                        let name_end = te
-                            .topic_name
-                            .iter()
-                            .position(|&b| b == 0)
-                            .unwrap_or(MAX_TOPIC_NAME_LEN);
-                        let name = std::str::from_utf8(&te.topic_name[..name_end]).unwrap_or("");
-                        if name.is_empty() || super::is_service_topic_metadata(name) {
-                            continue;
-                        }
-                        let type_end = te
-                            .topic_type
-                            .iter()
-                            .position(|&b| b == 0)
-                            .unwrap_or(MAX_TOPIC_TYPE_LEN);
-                        let type_str =
-                            std::str::from_utf8(&te.topic_type[..type_end]).unwrap_or("unknown");
-                        result
-                            .entry(name.to_string())
-                            .or_insert_with(|| vec![type_str.to_string()]);
-                    }
+                    let type_end = te
+                        .topic_type
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or(MAX_TOPIC_TYPE_LEN);
+                    let type_str =
+                        std::str::from_utf8(&te.topic_type[..type_end]).unwrap_or("unknown");
+                    result
+                        .entry(name.to_string())
+                        .or_insert_with(|| vec![type_str.to_string()]);
                 }
             }
         }
@@ -959,50 +1008,69 @@ impl Session {
         node_ns: &str,
     ) -> Vec<(String, Vec<String>)> {
         self.wait_for_discovery();
-        let target_id = self.resolve_node_id(node_name, node_ns);
-        let svcs = self.graph_cache.local_services.read().unwrap();
         let mut result: std::collections::HashMap<String, Vec<String>> =
             std::collections::HashMap::new();
-        for s in svcs.values() {
-            if s.node_id == target_id {
-                result
-                    .entry(s.service_name.clone())
-                    .or_insert_with(|| vec![s.service_type.clone()]);
+        {
+            let svcs = self.graph_cache.local_services.read().unwrap();
+            for s in svcs.values() {
+                if Self::node_identity_matches(&s.node_name, &s.node_namespace, node_name, node_ns)
+                {
+                    result
+                        .entry(s.service_name.clone())
+                        .or_insert_with(|| vec![s.service_type.clone()]);
+                }
             }
         }
-        // Remote services: handled via daemon SHM below
-        if target_id != 0 {
-            if let Some(shm) = self.daemon_shm_view() {
-                use crate::daemon::discovery_shm::MAX_TOPIC_NAME_LEN;
-                let _gen = shm.header().generation.load(Ordering::Acquire);
-                for entry in shm.node_table() {
-                    if entry.state.load(Ordering::Acquire) != 2 {
+        if let Some(shm) = self.daemon_shm_view() {
+            use crate::daemon::discovery_shm::{
+                MAX_NODE_NAME_LEN, MAX_NODE_NS_LEN, MAX_TOPIC_NAME_LEN, MAX_TOPIC_TYPE_LEN,
+            };
+            let _gen = shm.header().generation.load(Ordering::Acquire);
+            for entry in shm.node_table() {
+                if entry.state.load(Ordering::Acquire) != 2
+                    || entry.node_id == self.node_id
+                    || (entry.domain_id != self.domain_id && !self.include_all_domains)
+                    || !crate::daemon::discovery_shm::is_daemon_node_alive(entry)
+                {
+                    continue;
+                }
+                let name_end = entry
+                    .node_name
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(MAX_NODE_NAME_LEN);
+                let entry_name = std::str::from_utf8(&entry.node_name[..name_end]).unwrap_or("");
+                let ns_end = entry
+                    .node_namespace
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(MAX_NODE_NS_LEN);
+                let entry_ns = std::str::from_utf8(&entry.node_namespace[..ns_end]).unwrap_or("/");
+                for te in &entry.subscribed_topics[..entry.sub_count as usize] {
+                    if !Self::topic_entry_owner_matches(
+                        te, entry_name, entry_ns, node_name, node_ns,
+                    ) {
                         continue;
                     }
-                    if entry.node_id != target_id {
-                        continue;
-                    }
-                    for te in &entry.subscribed_topics[..entry.sub_count as usize] {
-                        let name_end = te
-                            .topic_name
+                    let name_end = te
+                        .topic_name
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or(MAX_TOPIC_NAME_LEN);
+                    let name = std::str::from_utf8(&te.topic_name[..name_end]).unwrap_or("");
+                    let service_name = match name.strip_prefix(super::SERVICE_REQUEST_PREFIX) {
+                        Some(s) => s,
+                        None => continue,
+                    };
+                    if !result.contains_key(service_name) {
+                        let type_end = te
+                            .topic_type
                             .iter()
                             .position(|&b| b == 0)
-                            .unwrap_or(MAX_TOPIC_NAME_LEN);
-                        let name = std::str::from_utf8(&te.topic_name[..name_end]).unwrap_or("");
-                        let service_name = match name.strip_prefix(super::SERVICE_REQUEST_PREFIX) {
-                            Some(s) => s,
-                            None => continue,
-                        };
-                        if !result.contains_key(service_name) {
-                            let type_end = te
-                                .topic_type
-                                .iter()
-                                .position(|&b| b == 0)
-                                .unwrap_or(MAX_TOPIC_TYPE_LEN);
-                            let type_str = std::str::from_utf8(&te.topic_type[..type_end])
-                                .unwrap_or("unknown");
-                            result.insert(service_name.to_string(), vec![type_str.to_string()]);
-                        }
+                            .unwrap_or(MAX_TOPIC_TYPE_LEN);
+                        let type_str =
+                            std::str::from_utf8(&te.topic_type[..type_end]).unwrap_or("unknown");
+                        result.insert(service_name.to_string(), vec![type_str.to_string()]);
                     }
                 }
             }
@@ -1024,50 +1092,69 @@ impl Session {
         node_ns: &str,
     ) -> Vec<(String, Vec<String>)> {
         self.wait_for_discovery();
-        let target_id = self.resolve_node_id(node_name, node_ns);
-        let clients = self.graph_cache.local_clients.read().unwrap();
         let mut result: std::collections::HashMap<String, Vec<String>> =
             std::collections::HashMap::new();
-        for c in clients.values() {
-            if c.node_id == target_id {
-                result
-                    .entry(c.service_name.clone())
-                    .or_insert_with(|| vec![c.service_type.clone()]);
+        {
+            let clients = self.graph_cache.local_clients.read().unwrap();
+            for c in clients.values() {
+                if Self::node_identity_matches(&c.node_name, &c.node_namespace, node_name, node_ns)
+                {
+                    result
+                        .entry(c.service_name.clone())
+                        .or_insert_with(|| vec![c.service_type.clone()]);
+                }
             }
         }
-        // Remote clients: handled via daemon SHM below
-        if target_id != 0 {
-            if let Some(shm) = self.daemon_shm_view() {
-                use crate::daemon::discovery_shm::MAX_TOPIC_NAME_LEN;
-                let _gen = shm.header().generation.load(Ordering::Acquire);
-                for entry in shm.node_table() {
-                    if entry.state.load(Ordering::Acquire) != 2 {
+        if let Some(shm) = self.daemon_shm_view() {
+            use crate::daemon::discovery_shm::{
+                MAX_NODE_NAME_LEN, MAX_NODE_NS_LEN, MAX_TOPIC_NAME_LEN, MAX_TOPIC_TYPE_LEN,
+            };
+            let _gen = shm.header().generation.load(Ordering::Acquire);
+            for entry in shm.node_table() {
+                if entry.state.load(Ordering::Acquire) != 2
+                    || entry.node_id == self.node_id
+                    || (entry.domain_id != self.domain_id && !self.include_all_domains)
+                    || !crate::daemon::discovery_shm::is_daemon_node_alive(entry)
+                {
+                    continue;
+                }
+                let name_end = entry
+                    .node_name
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(MAX_NODE_NAME_LEN);
+                let entry_name = std::str::from_utf8(&entry.node_name[..name_end]).unwrap_or("");
+                let ns_end = entry
+                    .node_namespace
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(MAX_NODE_NS_LEN);
+                let entry_ns = std::str::from_utf8(&entry.node_namespace[..ns_end]).unwrap_or("/");
+                for te in &entry.published_topics[..entry.pub_count as usize] {
+                    if !Self::topic_entry_owner_matches(
+                        te, entry_name, entry_ns, node_name, node_ns,
+                    ) {
                         continue;
                     }
-                    if entry.node_id != target_id {
-                        continue;
-                    }
-                    for te in &entry.published_topics[..entry.pub_count as usize] {
-                        let name_end = te
-                            .topic_name
+                    let name_end = te
+                        .topic_name
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or(MAX_TOPIC_NAME_LEN);
+                    let name = std::str::from_utf8(&te.topic_name[..name_end]).unwrap_or("");
+                    let service_name = match name.strip_prefix(super::SERVICE_REQUEST_PREFIX) {
+                        Some(s) => s,
+                        None => continue,
+                    };
+                    if !result.contains_key(service_name) {
+                        let type_end = te
+                            .topic_type
                             .iter()
                             .position(|&b| b == 0)
-                            .unwrap_or(MAX_TOPIC_NAME_LEN);
-                        let name = std::str::from_utf8(&te.topic_name[..name_end]).unwrap_or("");
-                        let service_name = match name.strip_prefix(super::SERVICE_REQUEST_PREFIX) {
-                            Some(s) => s,
-                            None => continue,
-                        };
-                        if !result.contains_key(service_name) {
-                            let type_end = te
-                                .topic_type
-                                .iter()
-                                .position(|&b| b == 0)
-                                .unwrap_or(MAX_TOPIC_TYPE_LEN);
-                            let type_str = std::str::from_utf8(&te.topic_type[..type_end])
-                                .unwrap_or("unknown");
-                            result.insert(service_name.to_string(), vec![type_str.to_string()]);
-                        }
+                            .unwrap_or(MAX_TOPIC_TYPE_LEN);
+                        let type_str =
+                            std::str::from_utf8(&te.topic_type[..type_end]).unwrap_or("unknown");
+                        result.insert(service_name.to_string(), vec![type_str.to_string()]);
                     }
                 }
             }
@@ -1173,7 +1260,11 @@ impl Session {
                         } else {
                             endpoint_node_ns
                         };
-                        let gid = make_gid("pub", entry.node_id, topic_hash);
+                        let gid = if te.gid != [0u8; 16] {
+                            te.gid
+                        } else {
+                            make_gid("pub", entry.node_id, topic_hash)
+                        };
                         let pub_qos = Self::entry_fields_to_qos(
                             te.qos_reliability,
                             te.qos_durability,
@@ -1301,7 +1392,11 @@ impl Session {
                         } else {
                             endpoint_node_ns
                         };
-                        let gid = make_gid("sub", entry.node_id, topic_hash);
+                        let gid = if te.gid != [0u8; 16] {
+                            te.gid
+                        } else {
+                            make_gid("sub", entry.node_id, topic_hash)
+                        };
                         let sub_qos = Self::entry_fields_to_qos(
                             te.qos_reliability,
                             te.qos_durability,
@@ -1503,8 +1598,11 @@ mod tests {
         session.register_node_name("first_node", "/");
         assert_eq!(session.get_node_names(), vec!["first_node".to_string()]);
         session.register_node_name("second_node", "/robot");
-        // A session advertises the most recently created live node.
-        assert_eq!(session.get_node_names(), vec!["second_node".to_string()]);
+        // All live nodes in one context are reported, not only the newest.
+        assert_eq!(
+            session.get_node_names(),
+            vec!["first_node".to_string(), "second_node".to_string()]
+        );
         session.unregister_node_name("second_node", "/robot");
         assert_eq!(session.get_node_names(), vec!["first_node".to_string()]);
         session.unregister_node_name("first_node", "/");
@@ -1512,5 +1610,76 @@ mod tests {
             session.get_node_names().is_empty(),
             "last destroyed node must not leave a ghost graph entry"
         );
+    }
+
+    #[test]
+    fn duplicate_local_endpoints_have_distinct_gids() {
+        use crate::qos::QosProfile;
+        use crate::session::Session;
+        use crate::types::fxhash;
+
+        let session = Session::new(103, 7);
+        let topic = "/duplicate_gid_topic";
+        let hash = fxhash(topic);
+        let qos = QosProfile::default_sensor();
+        let first = session
+            .create_publisher_with_gid(topic, "std_msgs/msg/String", hash, &qos)
+            .unwrap();
+        let second = session
+            .create_publisher_with_gid(topic, "std_msgs/msg/String", hash, &qos)
+            .unwrap();
+        assert_ne!(first, second);
+        session
+            .create_subscription(topic, "std_msgs/msg/String", hash, &qos)
+            .unwrap();
+        session
+            .create_subscription(topic, "std_msgs/msg/String", hash, &qos)
+            .unwrap();
+        let pubs = session.get_publishers_info(topic);
+        let subs = session.get_subscriptions_info(topic);
+        assert_eq!(pubs.len(), 2);
+        assert_eq!(subs.len(), 2);
+        assert_ne!(pubs[0].gid, pubs[1].gid);
+        assert_ne!(subs[0].gid, subs[1].gid);
+        crate::local::remove_ring_storage(&crate::session::local_channel_name(7, hash));
+    }
+
+    #[test]
+    fn multiple_nodes_in_one_session_keep_distinct_owners_and_enclaves() {
+        use crate::qos::QosProfile;
+        use crate::session::Session;
+        use crate::types::fxhash;
+
+        let session = Session::new(102, 7);
+        session.set_enclave("/robot");
+        session.register_node_name("first_node", "/");
+        let topic = "/owned_by_first";
+        let qos = QosProfile::default_sensor();
+        session
+            .create_publisher(topic, "std_msgs/msg/String", fxhash(topic), &qos)
+            .unwrap();
+        session.register_node_name("second_node", "/robot");
+        let pubs = session.get_publishers_by_node("first_node", "/");
+        assert!(
+            pubs.iter().any(|(name, _)| name == topic),
+            "endpoint must stay attributed to its creating node: {pubs:?}"
+        );
+        assert!(
+            session
+                .get_publishers_by_node("second_node", "/robot")
+                .is_empty(),
+            "newer node must not inherit the earlier node's publisher"
+        );
+        let nodes = session.get_node_names_with_enclaves();
+        assert!(nodes.contains(&(
+            "first_node".to_string(),
+            "/".to_string(),
+            "/robot".to_string()
+        )));
+        assert!(nodes.contains(&(
+            "second_node".to_string(),
+            "/robot".to_string(),
+            "/robot".to_string()
+        )));
     }
 }

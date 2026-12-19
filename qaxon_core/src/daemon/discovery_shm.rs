@@ -27,6 +27,7 @@ pub const MAX_TOPICS_PER_NODE: usize = 256;
 pub const MAX_MATCHES: usize = 1024;
 pub const MAX_TOPIC_NAME_LEN: usize = 128;
 pub const MAX_TOPIC_TYPE_LEN: usize = 128;
+pub const MAX_ENCLAVE_LEN: usize = 256;
 pub const MAX_NODE_NAME_LEN: usize = 128;
 pub const MAX_NODE_NS_LEN: usize = 128;
 pub const MAX_QUIC_ADDRS: usize = 8;
@@ -79,6 +80,8 @@ pub struct TopicEntry {
     pub topic_type: [u8; MAX_TOPIC_TYPE_LEN],
     pub node_name: [u8; MAX_NODE_NAME_LEN],
     pub node_namespace: [u8; MAX_NODE_NS_LEN],
+    /// Endpoint GID reported by topic info introspection.
+    pub gid: [u8; 16],
 }
 
 impl Default for TopicEntry {
@@ -101,6 +104,7 @@ impl Default for TopicEntry {
             topic_type: [0u8; MAX_TOPIC_TYPE_LEN],
             node_name: [0u8; MAX_NODE_NAME_LEN],
             node_namespace: [0u8; MAX_NODE_NS_LEN],
+            gid: [0u8; 16],
         }
     }
 }
@@ -132,6 +136,7 @@ pub struct NodeTableEntry {
     pub last_seen_secs: u64, // 8 bytes: UNIX timestamp in seconds, set on sync for remote entries
     pub node_name: [u8; MAX_NODE_NAME_LEN],
     pub node_namespace: [u8; MAX_NODE_NS_LEN],
+    pub node_enclave: [u8; MAX_ENCLAVE_LEN],
     pub published_topics: [TopicEntry; MAX_TOPICS_PER_NODE],
     pub subscribed_topics: [TopicEntry; MAX_TOPICS_PER_NODE],
     pub remote_matches: [MatchEntry; MAX_MATCHES],

@@ -596,6 +596,7 @@ impl Session {
         topic_name: &str,
         topic_type: &str,
         qos: &QosProfile,
+        gid: [u8; 16],
     ) -> crate::daemon::discovery_shm::TopicEntry {
         use crate::daemon::discovery_shm::{
             MAX_NODE_NAME_LEN, MAX_NODE_NS_LEN, MAX_TOPIC_NAME_LEN, MAX_TOPIC_TYPE_LEN,
@@ -649,6 +650,7 @@ impl Session {
             topic_type: type_buf,
             node_name: node_name_buf,
             node_namespace: node_ns_buf,
+            gid,
         }
     }
 
@@ -676,6 +678,7 @@ impl Session {
                 entry.last_seen_secs,
                 entry.node_name,
                 entry.node_namespace,
+                entry.node_enclave,
             )
         };
         let slot = shm.claim_free_slot()?;
@@ -695,6 +698,7 @@ impl Session {
                 last_seen_secs,
                 node_name,
                 node_namespace,
+                node_enclave,
             ) = metadata;
             entry.node_id = node_id;
             entry.domain_id = domain_id;
@@ -707,6 +711,7 @@ impl Session {
             entry.last_seen_secs = last_seen_secs;
             entry.node_name = node_name;
             entry.node_namespace = node_namespace;
+            entry.node_enclave = node_enclave;
             entry.overflow_of = (primary + 1) as u32;
             entry
                 .state
@@ -746,6 +751,20 @@ impl Session {
         topic_type: &str,
         qos: &QosProfile,
     ) {
+        self.register_published_topic_with_daemon_gid(
+            topic_hash, topic_name, topic_type, qos, [0u8; 16],
+        );
+    }
+
+    /// Register a published topic together with its endpoint GID.
+    pub fn register_published_topic_with_daemon_gid(
+        &self,
+        topic_hash: u64,
+        topic_name: &str,
+        topic_type: &str,
+        qos: &QosProfile,
+        gid: [u8; 16],
+    ) {
         use crate::daemon::discovery_shm::{futex_wake, MAX_TOPICS_PER_NODE};
         let _registration_guard = lock_daemon_registration();
         let Some(ref shm) = self.daemon_shm else {
@@ -757,7 +776,7 @@ impl Session {
             );
             return;
         };
-        let entry = self.daemon_topic_entry(topic_hash, topic_name, topic_type, qos);
+        let entry = self.daemon_topic_entry(topic_hash, topic_name, topic_type, qos, gid);
         {
             let table = shm.node_table_mut();
             let target = &mut table[slot];
@@ -780,6 +799,20 @@ impl Session {
         topic_type: &str,
         qos: &QosProfile,
     ) {
+        self.register_subscribed_topic_with_daemon_gid(
+            topic_hash, topic_name, topic_type, qos, [0u8; 16],
+        );
+    }
+
+    /// Register a subscribed topic together with its endpoint GID.
+    pub fn register_subscribed_topic_with_daemon_gid(
+        &self,
+        topic_hash: u64,
+        topic_name: &str,
+        topic_type: &str,
+        qos: &QosProfile,
+        gid: [u8; 16],
+    ) {
         use crate::daemon::discovery_shm::{futex_wake, MAX_TOPICS_PER_NODE};
         let _registration_guard = lock_daemon_registration();
         let Some(ref shm) = self.daemon_shm else {
@@ -791,7 +824,7 @@ impl Session {
             );
             return;
         };
-        let entry = self.daemon_topic_entry(topic_hash, topic_name, topic_type, qos);
+        let entry = self.daemon_topic_entry(topic_hash, topic_name, topic_type, qos, gid);
         {
             let table = shm.node_table_mut();
             let target = &mut table[slot];
@@ -1090,6 +1123,35 @@ impl Session {
                         let entry = &mut table[slot];
                         entry.node_name = name_buf;
                         entry.node_namespace = ns_buf;
+                    }
+                }
+                shm.header().generation.fetch_add(1, Ordering::Release);
+                futex_wake(&shm.header().generation);
+            }
+        }
+        self.signal_graph_eventfds();
+    }
+
+    /// Set the security enclave shared by nodes in this session/context and
+    /// publish it to the local discovery table.
+    pub fn set_enclave(&self, enclave: &str) {
+        let enclave = if enclave.is_empty() { "/" } else { enclave };
+        *self.graph_cache.enclave.write().unwrap() = enclave.to_string();
+        if self.owns_daemon_slot {
+            if let Some(ref shm) = self.daemon_shm {
+                use crate::daemon::discovery_shm::{
+                    futex_wake, node_owned_slot_indices, MAX_ENCLAVE_LEN,
+                };
+                let _registration_guard = lock_daemon_registration();
+                let slots = node_owned_slot_indices(shm.node_table(), self.daemon_slot);
+                let mut buf = [0u8; MAX_ENCLAVE_LEN];
+                let bytes = enclave.as_bytes();
+                let copy = bytes.len().min(MAX_ENCLAVE_LEN - 1);
+                buf[..copy].copy_from_slice(&bytes[..copy]);
+                {
+                    let table = shm.node_table_mut();
+                    for slot in slots {
+                        table[slot].node_enclave = buf;
                     }
                 }
                 shm.header().generation.fetch_add(1, Ordering::Release);

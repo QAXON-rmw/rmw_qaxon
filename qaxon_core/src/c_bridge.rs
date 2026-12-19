@@ -456,6 +456,81 @@ pub extern "C" fn qaxon_session_create_publisher_with_qos(
     liveliness_lease_s: u64,
     liveliness_lease_ns: u32,
 ) -> i32 {
+    create_publisher_with_optional_gid(
+        session_id,
+        topic_name,
+        topic_type,
+        reliability,
+        durability,
+        history_kind,
+        depth,
+        deadline_s,
+        deadline_ns,
+        lifespan_s,
+        lifespan_ns,
+        liveliness,
+        liveliness_lease_s,
+        liveliness_lease_ns,
+        std::ptr::null_mut(),
+    )
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn qaxon_session_create_publisher_with_qos_and_gid(
+    session_id: u64,
+    topic_name: *const c_char,
+    topic_type: *const c_char,
+    reliability: i32,
+    durability: i32,
+    history_kind: i32,
+    depth: i32,
+    deadline_s: u64,
+    deadline_ns: u32,
+    lifespan_s: u64,
+    lifespan_ns: u32,
+    liveliness: i32,
+    liveliness_lease_s: u64,
+    liveliness_lease_ns: u32,
+    gid_out: *mut u8,
+) -> i32 {
+    create_publisher_with_optional_gid(
+        session_id,
+        topic_name,
+        topic_type,
+        reliability,
+        durability,
+        history_kind,
+        depth,
+        deadline_s,
+        deadline_ns,
+        lifespan_s,
+        lifespan_ns,
+        liveliness,
+        liveliness_lease_s,
+        liveliness_lease_ns,
+        gid_out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_publisher_with_optional_gid(
+    session_id: u64,
+    topic_name: *const c_char,
+    topic_type: *const c_char,
+    reliability: i32,
+    durability: i32,
+    history_kind: i32,
+    depth: i32,
+    deadline_s: u64,
+    deadline_ns: u32,
+    lifespan_s: u64,
+    lifespan_ns: u32,
+    liveliness: i32,
+    liveliness_lease_s: u64,
+    liveliness_lease_ns: u32,
+    gid_out: *mut u8,
+) -> i32 {
     if topic_name.is_null() || topic_type.is_null() {
         return -1;
     }
@@ -495,8 +570,17 @@ pub extern "C" fn qaxon_session_create_publisher_with_qos(
         liveliness,
         liveliness_lease_duration,
     };
-    match with_session(session_id, |s| s.create_publisher(name, typ, hash, &qos)) {
-        Ok(_) => 0,
+    match with_session(session_id, |s| {
+        s.create_publisher_with_gid(name, typ, hash, &qos)
+    }) {
+        Ok(gid) => {
+            if !gid_out.is_null() {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(gid.as_ptr(), gid_out, 16);
+                }
+            }
+            0
+        }
         Err(e) => {
             eprintln!(
                 "[rmw_qaxon] qaxon_session_create_publisher('{}'): {}",
@@ -1278,6 +1362,26 @@ pub extern "C" fn qaxon_session_set_node_name(
     match sessions.get(&session_id) {
         Some(session) => {
             session.set_node_name(n, ns);
+            0
+        }
+        None => -1,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn qaxon_session_set_enclave(session_id: u64, enclave: *const c_char) -> i32 {
+    if enclave.is_null() {
+        return -1;
+    }
+    let Ok(value) = (unsafe { CStr::from_ptr(enclave) }).to_str() else {
+        return -1;
+    };
+    let sessions = SESSIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match sessions.get(&session_id) {
+        Some(session) => {
+            session.set_enclave(value);
             0
         }
         None => -1,
@@ -2557,8 +2661,10 @@ mod tests {
             qaxon_session_set_node_name(sid, node_name.as_ptr(), node_namespace.as_ptr()),
             0
         );
+        let enclave = CString::new("/test_enclave").unwrap();
+        assert_eq!(qaxon_session_set_enclave(sid, enclave.as_ptr()), 0);
 
-        let mut names_buf = vec![0u8; 256];
+        let mut names_buf = vec![0u8; 512];
         let mut names_count: u32 = 0;
         let ret = unsafe {
             qaxon_session_get_node_names_with_enclaves(
@@ -2570,7 +2676,7 @@ mod tests {
         };
         assert_eq!(ret, 0);
         assert!(names_count >= 1, "should have at least 1 node");
-        // Scan through all name\0namespace\0 entries to find our node
+        // Scan through name\0namespace\0enclave\0 entries to find our node
         let mut offset = 0;
         let mut found = false;
         for _ in 0..names_count {
@@ -2579,14 +2685,22 @@ mod tests {
                 .position(|byte| *byte == 0)
                 .unwrap();
             let ns_start = offset + name_len + 1;
-            let remaining = &names_buf[ns_start..];
-            let ns_len = remaining.iter().position(|byte| *byte == 0).unwrap();
+            let ns_len = names_buf[ns_start..]
+                .iter()
+                .position(|byte| *byte == 0)
+                .unwrap();
+            let enc_start = ns_start + ns_len + 1;
+            let enc_len = names_buf[enc_start..]
+                .iter()
+                .position(|byte| *byte == 0)
+                .unwrap();
             if &names_buf[offset..offset + name_len] == b"enclave_node" {
                 assert_eq!(&names_buf[ns_start..ns_start + ns_len], b"/enclave_ns");
+                assert_eq!(&names_buf[enc_start..enc_start + enc_len], b"/test_enclave");
                 found = true;
                 break;
             }
-            offset = ns_start + ns_len + 1;
+            offset = enc_start + enc_len + 1;
         }
         assert!(found, "enclave_node not found in node list");
 

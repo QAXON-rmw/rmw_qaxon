@@ -607,7 +607,39 @@ pub extern "C" fn qaxon_session_get_node_names_with_enclaves(
     out_len: u32,
     count_out: *mut u32,
 ) -> i32 {
-    qaxon_session_get_node_names_with_namespaces(session_id, out, out_len, count_out)
+    if out.is_null() || count_out.is_null() {
+        return -1;
+    }
+    let nodes = match with_session(session_id, |s| Ok(s.get_node_names_with_enclaves())) {
+        Ok(nodes) => nodes,
+        Err(_) => return -1,
+    };
+    let required: usize = nodes
+        .iter()
+        .map(|(name, namespace, enclave)| name.len() + 1 + namespace.len() + 1 + enclave.len() + 1)
+        .sum();
+    if required > (out_len as usize) {
+        unsafe {
+            *count_out = nodes.len() as u32;
+        }
+        return -2;
+    }
+    let mut offset = 0usize;
+    let mut count = 0u32;
+    for (name, namespace, enclave) in nodes {
+        for value in [name, namespace, enclave] {
+            unsafe {
+                std::ptr::copy_nonoverlapping(value.as_ptr(), out.add(offset), value.len());
+                *out.add(offset + value.len()) = 0;
+            }
+            offset += value.len() + 1;
+        }
+        count += 1;
+    }
+    unsafe {
+        *count_out = count;
+    }
+    0
 }
 /// Get the 16-byte GID for a publisher on the given topic.
 ///

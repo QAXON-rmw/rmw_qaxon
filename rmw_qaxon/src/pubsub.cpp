@@ -99,11 +99,12 @@ rmw_publisher_t *rmw_create_publisher(
   std::string type_name = get_message_type_name(type_support);
 
   qaxon_session_set_node_name(sid, node->name, node->namespace_);
-  if (qaxon_session_create_publisher_with_qos(
+  uint8_t publisher_gid[16] = {0};
+  if (qaxon_session_create_publisher_with_qos_and_gid(
           sid, topic_name, type_name.c_str(), reliability, durability,
           history_kind, depth, deadline.sec, deadline.nsec, lifespan.sec,
           lifespan.nsec, liveliness, liveliness_lease.sec,
-          liveliness_lease.nsec) != 0) {
+          liveliness_lease.nsec, publisher_gid) != 0) {
     RMW_SET_ERROR_MSG("qaxon_session_create_publisher failed");
     return NULL;
   }
@@ -139,6 +140,7 @@ rmw_publisher_t *rmw_create_publisher(
   }
   data->type_support = type_support;
   data->callbacks = get_fastrtps_callbacks(type_support);
+  memcpy(data->gid, publisher_gid, sizeof(data->gid));
 
   pub->implementation_identifier = "rmw_qaxon";
   pub->topic_name = data->topic_name;
@@ -487,7 +489,7 @@ rmw_ret_t rmw_publish(const rmw_publisher_t *publisher, const void *ros_message,
       QaxonSerializeCtx direct_ctx{callbacks, ros_message};
       int64_t direct_seq = 0;
       if (qaxon_session_publish_direct(
-              data->session_id, data->topic_name, nullptr, direct_capacity,
+              data->session_id, data->topic_name, data->gid, direct_capacity,
               qaxon_serialize_into_ring, &direct_ctx, &direct_seq) == 0) {
         QAXON_TRACE_ROS("event=publish_direct topic=%s bytes=%u seq=%ld",
                         data->topic_name, static_cast<unsigned>(exact_size),
@@ -552,9 +554,9 @@ rmw_ret_t rmw_publish(const rmw_publisher_t *publisher, const void *ros_message,
     return RMW_RET_ERROR;
   }
 
-  int64_t seq =
-      qaxon_session_publish(data->session_id, data->topic_name,
-                            serialization_buffer.data(), buffer_length);
+  int64_t seq = qaxon_session_publish_with_gid(
+      data->session_id, data->topic_name, data->gid,
+      serialization_buffer.data(), buffer_length);
 
   if (seq < 0) {
     RMW_SET_ERROR_MSG("qaxon_session_publish failed");
@@ -577,9 +579,9 @@ rmw_ret_t rmw_publish_serialized_message(
 
   qaxon_publisher_data_t *data = (qaxon_publisher_data_t *)publisher->data;
 
-  int64_t seq = qaxon_session_publish(data->session_id, data->topic_name,
-                                      serialized_message->buffer,
-                                      serialized_message->buffer_length);
+  int64_t seq = qaxon_session_publish_with_gid(
+      data->session_id, data->topic_name, data->gid,
+      serialized_message->buffer, serialized_message->buffer_length);
 
   if (seq < 0) {
     RMW_SET_ERROR_MSG("qaxon_session_publish failed");
@@ -609,9 +611,8 @@ rmw_ret_t rmw_take(const rmw_subscription_t *subscription, void *ros_message,
   // The filter is parsed when it is installed, not on every take. The
   // serialized type maximum is also resolved once at subscription creation.
   auto *filter_cache = static_cast<QaxonFilterCache *>(data->filter_cache);
-  const bool has_filter = filter_cache != nullptr;
-  const rosidl_typesupport_introspection_c__MessageMembers *filter_members =
-      has_filter ? filter_cache->members : nullptr;
+  const bool has_filter =
+      filter_cache != nullptr && !filter_cache->clauses.empty();
 
   // Try deserializing directly from a single-slot ring view. Content filters
   // still use the copying path because they need the deserialized message
@@ -732,12 +733,9 @@ rmw_ret_t rmw_take(const rmw_subscription_t *subscription, void *ros_message,
     }
 
     // Evaluate content filter
-    if (has_filter && filter_members) {
-      if (!evaluate_filter(ros_message, filter_members,
-                           filter_cache->clauses)) {
-        // Filter failed — try next message
-        continue;
-      }
+    if (has_filter && !evaluate_filter(ros_message, *filter_cache)) {
+      // Filter failed — try next message
+      continue;
     }
 
     // Message accepted
@@ -781,51 +779,72 @@ rmw_take_serialized_message(const rmw_subscription_t *subscription,
     return r;
   serialized_message->buffer_length = 0;
 
-  int ret = -1;
-  uint32_t actual_len = 0;
-  for (int resize_attempt = 0; resize_attempt < 8; ++resize_attempt) {
-    actual_len = static_cast<uint32_t>(expected_size);
-    ret =
-        data->reader_token != 0
-            ? qaxon_session_take_next_reader(
-                  data->session_id, data->topic_name, &data->next_seq,
-                  &data->last_start_seq, serialized_message->buffer,
-                  &actual_len, data->reader_token)
-            : qaxon_session_take_next(data->session_id, data->topic_name,
-                                      &data->next_seq, &data->last_start_seq,
-                                      serialized_message->buffer, &actual_len);
-    if (ret == 0) {
-      serialized_message->buffer_length = actual_len;
-      *taken = true;
-      if (data->callback_state) {
-        data->callback_state->taken_seq.store(data->next_seq,
-                                              std::memory_order_relaxed);
+  auto *filter_cache = static_cast<QaxonFilterCache *>(data->filter_cache);
+  const bool has_filter =
+      filter_cache != nullptr && !filter_cache->clauses.empty();
+  for (int attempts = 0; attempts < 1024; ++attempts) {
+    int ret = -1;
+    uint32_t actual_len = 0;
+    for (int resize_attempt = 0; resize_attempt < 8; ++resize_attempt) {
+      actual_len = static_cast<uint32_t>(expected_size);
+      ret =
+          data->reader_token != 0
+              ? qaxon_session_take_next_reader(
+                    data->session_id, data->topic_name, &data->next_seq,
+                    &data->last_start_seq, serialized_message->buffer,
+                    &actual_len, data->reader_token)
+              : qaxon_session_take_next(data->session_id, data->topic_name,
+                                        &data->next_seq, &data->last_start_seq,
+                                        serialized_message->buffer,
+                                        &actual_len);
+      if (ret == 0) {
+        break;
       }
-      return RMW_RET_OK;
+      if (actual_len <= expected_size) {
+        break;
+      }
+      expected_size = actual_len;
+      r = qaxon_ensure_serialized_message_capacity(serialized_message,
+                                                   expected_size);
+      if (r != RMW_RET_OK)
+        return r;
+      data->serialized_type_size = expected_size;
     }
-    if (actual_len <= expected_size) {
-      break;
+
+    if (ret == -1) {
+      serialized_message->buffer_length = 0;
+      RMW_SET_ERROR_MSG("qaxon_session_take_next failed");
+      return RMW_RET_ERROR;
     }
-    expected_size = actual_len;
-    r = qaxon_ensure_serialized_message_capacity(serialized_message,
-                                                 expected_size);
-    if (r != RMW_RET_OK)
-      return r;
-    data->serialized_type_size = expected_size;
+    if (ret == -2) {
+      serialized_message->buffer_length = 0;
+      RMW_SET_ERROR_MSG(
+          "serialized message larger than maximum supported buffer");
+      return RMW_RET_ERROR;
+    }
+    if (ret == -4) {
+      continue; // skipped an expired/incompatible/corrupt sample
+    }
+    if (ret == -3) {
+      break; // no data or slot still being written
+    }
+    if (has_filter &&
+        !qaxon_filter_accepts_serialized(filter_cache, data->callbacks,
+                                         serialized_message->buffer,
+                                         actual_len)) {
+      continue; // filtered out — try the next queued sample
+    }
+    serialized_message->buffer_length = actual_len;
+    *taken = true;
+    if (data->callback_state) {
+      data->callback_state->taken_seq.store(data->next_seq,
+                                            std::memory_order_relaxed);
+    }
+    return RMW_RET_OK;
   }
 
   serialized_message->buffer_length = 0;
-  if (ret == -1) {
-    RMW_SET_ERROR_MSG("qaxon_session_take_next failed");
-    return RMW_RET_ERROR;
-  }
-  if (ret == -2) {
-    RMW_SET_ERROR_MSG(
-        "serialized message larger than maximum supported buffer");
-    return RMW_RET_ERROR;
-  }
-  // -4 means the sample was skipped after a receive error; *taken remains
-  // false and the cursor has advanced.
+  *taken = false;
   return RMW_RET_OK;
 }
 

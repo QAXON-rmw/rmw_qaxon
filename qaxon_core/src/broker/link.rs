@@ -67,11 +67,59 @@ pub trait TopicReceiver: Send + Sync {
     /// Deliver a complete decoded payload.
     fn deliver(&self, domain: u32, topic: u64, data: &[u8]);
 
+    /// Deliver a payload with optional offered-QoS metadata.
+    fn deliver_with_qos(
+        &self,
+        domain: u32,
+        topic: u64,
+        data: &[u8],
+        _source_qos: Option<crate::types::SourceQos>,
+    ) {
+        self.deliver(domain, topic, data);
+    }
+
     /// Optionally reserve a destination ring span of `total` bytes for an
     /// in-place read. The caller must fall back to [`deliver`](Self::deliver)
     /// when this returns `None`.
     fn begin(&self, _domain: u32, _topic: u64, _total: usize) -> Option<InjectWrite> {
         None
+    }
+
+    /// Reserve a destination span while preserving offered-QoS metadata.
+    fn begin_with_qos(
+        &self,
+        domain: u32,
+        topic: u64,
+        total: usize,
+        _source_qos: Option<crate::types::SourceQos>,
+    ) -> Option<InjectWrite> {
+        self.begin(domain, topic, total)
+    }
+
+    /// Deliver a payload with offered-QoS and originating publisher-GID
+    /// metadata.
+    fn deliver_with_meta(
+        &self,
+        domain: u32,
+        topic: u64,
+        data: &[u8],
+        source_qos: Option<crate::types::SourceQos>,
+        _source_gid: Option<[u8; 16]>,
+    ) {
+        self.deliver_with_qos(domain, topic, data, source_qos);
+    }
+
+    /// Reserve a destination span while preserving offered-QoS and publisher
+    /// GID metadata.
+    fn begin_with_meta(
+        &self,
+        domain: u32,
+        topic: u64,
+        total: usize,
+        source_qos: Option<crate::types::SourceQos>,
+        _source_gid: Option<[u8; 16]>,
+    ) -> Option<InjectWrite> {
+        self.begin_with_qos(domain, topic, total, source_qos)
     }
 }
 
@@ -205,6 +253,45 @@ pub struct HostLinkManager {
     connect_attempts: AtomicUsize,
     /// Partially received large frames, keyed by (host, domain, topic, seq).
     bulk_reassembly: Mutex<HashMap<(HostId, u32, u64, u64), BulkAssembly>>,
+}
+
+/// Fill a reserved ring span from a buffered prefix followed by a QUIC stream.
+async fn write_inject_prefix_and_quic(
+    write: &mut crate::broker::bridge::InjectWrite,
+    prefix: &[u8],
+    recv: &mut quinn::RecvStream,
+    mut remaining: usize,
+) -> Result<(), String> {
+    let mut prefix_pos = 0usize;
+    for index in 0..write.fragment_count() {
+        let Some(fragment) = write.fragment_mut(index) else {
+            return Err("frame span disappeared".to_string());
+        };
+        let mut filled = 0usize;
+        if prefix_pos < prefix.len() {
+            let take = (prefix.len() - prefix_pos).min(fragment.len());
+            fragment[..take].copy_from_slice(&prefix[prefix_pos..prefix_pos + take]);
+            prefix_pos += take;
+            filled += take;
+        }
+        if filled < fragment.len() {
+            let want = (fragment.len() - filled).min(remaining);
+            if want > 0 {
+                recv.read_exact(&mut fragment[filled..filled + want])
+                    .await
+                    .map_err(|error| format!("read frame payload: {error}"))?;
+                remaining -= want;
+                filled += want;
+            }
+        }
+        if filled != fragment.len() {
+            return Err("frame payload shorter than reserved span".to_string());
+        }
+    }
+    if prefix_pos != prefix.len() || remaining != 0 {
+        return Err("frame payload length mismatch".to_string());
+    }
+    Ok(())
 }
 
 impl HostLinkManager {
@@ -1035,21 +1122,69 @@ impl HostLinkManager {
         let classic_identity = self.config.security_mode == SecurityMode::Classic
             && self.config.qkd_message_crypto.is_none();
         if tag[0] == 0 && classic_identity && self.domain_allowed(domain) {
+            use crate::broker::wire::{
+                split_source_meta, SOURCE_META_MAX_HEADER_LEN, SOURCE_QOS_HEADER_LEN,
+            };
             let payload_len = wire_len - 1;
-            if let Some(mut write) = sink.begin(domain, topic, payload_len) {
-                for index in 0..write.fragment_count() {
-                    let Some(fragment) = write.fragment_mut(index) else {
-                        return Err("frame span disappeared".to_string());
-                    };
-                    recv.read_exact(fragment)
-                        .await
-                        .map_err(|error| format!("read frame payload: {error}"))?;
-                }
+            let prefix_len = payload_len.min(SOURCE_META_MAX_HEADER_LEN);
+            let mut prefix = [0u8; SOURCE_META_MAX_HEADER_LEN];
+            if prefix_len > 0 {
+                recv.read_exact(&mut prefix[..prefix_len])
+                    .await
+                    .map_err(|error| format!("read frame payload: {error}"))?;
+            }
+            let (source_qos, source_gid, _) = split_source_meta(&prefix[..prefix_len]);
+            let header_len = if source_gid.is_some() {
+                SOURCE_META_MAX_HEADER_LEN
+            } else if source_qos.is_some() {
+                SOURCE_QOS_HEADER_LEN
+            } else {
+                0
+            };
+            if let Some(mut write) = sink.begin_with_meta(
+                domain,
+                topic,
+                payload_len - header_len,
+                source_qos,
+                source_gid,
+            ) {
+                let initial = if header_len == 0 {
+                    &prefix[..prefix_len]
+                } else {
+                    &[]
+                };
+                write_inject_prefix_and_quic(&mut write, initial, recv, payload_len - prefix_len)
+                    .await?;
                 if write.commit_if_current().is_none() {
                     tracing::warn!(domain, topic, "dropping stale in-place QUIC frame");
                 }
                 return Ok(());
             }
+            // Fallback path: keep the raw frame bytes (including any QoS
+            // header) and let handle_topic_frame strip/inject it.
+            let mut data = Vec::with_capacity(wire_len.min(PREALLOCATE_LIMIT));
+            data.push(tag[0]);
+            data.extend_from_slice(&prefix[..prefix_len]);
+            let mut remaining = payload_len - prefix_len;
+            while remaining > 0 {
+                let take = remaining.min(READ_CHUNK);
+                let start = data.len();
+                data.resize(start + take, 0);
+                recv.read_exact(&mut data[start..])
+                    .await
+                    .map_err(|error| format!("read frame payload: {error}"))?;
+                remaining -= take;
+            }
+            self.handle_topic_frame(
+                TopicFrame {
+                    domain_id: domain,
+                    topic_hash: topic,
+                    data,
+                },
+                sink,
+            )
+            .await;
+            return Ok(());
         }
 
         let mut data = Vec::with_capacity(wire_len.min(PREALLOCATE_LIMIT));
@@ -1211,7 +1346,14 @@ impl HostLinkManager {
                 return;
             }
         };
-        sink.deliver(frame.domain_id, frame.topic_hash, &data);
+        let (source_qos, source_gid, payload) = crate::broker::wire::split_source_meta(&data);
+        sink.deliver_with_meta(
+            frame.domain_id,
+            frame.topic_hash,
+            payload,
+            source_qos,
+            source_gid,
+        );
     }
 
     /// Register an accepted connection and arbitrate duplicates, returning
@@ -1437,11 +1579,38 @@ mod tests {
         }
     }
 
-    struct CaptureSink(Arc<Mutex<Vec<u8>>>);
+    struct CaptureSink {
+        payload: Arc<Mutex<Vec<u8>>>,
+        source_qos: Arc<Mutex<Option<crate::types::SourceQos>>>,
+        source_gid: Arc<Mutex<Option<[u8; 16]>>>,
+    }
 
     impl TopicReceiver for CaptureSink {
-        fn deliver(&self, _domain: u32, _topic: u64, data: &[u8]) {
-            *self.0.lock().unwrap() = data.to_vec();
+        fn deliver(&self, domain: u32, topic: u64, data: &[u8]) {
+            self.deliver_with_meta(domain, topic, data, None, None);
+        }
+
+        fn deliver_with_qos(
+            &self,
+            domain: u32,
+            topic: u64,
+            data: &[u8],
+            source_qos: Option<crate::types::SourceQos>,
+        ) {
+            self.deliver_with_meta(domain, topic, data, source_qos, None);
+        }
+
+        fn deliver_with_meta(
+            &self,
+            _domain: u32,
+            _topic: u64,
+            data: &[u8],
+            source_qos: Option<crate::types::SourceQos>,
+            source_gid: Option<[u8; 16]>,
+        ) {
+            *self.payload.lock().unwrap() = data.to_vec();
+            *self.source_qos.lock().unwrap() = source_qos;
+            *self.source_gid.lock().unwrap() = source_gid;
         }
     }
 
@@ -1449,9 +1618,23 @@ mod tests {
     async fn bulk_chunks_reassemble_into_one_topic_frame() {
         let manager = manager_with(&[0], SecurityMode::Classic, QuicCipher::ChaCha20Poly1305);
         let capture = Arc::new(Mutex::new(Vec::new()));
-        let sink: TopicSink = Arc::new(CaptureSink(capture.clone()));
+        let qos_capture = Arc::new(Mutex::new(None));
+        let gid_capture = Arc::new(Mutex::new(None));
+        let sink: TopicSink = Arc::new(CaptureSink {
+            payload: capture.clone(),
+            source_qos: qos_capture.clone(),
+            source_gid: gid_capture.clone(),
+        });
         let payload: Vec<u8> = (0..300 * 1024).map(|i| (i % 251) as u8).collect();
-        let wire = crate::compress::compress(&payload);
+        let qos = crate::types::SourceQos {
+            tag: crate::types::SOURCE_QOS_VALID | crate::types::SOURCE_QOS_RELIABLE,
+            deadline_ns: 500_000_000,
+            lifespan_ns: u64::MAX,
+            lease_ns: u64::MAX,
+        };
+        let gid = [0x6eu8; 16];
+        let wrapped = crate::broker::wire::wrap_source_meta(&payload, Some(qos), Some(gid));
+        let wire = crate::compress::compress(&wrapped);
         let total = wire.len();
         let count = 4usize;
         let chunk_size = total.div_ceil(count);
@@ -1474,6 +1657,8 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(&*capture.lock().unwrap(), &payload);
+        assert_eq!(*qos_capture.lock().unwrap(), Some(qos));
+        assert_eq!(*gid_capture.lock().unwrap(), Some(gid));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

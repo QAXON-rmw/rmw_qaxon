@@ -1123,10 +1123,23 @@ impl RingBuffer {
         stored_len: usize,
         ts: i64,
         source_qos: Option<SourceQos>,
+        source_gid: Option<[u8; 16]>,
     ) {
         let meta = self.meta_at(seq);
         meta.len.store(stored_len as u32, Ordering::Release);
         meta.timestamp.store(ts, Ordering::Release);
+        match source_gid {
+            Some(gid) => {
+                let lo = u64::from_le_bytes(gid[..8].try_into().unwrap());
+                let hi = u64::from_le_bytes(gid[8..].try_into().unwrap());
+                meta.source_gid_lo.store(lo, Ordering::Release);
+                meta.source_gid_hi.store(hi, Ordering::Release);
+            }
+            None => {
+                meta.source_gid_lo.store(0, Ordering::Release);
+                meta.source_gid_hi.store(0, Ordering::Release);
+            }
+        }
         match source_qos {
             Some(source) => {
                 meta.source_deadline_ns
@@ -1148,6 +1161,8 @@ impl RingBuffer {
         meta.len.store(0, Ordering::Release);
         meta.timestamp.store(ts, Ordering::Release);
         meta.source_tag.store(0, Ordering::Release);
+        meta.source_gid_lo.store(0, Ordering::Release);
+        meta.source_gid_hi.store(0, Ordering::Release);
     }
 
     /// Offered QoS of the publisher that wrote the message starting at
@@ -1165,6 +1180,20 @@ impl RingBuffer {
             lifespan_ns: meta.source_lifespan_ns.load(Ordering::Acquire),
             lease_ns: meta.source_lease_ns.load(Ordering::Acquire),
         })
+    }
+
+    /// Originating publisher endpoint GID stored with the sample at `start`.
+    fn source_gid_at(&self, start: u64) -> Option<[u8; 16]> {
+        let meta = self.meta_at(start);
+        let lo = meta.source_gid_lo.load(Ordering::Acquire);
+        let hi = meta.source_gid_hi.load(Ordering::Acquire);
+        if lo == 0 && hi == 0 {
+            return None;
+        }
+        let mut gid = [0u8; 16];
+        gid[..8].copy_from_slice(&lo.to_le_bytes());
+        gid[8..].copy_from_slice(&hi.to_le_bytes());
+        Some(gid)
     }
 
     /// Validate every fragment of a span against its expected metadata.
@@ -1247,7 +1276,7 @@ impl RingBuffer {
         unsafe {
             std::ptr::copy_nonoverlapping(data.as_ptr(), self.slot_base(seq), data.len());
         }
-        self.store_slot_meta(seq, message_seq, stored_len, ts, None);
+        self.store_slot_meta(seq, message_seq, stored_len, ts, None, None);
     }
 
     /// Publish two concatenated slices as one message.
@@ -1264,6 +1293,16 @@ impl RingBuffer {
         first_part: &[u8],
         second_part: &[u8],
         source_qos: Option<SourceQos>,
+    ) -> Result<u64, &'static str> {
+        self.write_parts_with_source_and_gid(first_part, second_part, source_qos, None)
+    }
+
+    pub fn write_parts_with_source_and_gid(
+        &self,
+        first_part: &[u8],
+        second_part: &[u8],
+        source_qos: Option<SourceQos>,
+        source_gid: Option<[u8; 16]>,
     ) -> Result<u64, &'static str> {
         let capacity = self.payload_capacity();
         if capacity == 0 {
@@ -1291,16 +1330,22 @@ impl RingBuffer {
                 );
             }
         }
-        self.finish_span(write_idx, total, source_qos);
+        self.finish_span(write_idx, total, source_qos, source_gid);
         Ok(write_idx)
     }
 
-    fn publish_span(&self, first: u64, data: &[u8], source_qos: Option<SourceQos>) {
+    fn publish_span(
+        &self,
+        first: u64,
+        data: &[u8],
+        source_qos: Option<SourceQos>,
+        source_gid: Option<[u8; 16]>,
+    ) {
         self.prepare_span(first, data.len());
         unsafe {
             std::ptr::copy_nonoverlapping(data.as_ptr(), self.slot_base(first), data.len());
         }
-        self.finish_span(first, data.len(), source_qos);
+        self.finish_span(first, data.len(), source_qos, source_gid);
     }
 
     /// Invalidate a reserved span so a reader cannot observe a previous
@@ -1344,15 +1389,21 @@ impl RingBuffer {
     /// Publish the header fields of a fully filled reserved span. Continuation
     /// fragments become visible first; the first fragment's sequence is the
     /// commit point readers wait for.
-    fn finish_span(&self, first: u64, total: usize, source_qos: Option<SourceQos>) {
+    fn finish_span(
+        &self,
+        first: u64,
+        total: usize,
+        source_qos: Option<SourceQos>,
+        source_gid: Option<[u8; 16]>,
+    ) {
         let capacity = self.payload_capacity();
         let slots = span_slot_count(total, capacity);
         for i in (1..slots).rev() {
             let start = (i as usize) * capacity;
             let len = (start + capacity).min(total) - start;
-            self.finish_fragment(first + i, first, len, source_qos);
+            self.finish_fragment(first + i, first, len, source_qos, source_gid);
         }
-        self.finish_fragment(first, first, total, source_qos);
+        self.finish_fragment(first, first, total, source_qos, source_gid);
     }
 
     fn finish_fragment(
@@ -1361,8 +1412,16 @@ impl RingBuffer {
         message_seq: u64,
         stored_len: usize,
         source_qos: Option<SourceQos>,
+        source_gid: Option<[u8; 16]>,
     ) {
-        self.store_slot_meta(seq, message_seq, stored_len, now_ns(), source_qos);
+        self.store_slot_meta(
+            seq,
+            message_seq,
+            stored_len,
+            now_ns(),
+            source_qos,
+            source_gid,
+        );
     }
 
     /// Sequence of the newest published message start, or `current_seq` when
@@ -1419,6 +1478,15 @@ impl RingBuffer {
         data: &[u8],
         source_qos: Option<SourceQos>,
     ) -> Result<u64, &'static str> {
+        self.write_with_source_and_gid(data, source_qos, None)
+    }
+
+    pub fn write_with_source_and_gid(
+        &self,
+        data: &[u8],
+        source_qos: Option<SourceQos>,
+        source_gid: Option<[u8; 16]>,
+    ) -> Result<u64, &'static str> {
         let capacity = self.payload_capacity();
         if capacity == 0 {
             return Err("message exceeds ring capacity");
@@ -1428,7 +1496,7 @@ impl RingBuffer {
             return Err("message exceeds ring capacity");
         }
         let write_idx = self.reserve_span(slots)?;
-        self.publish_span(write_idx, data, source_qos);
+        self.publish_span(write_idx, data, source_qos, source_gid);
         Ok(write_idx)
     }
 
@@ -1947,6 +2015,15 @@ impl LocalPubSub {
         total_len: usize,
         source_qos: Option<SourceQos>,
     ) -> Result<RingWrite, &'static str> {
+        self.begin_write_with_source_and_gid(total_len, source_qos, None)
+    }
+
+    pub fn begin_write_with_source_and_gid(
+        self: &Arc<Self>,
+        total_len: usize,
+        source_qos: Option<SourceQos>,
+        source_gid: Option<[u8; 16]>,
+    ) -> Result<RingWrite, &'static str> {
         let capacity = self.ring_buf.payload_capacity();
         if capacity == 0 {
             return Err("message exceeds ring capacity");
@@ -1962,6 +2039,7 @@ impl LocalPubSub {
             first,
             total: total_len,
             source_qos,
+            source_gid,
         })
     }
 
@@ -2183,7 +2261,10 @@ impl LocalPubSub {
         publisher_gid: [u8; 16],
         source_qos: Option<SourceQos>,
     ) -> Result<u64, &'static str> {
-        let seq = self.ring_buf.write_with_source(data, source_qos)?;
+        let source_gid = (publisher_gid != [0u8; 16]).then_some(publisher_gid);
+        let seq = self
+            .ring_buf
+            .write_with_source_and_gid(data, source_qos, source_gid)?;
         self.timestamps.lock().unwrap().insert(seq, Instant::now());
         if publisher_gid != [0u8; 16] {
             self.publisher_gids
@@ -2216,8 +2297,35 @@ impl LocalPubSub {
     /// so its own eventfd has no waiters; skipping that write removes one
     /// syscall from the cross-host receive path.
     pub fn publish_shared(&self, data: &[u8]) -> Result<u64, &'static str> {
-        let seq = self.ring_buf.write(data)?;
+        self.publish_shared_with_source(data, None)
+    }
+
+    /// Publish with offered-QoS metadata for cross-host subscribers that
+    /// receive an injected copy of this sample.
+    pub fn publish_shared_with_source(
+        &self,
+        data: &[u8],
+        source_qos: Option<SourceQos>,
+    ) -> Result<u64, &'static str> {
+        self.publish_shared_with_source_and_gid(data, source_qos, None)
+    }
+
+    /// Inject a remote sample together with the originating publisher GID.
+    pub fn publish_shared_with_source_and_gid(
+        &self,
+        data: &[u8],
+        source_qos: Option<SourceQos>,
+        source_gid: Option<[u8; 16]>,
+    ) -> Result<u64, &'static str> {
+        let seq = self
+            .ring_buf
+            .write_with_source_and_gid(data, source_qos, source_gid)?;
         self.timestamps.lock().unwrap().insert(seq, Instant::now());
+        if let Some(gid) = source_gid {
+            if gid != [0u8; 16] {
+                self.publisher_gids.lock().unwrap().insert(seq, gid);
+            }
+        }
         self.signal_shared();
         Ok(seq)
     }
@@ -2501,6 +2609,11 @@ impl LocalPubSub {
         self.ring_buf.source_qos_at(start)
     }
 
+    /// Originating publisher endpoint GID recorded with the sample at `start`.
+    pub fn source_gid_at(&self, start: u64) -> Option<[u8; 16]> {
+        self.ring_buf.source_gid_at(start)
+    }
+
     /// Return the oldest sequence number that has not been overwritten.
     pub fn oldest_available_seq(&self) -> u64 {
         self.ring_buf.oldest_available_seq()
@@ -2653,7 +2766,7 @@ impl LocalPubSub {
         // write_index was already incremented by borrow_buffer()'s fetch_add.
         // Publish the sequence last so readers never accept a partially written slot.
         self.ring_buf
-            .store_slot_meta(sequence, sequence, size, now_ns(), None);
+            .store_slot_meta(sequence, sequence, size, now_ns(), None, None);
         let _ = self.eventfd.write(1u64);
         if self.cross_process_eventfd >= 0 && self.cross_process_eventfd != self.eventfd.as_raw_fd()
         {
@@ -2770,6 +2883,7 @@ pub struct RingWrite {
     first: u64,
     total: usize,
     source_qos: Option<SourceQos>,
+    source_gid: Option<[u8; 16]>,
 }
 
 impl RingWrite {
@@ -2820,7 +2934,7 @@ impl RingWrite {
         }
         self.pubsub
             .ring_buf
-            .finish_span(self.first, self.total, self.source_qos);
+            .finish_span(self.first, self.total, self.source_qos, self.source_gid);
         if shared {
             self.pubsub.signal_shared();
         } else {

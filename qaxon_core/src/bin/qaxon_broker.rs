@@ -197,12 +197,25 @@ struct BrokerReceiver {
 
 impl TopicReceiver for BrokerReceiver {
     fn deliver(&self, domain: u32, topic: u64, data: &[u8]) {
+        self.deliver_with_meta(domain, topic, data, None, None);
+    }
+
+    fn deliver_with_meta(
+        &self,
+        domain: u32,
+        topic: u64,
+        data: &[u8],
+        source_qos: Option<qaxon_core::types::SourceQos>,
+        source_gid: Option<[u8; 16]>,
+    ) {
         // Wait for a slow reliable reader without the bridge-wide lock. The
         // old path slept up to 100 ms while holding it, stalling every topic.
         qaxon_core::broker::bridge::wait_for_ring_space(&self.bridge, domain, topic, data.len());
         let ok = {
             let mut bridge = self.bridge.lock().unwrap();
-            bridge.inject_or_reconcile_no_wait(&self.shm, domain, topic, data)
+            bridge.inject_or_reconcile_no_wait_with_meta(
+                &self.shm, domain, topic, data, source_qos, source_gid,
+            )
         };
         if ok {
             self.inject_ok.fetch_add(1, Ordering::Relaxed);
@@ -222,11 +235,22 @@ impl TopicReceiver for BrokerReceiver {
     }
 
     fn begin(&self, domain: u32, topic: u64, total: usize) -> Option<InjectWrite> {
+        self.begin_with_meta(domain, topic, total, None, None)
+    }
+
+    fn begin_with_meta(
+        &self,
+        domain: u32,
+        topic: u64,
+        total: usize,
+        source_qos: Option<qaxon_core::types::SourceQos>,
+        source_gid: Option<[u8; 16]>,
+    ) -> Option<InjectWrite> {
         qaxon_core::broker::bridge::wait_for_ring_space(&self.bridge, domain, topic, total);
         self.bridge
             .lock()
             .unwrap()
-            .begin_inject_no_wait(domain, topic, total)
+            .begin_inject_no_wait_with_meta(domain, topic, total, source_qos, source_gid)
     }
 }
 
@@ -345,7 +369,7 @@ fn main() -> Result<(), String> {
         let queues: Queues = Arc::new(Mutex::new(HashMap::new()));
         let queues_for_admit = queues.clone();
         let queues_for_sink = queues.clone();
-        let bridge = Arc::new(Mutex::new(RingBridge::with_admission(
+        let bridge = Arc::new(Mutex::new(RingBridge::with_qos_admission(
             Box::new(
                 move |domain: u32, topic: u64, hosts: &[u64], policy: RelayPolicy, data: &[u8]| {
                     let mut queues = queues_for_admit.lock().unwrap();
@@ -362,9 +386,24 @@ fn main() -> Result<(), String> {
                 },
             ),
             Box::new(
-                move |domain: u32, topic: u64, hosts: &[u64], policy: RelayPolicy, data: Vec<u8>| {
+                move |domain: u32,
+                      topic: u64,
+                      hosts: &[u64],
+                      policy: RelayPolicy,
+                      data: Vec<u8>,
+                      source_qos: Option<qaxon_core::types::SourceQos>,
+                      source_gid: Option<[u8; 16]>| {
+                    // Carry the original publisher's offered QoS and endpoint
+                    // GID across the host link inside the opaque topic
+                    // payload. Receivers strip them after decompression and
+                    // tag the destination ring slot with them.
+                    let data = qaxon_core::broker::wire::wrap_source_meta(
+                        &data,
+                        source_qos,
+                        source_gid,
+                    );
                     let mut queues = queues_for_sink.lock().unwrap();
-                    let mut data = Some(data);
+                    let mut data = Some(data.into_owned());
                     for (index, host) in hosts.iter().enumerate() {
                         let queue = queues
                             .entry((*host, domain, topic))

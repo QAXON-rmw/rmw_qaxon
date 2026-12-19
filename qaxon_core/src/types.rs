@@ -57,6 +57,25 @@ pub fn make_gid(prefix: &str, node_id: u64, topic_hash: u64) -> [u8; 16] {
     ((high as u128) << 64 | low as u128).to_le_bytes()
 }
 
+/// Build a 16-byte endpoint GID that also incorporates a per-session endpoint
+/// sequence. Multiple publishers or subscriptions on one topic in one process
+/// must report distinct GIDs in graph introspection and message metadata.
+pub fn make_gid_with_seq(prefix: &str, node_id: u64, topic_hash: u64, seq: u64) -> [u8; 16] {
+    if seq == 0 {
+        return make_gid(prefix, node_id, topic_hash);
+    }
+    let base = make_gid(prefix, node_id, topic_hash);
+    let low = gid_mix(
+        u64::from_le_bytes(base[..8].try_into().unwrap()),
+        &seq.to_le_bytes(),
+    );
+    let high = gid_mix(
+        u64::from_le_bytes(base[8..].try_into().unwrap()),
+        &seq.to_le_bytes(),
+    );
+    ((high as u128) << 64 | low as u128).to_le_bytes()
+}
+
 #[derive(Debug, Clone)]
 pub struct PublisherEntity {
     pub topic_name: String,
@@ -87,6 +106,8 @@ pub struct ServiceEntity {
     pub service_type: String,
     pub service_id: ServiceId,
     pub node_id: NodeId,
+    pub node_name: String,
+    pub node_namespace: String,
 }
 
 #[derive(Debug, Clone)]
@@ -95,6 +116,8 @@ pub struct ClientEntity {
     pub service_type: String,
     pub client_id: u64,
     pub node_id: NodeId,
+    pub node_name: String,
+    pub node_namespace: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,7 +142,7 @@ pub struct RingReaderSlot {
 
 /// Shared-memory ring layout version. Bump when the header/metadata/payload
 /// layout changes; stale segments are recreated instead of misread.
-pub const RING_LAYOUT_VERSION: u32 = 3;
+pub const RING_LAYOUT_VERSION: u32 = 4;
 
 pub const SOURCE_QOS_VALID: u8 = 0x80;
 pub const SOURCE_QOS_RELIABLE: u8 = 0x01;
@@ -222,6 +245,9 @@ pub struct SlotMeta {
     pub source_deadline_ns: AtomicU64,
     pub source_lifespan_ns: AtomicU64,
     pub source_lease_ns: AtomicU64,
+    /// Originating publisher endpoint GID (zero means untagged/legacy).
+    pub source_gid_lo: AtomicU64,
+    pub source_gid_hi: AtomicU64,
 }
 
 #[derive(Debug)]
@@ -335,6 +361,8 @@ mod tests {
             service_type: "std_srvs/srv/Empty".to_string(),
             service_id: 0x5e51563,
             node_id: 44,
+            node_name: "spawn_node".to_string(),
+            node_namespace: "/".to_string(),
         };
         assert_eq!(svc_entity.service_name, "/spawn");
 
