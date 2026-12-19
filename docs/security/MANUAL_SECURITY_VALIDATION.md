@@ -223,8 +223,10 @@ The script checks:
 - tampered `permissions.xml`, missing `permissions.p7s`, `QAXON_TLS_CA_FILE`
   without cert/key, and malformed `QAXON_TLS_PINNED_SHA256` all fail closed;
 - encrypted creator/slot SHM metadata and per-enclave key discovery are covered
-  by `security_env`/Rust unit tests, and hot reload/CRL/OCSP/HELLO by
-  `security_tls`.
+  by `security_env`/Rust unit tests, and inotify TLS/keystore reload,
+  delta-CRL/OCSP, hosted OCSP responder, signed revocation push, PKI
+  enrollment/renewal, external HSM signer, composite ML-DSA, periodic
+  reauthentication, and authenticated discovery HELLOs by `security_tls`.
 
 For an explicit-certificate deployment without a keystore, set the same
 variables on every host and enclave process:
@@ -253,7 +255,29 @@ export QAXON_TLS_REQUIRE_OCSP=1
 # Optional online CRL distribution-point / AIA OCSP fetching (cached)
 export QAXON_TLS_ONLINE_REVOCATION=1
 export QAXON_TLS_REVOCATION_CACHE_SECS=300
+# Optional private/loopback responder opt-in (SSRF guard is on by default)
+# export QAXON_TLS_REVOCATION_ALLOW_PRIVATE=1
+# Optional periodic forced reauthentication (default 300 s; 0 disables)
+export QAXON_TLS_REAUTH_INTERVAL_SECS=300
 ```
+
+External HSM/TPM/PKCS#11 bridges can replace the on-disk private key:
+
+```bash
+export QAXON_TLS_CA_FILE=/path/to/ca.pem
+export QAXON_TLS_CERT_FILE=/path/to/host.crt
+export QAXON_TLS_KEY_PROVIDER=hsm   # or tpm/pkcs11/external
+export QAXON_EXTERNAL_SIGNER_CMD=/path/to/hsm-bridge
+# never set QAXON_TLS_KEY_FILE in this mode
+```
+
+The bridge receives `sign <scheme>` and raw message bytes on stdin and returns
+the raw signature on stdout; QAXON self-tests it against the certificate at
+startup. Optional composite ML-DSA-65 control signatures use
+`QAXON_PQ_SIGNING_KEY_FILE` and a pinned `QAXON_PQ_TRUST_FILE`; set
+`QAXON_PQ_REQUIRE=1` to reject classical-only control messages. Hosted OCSP
+uses `QAXON_OCSP_RESPONDER_LISTEN` plus the CA/cert/key/index variables;
+private-PKI renewal uses `QAXON_PKI_ENROLL_URL` and `QAXON_PKI_CA_FILE`.
 
 CRL/OCSP failures, a missing required OCSP staple, or unsigned discovery HELLOs
 in an mTLS deployment must reject/ignore the peer and emit audit events. TLS
@@ -264,7 +288,10 @@ for new handshakes. Keystore permissions/certificates reload similarly
 (`QAXON_SECURITY_RELOAD_MS`, default 250 ms); cert/key errors fail only the
 affected enclave while governance/permissions/signature errors fail globally.
 
-The Rust `security_tls` integration test exercises these handshakes in-process;
+The Rust `security_tls` integration test exercises these handshakes,
+inotify/periodic reload, delta-CRL/OCSP/hosted responder/push revocation, PKI
+enrollment/renewal, external signer, composite ML-DSA, and direct/enclave
+identity cases in-process;
 the single-host script does not exercise cross-host broker connections because
 same-host traffic uses SHM. For a privileged two-host check in isolated
 network/mount/IPC namespaces, run:
@@ -285,6 +312,14 @@ HELLO is rejected and audited. Both require `unshare`/`nsenter`/`ip` and
 mounted and built).
 
 ## 6. End-to-end QKD test
+
+Pre-session QKD control datagrams are authenticated by default. Configure the
+same `QAXON_QKD_CONTROL_KEY_FILE` (`0600`, at least 16 random bytes) on both
+hosts (or configure TLS credentials so QAXON signs control datagrams with its
+certificate); for the bundled simulator demo only, the validation script sets
+`QAXON_QKD_ALLOW_UNAUTHENTICATED_CONTROL=1` when no key file is supplied. For a
+production SAE profile use `qaxon_qkd_provision` and
+`QAXON_QKD_REQUIRE_PRODUCTION=1`.
 
 The first host must have been built with `QAXON_QKD_ROLE=1`; run:
 

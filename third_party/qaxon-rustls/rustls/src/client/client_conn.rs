@@ -407,7 +407,12 @@ impl ClientConfig {
     }
 
     pub(super) fn needs_key_share(&self) -> bool {
-        self.external_psk.is_none() && self.supports_version(ProtocolVersion::TLSv1_3)
+        self.supports_version(ProtocolVersion::TLSv1_3)
+            && self
+                .provider
+                .kx_groups
+                .iter()
+                .any(|skxg| skxg.usable_for_version(ProtocolVersion::TLSv1_3))
     }
 
     /// We support a given TLS version if it's quoted in the configured

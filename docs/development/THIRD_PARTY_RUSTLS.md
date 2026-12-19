@@ -3,7 +3,9 @@
 Qaxon includes the `qaxon-rustls` fork as a Git subtree under
 `third_party/qaxon-rustls`. The imported snapshot is commit
 `545f1f6d2ca6d32e0daa3c0683998ab6e4c63b37`, based on rustls 0.23.40, and adds
-the narrow TLS 1.3 external-PSK API required by QKD mode.
+the narrow TLS 1.3 external-PSK API required by QKD mode, including
+`psk_dhe_ke` support combining the external PSK with an ephemeral hybrid
+X25519+ML-KEM-768 key share.
 
 Cargo applies the local fork through the `[patch.crates-io]` entry in
 `qaxon_core/Cargo.toml`. A normal clone of Qaxon therefore contains the complete

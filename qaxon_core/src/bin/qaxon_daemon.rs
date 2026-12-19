@@ -24,9 +24,10 @@ use qaxon_core::daemon::discovery_shm::{
 use qaxon_core::daemon::handler::handle_call;
 use qaxon_core::daemon::peer_discovery::{
     bind_per_interface_sockets, daemon_multicast_port, encode_hello_daemon_authenticated,
-    send_hello_multicast, send_hello_multicast_all_interfaces,
-    start_daemon_multicast_listener_authenticated, HelloAuthVerifier, HelloDaemon,
-    HelloDaemonMessage, QkdControlMessage, DAEMON_HELLO_INTERVAL_MS,
+    send_control_all_interfaces, send_control_multicast, send_hello_multicast,
+    send_hello_multicast_all_interfaces, start_daemon_multicast_listener_authenticated,
+    HelloAuthVerifier, HelloDaemon, HelloDaemonMessage, QkdControlMessage,
+    DAEMON_HELLO_INTERVAL_MS,
 };
 use qaxon_core::daemon::rpc::parse_request;
 use qaxon_core::qkd::{QkdDaemonManager, QkdKeyStore};
@@ -2077,6 +2078,18 @@ fn main() {
         r.store(false, Ordering::SeqCst);
     });
 
+    match qaxon_core::pki::maybe_enroll_or_renew_from_env() {
+        Ok(true) => eprintln!("qaxon_daemon: PKI certificate enrolled/renewed"),
+        Ok(false) => {}
+        Err(error) => {
+            eprintln!("qaxon_daemon: PKI enrollment failed: {error}");
+            process::exit(1);
+        }
+    }
+    if let Err(error) = qaxon_core::pki::start_renewal_watcher_from_env() {
+        eprintln!("qaxon_daemon: PKI renewal watcher failed: {error}");
+        process::exit(1);
+    }
     let mut node_id = match qaxon_core::security_config::local_daemon_id_from_tls(None) {
         Ok(Some(id)) => id,
         Ok(None) => daemon_node_id(),
@@ -2132,8 +2145,24 @@ fn main() {
         eprintln!("qaxon_daemon: invalid security configuration: {error}");
         process::exit(1);
     }
+    if security_mode == SecurityMode::Qkd {
+        if let Err(error) = qaxon_core::qkd::validate_control_auth_config() {
+            eprintln!("qaxon_daemon: QKD control authentication is not configured: {error}");
+            process::exit(1);
+        }
+    }
     eprintln!("qaxon_daemon: security mode {}", security_mode.name());
     qaxon_core::security_config::warn_if_unauthenticated();
+    match qaxon_core::ocsp_responder::spawn_from_env() {
+        Ok(Some((addr, _handle))) => {
+            eprintln!("qaxon_daemon: OCSP responder listening on {addr}");
+        }
+        Ok(None) => {}
+        Err(error) => {
+            eprintln!("qaxon_daemon: invalid OCSP responder configuration: {error}");
+            process::exit(1);
+        }
+    }
     let local_gateway_version = if qaxon_core::session::gateway_enabled() {
         qaxon_core::broker::GATEWAY_VERSION
     } else {
@@ -2321,6 +2350,7 @@ fn main() {
     let active_peer_connections: ActivePeerConnections =
         Arc::new(Mutex::new(std::collections::HashMap::new()));
     let peer_connections_thread = active_peer_connections.clone();
+    let peer_connections_sync = active_peer_connections.clone();
     std::thread::spawn(move || {
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime for daemon QUIC");
         let _guard = rt.enter();
@@ -2335,9 +2365,16 @@ fn main() {
         let mut tls_reload_state =
             Some(qaxon_core::security_config::tls_source_fingerprint(None).unwrap_or(None));
         let mut last_tls_reload = std::time::Instant::now();
+        let mut last_tls_reauth = std::time::Instant::now();
+        let mut last_tls_generation = qaxon_core::security_config::tls_file_change_generation();
         rt.block_on(async {
             while r4.load(Ordering::SeqCst) {
-                if last_tls_reload.elapsed() >= Duration::from_secs(1) {
+                let tls_generation =
+                    qaxon_core::security_config::tls_file_change_generation();
+                if last_tls_reload.elapsed() >= Duration::from_secs(1)
+                    || tls_generation != last_tls_generation
+                {
+                    last_tls_generation = tls_generation;
                     last_tls_reload = std::time::Instant::now();
                     match qaxon_core::security_config::reload_quic_server_tls(
                         &daemon_endpoint,
@@ -2361,8 +2398,17 @@ fn main() {
                             );
                         }
                     }
+                    if qaxon_core::security_config::tls_reauth_interval()
+                        .is_some_and(|interval| last_tls_reauth.elapsed() >= interval)
+                    {
+                        last_tls_reauth = std::time::Instant::now();
+                        close_active_peer_connections(
+                            &peer_connections_thread,
+                            b"TLS periodic reauthentication",
+                        );
+                    }
                 }
-                match tokio::time::timeout(Duration::from_secs(1), daemon_endpoint.accept()).await {
+                match tokio::time::timeout(Duration::from_millis(200), daemon_endpoint.accept()).await {
                     Ok(Some(incoming)) => {
                         let shm = shm_quic.clone();
                         let qkd = qkd_accept.clone();
@@ -2562,7 +2608,74 @@ fn main() {
         // the segment generation directly so a replacement daemon with the
         // same id can never send an older generation than its predecessor.
         let mut last_sent = std::time::Instant::now();
+        let mut last_revocation_generation =
+            qaxon_core::security_config::tls_file_change_generation();
+        let mut last_pushed_revocation_hash: Option<[u8; 32]> = None;
         while r2.load(Ordering::SeqCst) {
+            let revocation_generation = qaxon_core::security_config::tls_file_change_generation();
+            if revocation_generation != last_revocation_generation {
+                last_revocation_generation = revocation_generation;
+                for (var, kind) in [
+                    ("QAXON_TLS_CRL_FILE", 1u8),
+                    ("QAXON_TLS_OCSP_RESPONSE_FILE", 2u8),
+                ] {
+                    let Some(path) = std::env::var(var)
+                        .ok()
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| !v.is_empty())
+                    else {
+                        continue;
+                    };
+                    let Ok(bytes) = std::fs::read(&path) else {
+                        continue;
+                    };
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    let hash = qaxon_core::security_config::sha256_fingerprint(&bytes);
+                    if last_pushed_revocation_hash.as_ref() == Some(&hash) {
+                        continue;
+                    }
+                    match qaxon_core::security_config::encode_revocation_push(
+                        daemon_id, kind, &bytes,
+                    ) {
+                        Ok(packet) => {
+                            // Send to peers on the discovery fabric; also unicast
+                            // configured peers so routed networks without
+                            // multicast still receive the push.
+                            if hello_sockets.is_empty() {
+                                send_control_multicast(
+                                    &hello_socket,
+                                    &packet,
+                                    daemon_multicast_port(),
+                                );
+                            } else {
+                                send_control_all_interfaces(
+                                    &hello_sockets,
+                                    &packet,
+                                    daemon_multicast_port(),
+                                );
+                            }
+                            let peers = unicast_hello_peers.lock().unwrap().clone();
+                            for peer in &peers {
+                                let target = SocketAddr::new(peer.ip(), daemon_multicast_port());
+                                let _ = hello_socket.send_to(&packet, target);
+                            }
+                            last_pushed_revocation_hash = Some(hash);
+                            qaxon_core::security_config::audit_event(
+                                "revocation_push_sent",
+                                &format!("kind={kind} path={path}"),
+                            );
+                        }
+                        Err(error) => {
+                            qaxon_core::security_config::audit_event(
+                                "revocation_push_failed",
+                                &format!("kind={kind}: {error}"),
+                            );
+                        }
+                    }
+                }
+            }
             let changed = topology_changed.swap(false, Ordering::Acquire);
             let should_send =
                 last_sent.elapsed() >= Duration::from_millis(DAEMON_HELLO_INTERVAL_MS) || changed;
@@ -2680,19 +2793,74 @@ fn main() {
 
         while r3.load(Ordering::SeqCst) {
             while let Ok(control) = qkd_control_rx.try_recv() {
+                if control.data.first().copied()
+                    == Some(qaxon_core::security_config::MSG_REVOCATION_PUSH)
+                {
+                    if control.src_addr.ip()
+                        == std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+                    {
+                        continue;
+                    }
+                    match qaxon_core::security_config::apply_revocation_push(&control.data, None) {
+                        Ok(push) => {
+                            qaxon_core::security_config::audit_event(
+                                "revocation_push_applied",
+                                &format!(
+                                    "sender={} kind={} bytes={}",
+                                    push.sender_daemon_id,
+                                    push.kind,
+                                    push.payload.len()
+                                ),
+                            );
+                            close_active_peer_connections(
+                                &peer_connections_sync,
+                                b"Revocation update pushed",
+                            );
+                        }
+                        Err(error) => {
+                            qaxon_core::security_config::audit_event(
+                                "revocation_push_rejected",
+                                &format!("from {}: {error}", control.src_addr),
+                            );
+                        }
+                    }
+                    continue;
+                }
+                let (control_payload, control_sender) =
+                    match qaxon_core::qkd::decode_qkd_control(&control.data) {
+                        Ok(decoded) => decoded,
+                        Err(error) => {
+                            qaxon_core::security_config::audit_event(
+                                "qkd_control_rejected",
+                                &format!("from {}: {error}", control.src_addr),
+                            );
+                            continue;
+                        }
+                    };
                 let Some(manager) = qkd_sync.as_ref() else {
                     continue;
                 };
-                match control.data.first().copied() {
+                match control_payload.first().copied() {
                     Some(qaxon_core::qkd::MSG_QKD_KEY_ANNOUNCE) => {
-                        let response = match qaxon_core::qkd::decode_key_announcement(&control.data)
-                        {
+                        let response = match qaxon_core::qkd::decode_key_announcement(
+                            &control_payload,
+                        ) {
                             Ok(announcement) => {
                                 // Multicast is looped back to the sender. Do
                                 // not ask our own KME for a dec_keys copy of
                                 // an announcement we just emitted: QuKayDee
                                 // correctly rejects self-keys with 403.
                                 if announcement.sae_id == manager.local_sae_id() {
+                                    continue;
+                                }
+                                if control_sender != 0 && control_sender != announcement.daemon_id {
+                                    qaxon_core::security_config::audit_event(
+                                        "qkd_control_rejected",
+                                        &format!(
+                                            "QKD announcement sender {} does not match announced daemon {}",
+                                            control_sender, announcement.daemon_id
+                                        ),
+                                    );
                                     continue;
                                 }
                                 match rt.block_on(manager.accept_inbound(
@@ -2720,14 +2888,34 @@ fn main() {
                         };
                         let target =
                             SocketAddr::new(control.src_addr.ip(), daemon_multicast_port());
-                        let _ = qkd_control_socket.send_to(&response, target);
+                        match qaxon_core::qkd::encode_qkd_control(daemon_id_sync, &response) {
+                            Ok(packet) => {
+                                let _ = qkd_control_socket.send_to(&packet, target);
+                            }
+                            Err(error) => {
+                                qaxon_core::security_config::audit_event(
+                                    "qkd_control_send_failed",
+                                    &error,
+                                );
+                            }
+                        }
                     }
                     Some(qaxon_core::qkd::MSG_QKD_KEY_ACK) => {
-                        match qaxon_core::qkd::decode_key_ack(&control.data) {
+                        match qaxon_core::qkd::decode_key_ack(&control_payload) {
                             Ok(key_id) => {
                                 if let Some(remote_daemon_id) =
                                     manager.activate_outbound_by_key_id(&key_id)
                                 {
+                                    if control_sender != 0 && control_sender != remote_daemon_id {
+                                        qaxon_core::security_config::audit_event(
+                                            "qkd_control_rejected",
+                                            &format!(
+                                                "QKD ACK sender {} does not match peer daemon {}",
+                                                control_sender, remote_daemon_id
+                                            ),
+                                        );
+                                        continue;
+                                    }
                                     eprintln!(
                                         "qaxon_daemon: QKD session {} established with daemon {}",
                                         key_id, remote_daemon_id
@@ -2739,7 +2927,7 @@ fn main() {
                         }
                     }
                     Some(qaxon_core::qkd::MSG_QKD_KEY_ERROR) => {
-                        if let Err(error) = qaxon_core::qkd::decode_key_ack(&control.data) {
+                        if let Err(error) = qaxon_core::qkd::decode_key_ack(&control_payload) {
                             eprintln!("qaxon_daemon: {error}");
                         }
                     }
@@ -2910,7 +3098,21 @@ fn main() {
                                             peer_addr.ip(),
                                             daemon_multicast_port()
                                         );
-                                        let _ = qkd_control_sender.send_to(&announcement, target);
+                                        match qaxon_core::qkd::encode_qkd_control(
+                                            local_daemon_id,
+                                            &announcement,
+                                        ) {
+                                            Ok(packet) => {
+                                                let _ =
+                                                    qkd_control_sender.send_to(&packet, target);
+                                            }
+                                            Err(error) => {
+                                                qaxon_core::security_config::audit_event(
+                                                    "qkd_control_send_failed",
+                                                    &error,
+                                                );
+                                            }
+                                        }
                                     }
                                     Err(error) =>
                                         eprintln!(

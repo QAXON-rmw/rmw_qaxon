@@ -255,6 +255,8 @@ pub struct HostLinkManager {
     bulk_reassembly: Mutex<HashMap<(HostId, u32, u64, u64), BulkAssembly>>,
     /// Last TLS source fingerprint applied to the endpoint server config.
     last_tls_fingerprint: Mutex<Option<Option<[u8; 32]>>>,
+    /// Last periodic forced TLS reauthentication sweep.
+    last_tls_reauth: Mutex<Option<Instant>>,
 }
 
 /// Fill a reserved ring span from a buffered prefix followed by a QUIC stream.
@@ -308,6 +310,7 @@ impl HostLinkManager {
             connect_attempts: AtomicUsize::new(0),
             bulk_reassembly: Mutex::new(HashMap::new()),
             last_tls_fingerprint: Mutex::new(Some(initial_fingerprint)),
+            last_tls_reauth: Mutex::new(Some(Instant::now())),
         })
     }
 
@@ -320,8 +323,22 @@ impl HostLinkManager {
         let result = crate::security_config::reload_quic_server_tls(&self.endpoint, &mut state);
         *guard = state;
         let changed = !matches!(result, Ok(false));
-        if changed {
-            self.close_all_links(b"TLS credentials changed");
+        let reauth = if let Some(interval) = crate::security_config::tls_reauth_interval() {
+            let mut last = self.last_tls_reauth.lock().unwrap();
+            let due = last.is_none_or(|last| last.elapsed() >= interval);
+            if due {
+                *last = Some(Instant::now());
+            }
+            due
+        } else {
+            false
+        };
+        if changed || reauth {
+            self.close_all_links(if changed {
+                b"TLS credentials changed"
+            } else {
+                b"TLS periodic reauthentication"
+            });
         }
         result
     }

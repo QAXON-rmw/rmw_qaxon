@@ -240,15 +240,26 @@ With `ROS_SECURITY_KEYSTORE` set, Qaxon verifies signed `governance.xml`,
 `permissions.xml`, and their S/MIME signatures against the keystore permissions
 CA, enforces publish/subscribe/service permissions at endpoint creation, filters
 graph queries, prevents unauthorized broker relaying, and requires both the
-creator and every attaching endpoint to be permitted for a local SHM ring. See
-the [cryptography notes](docs/security/CRYPTOGRAPHY.md) for the exact claims and
+creator and every attaching endpoint to be permitted for a local SHM ring.
+Named DDS partitions (`QAXON_DDS_PARTITION`), static data tags
+(`QAXON_DDS_DATA_TAGS`), and governance protection kinds are enforced. TLS and
+keystore files hot-reload on inotify events, long-lived connections are
+periodically reauthenticated, CRLs include delta CRLs, OCSP can be stapled,
+fetched online, hosted by QAXON, or pushed with authenticated revocation
+updates, and optional external HSM/TPM signers (`QAXON_TLS_KEY_PROVIDER`),
+private-PKI enrollment/renewal (`QAXON_PKI_ENROLL_URL`), composite ML-DSA-65
+control signatures, and remote audit anchoring are available. See the
+[cryptography notes](docs/security/CRYPTOGRAPHY.md) for the exact claims and
 residual limits.
 
 ### QKD
 
 QKD mode integrates an ETSI GS QKD 014 key-management endpoint. Qaxon obtains a
-key from the KME and uses it as the external PSK for the QUIC TLS 1.3 session.
-Choose one application-key strategy:
+key from the KME and uses it as the external PSK for the QUIC TLS 1.3 session,
+combined with an ephemeral hybrid X25519+ML-KEM-768 key share (`psk_dhe_ke`)
+for forward secrecy. Pre-session key-announcement/ACK/error control datagrams
+are authenticated by default (TLS signature or shared `QAXON_QKD_CONTROL_KEY_FILE`
+HMAC). Choose one application-key strategy:
 
 ```bash
 export QAXON_SECURITY_MODE=qkd
@@ -319,8 +330,15 @@ variables are:
 | `QAXON_TLS_CRL_FILE`              | —                              | PEM/DER CRL bundle enforced over the non-root peer chain.                                                                                                                             |
 | `QAXON_TLS_OCSP_RESPONSE_FILE`    | —                              | DER OCSP response stapled by a server and validated by clients/HELLOs.                                                                                                               |
 | `QAXON_TLS_REQUIRE_OCSP`          | unset                          | `1` requires a valid stapled OCSP response (TLS handshakes and signed discovery HELLOs).                                                                                             |
-| `QAXON_TLS_ONLINE_REVOCATION`     | unset                          | `1` enables cached CRL-distribution-point/AIA OCSP fetching with fail-closed behavior.                                                                                                |
+| `QAXON_TLS_ONLINE_REVOCATION`     | unset                          | `1` enables single-flight, cached, SSRF-filtered CRL-distribution-point/AIA OCSP fetching with fail-closed behavior.                                                                 |
+| `QAXON_TLS_REAUTH_INTERVAL_SECS`  | `300`                          | Periodic forced TLS reauthentication interval (`0` disables).                                                                                                                         |
+| `QAXON_TLS_KEY_PROVIDER`          | `file`                         | `file` or external/HSM/TPM/PKCS#11 provider delegating signing to `QAXON_EXTERNAL_SIGNER_CMD`.                                                                                        |
 | `QAXON_TLS_KEY_PASSPHRASE_FILE`   | —                              | Passphrase file for encrypted PKCS#8 private keys (preferred over inline passphrase).                                                                                                 |
+| `QAXON_PKI_ENROLL_URL`            | —                              | Optional private-PKI certificate enrollment/renewal endpoint with chain/CN/key verification and atomic install.                                                                       |
+| `QAXON_PQ_SIGNING_KEY_FILE` / `QAXON_PQ_TRUST_FILE` | —            | Optional ML-DSA-65 composite signatures for HELLOs/revocation pushes; `QAXON_PQ_REQUIRE=1` requires them.                                                                              |
+| `QAXON_DDS_PARTITION` / `QAXON_DDS_DATA_TAGS` | `""` / —            | Named DDS partition list and static data tags enforced by SROS2 permissions and mixed into topic hashes.                                                                              |
+| `QAXON_OCSP_RESPONDER_LISTEN`     | —                              | Optional hosted OCSP responder address in daemon/broker; see configuration reference for CA/index variables.                                                                          |
+| `QAXON_AUDIT_LOG` / `QAXON_AUDIT_REMOTE_URL` | —                     | Hash/HMAC-chained local audit log and asynchronous remote audit anchoring.                                                                                                            |
 | `QAXON_TLS_HELLO_LEGACY_COMPAT`   | unset                          | `1` emits legacy kind-1 signed HELLOs for mixed-version fleets without OCSP trailers.                                                                                                 |
 
 See the [complete configuration reference](docs/reference/CONFIGURATION.md) for
@@ -368,7 +386,8 @@ over the existing discovery segment, so live nodes and rings survive; deleting
 - Classic mode without configured TLS credentials remains unauthenticated.
   With TLS credentials, discovery HELLOs are signed and verified; zero-config
   classic HELLOs remain hints. QKD bootstrap HELLOs before the session PSK are
-  hints authenticated by the QUIC PSK handshake.
+  hints authenticated by the QUIC PSK handshake; pre-session QKD control
+  datagrams require TLS/HMAC authentication (the simulator opt-out is explicit).
 - Best-effort remote delivery favours the newest frame. Reliable topics use a
   bounded FIFO, but sustained overload beyond its depth still drops samples.
 - Gateway mode requires homogeneous Qaxon versions; mixed gateway-on/off hosts
@@ -392,13 +411,15 @@ over the existing discovery segment, so live nodes and rings survive; deleting
 - A context with several nodes reports all local nodes (additional discovery
   identity slots) and per-endpoint owners; per-subscription QoS is tracked
   independently for multiple subscriptions on one topic in one session.
-- SROS2 permissions, CRL files, server-stapled OCSP responses, opt-in online
-  CRL-distribution-point/AIA OCSP fetching, TLS/keystore hot reload with tracked
-  connection teardown, and DDS `<partitions>` criteria against the default
-  partition `""` are enforced. Delta CRLs/OCSP responder hosting, periodic
-  revalidation of untracked live connections, `<data_tags>`/named DDS partition
-  selection, HSM/TPM-backed keys, automatic enrollment, and post-quantum
-  certificate signatures are not implemented. See
+- SROS2 permissions, named DDS partitions, static `<data_tags>`, governance
+  protection kinds, delta CRLs, stapled/online/hosted/pushed OCSP and CRL
+  handling, periodic TLS reauthentication, inotify TLS/keystore hot reload with
+  tracked connection teardown, external HSM/TPM signing bridges, PKI
+  enrollment/renewal, composite ML-DSA-65 control signatures, and chained
+  local/remote audit anchoring are implemented. X.509/TLS certificate-chain
+  signatures themselves remain classical, physical QKD/CA/HSM hardware and
+  same-UID OS isolation remain external boundaries, and online revocation
+  egress is restricted unless explicitly allowed for private responders. See
   [Cryptography](docs/security/CRYPTOGRAPHY.md) for the exact behaviour and
   security boundaries.
 

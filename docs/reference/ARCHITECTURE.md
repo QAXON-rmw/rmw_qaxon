@@ -260,9 +260,12 @@ restore it.
 
 | File                       | Responsibility                                                                                                           |
 | -------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| `security_config.rs`       | mTLS credential loading/verifiers, pinned identity, CRL/OCSP verification plus opt-in cached online CRL-distribution-point/AIA OCSP fetch, TLS/keystore hot reload and connection-teardown signalling, signed discovery HELLO verification, certificate fingerprint/validity helpers, SROS2 keystore + CMS-signed governance/permissions/partition enforcement with per-enclave cert/key error isolation, SHM per-enclave key derivation/discovery, private-key permission checks, peer identity checks, audit events. |
+| `security_config.rs`       | mTLS credential loading/verifiers, pinned identity, delta CRL/OCSP verification plus opt-in single-flight cached SSRF-filtered online CRL-DP/AIA OCSP fetch, authenticated push revocation and push-file propagation, OCSP responder config, inotify TLS/keystore hot reload and connection-teardown signalling, periodic reauthentication, external HSM/TPM signer provider, signed discovery HELLO/control verification with optional ML-DSA composite trailers, PKI validation helpers, SROS2 keystore + CMS-signed governance/permissions/named-partition/data-tag/protection-kind enforcement with per-enclave cert/key error isolation, SHM per-enclave key derivation/discovery, private-key permission checks, peer identity checks, chained local/remote audit events. |
 | `security.rs`              | ACL engine, audit logging helpers, runtime validation, the `AXQKD001` message envelope, and QKD crypto helpers.         |
-| `qkd.rs`                   | ETSI GS QKD 014 KME client, daemon-pair key negotiation messages, and the user-only SHM key store.                       |
+| `qkd.rs`                   | ETSI GS QKD 014 KME client, daemon-pair key negotiation messages, authenticated pre-session control envelopes, production SAE validation/provisioning, and the user-only SHM key store. |
+| `pq.rs`                    | ML-DSA-65 (AWS-LC) composite control-message signatures and pinned per-daemon trust.                                       |
+| `pki.rs`                   | Private-PKI CSR generation, enrollment/renewal HTTP client, chain/CN/key verification, and atomic certificate installation. |
+| `ocsp_responder.rs`        | Bounded HTTP OCSP responder hosting backed by an OpenSSL CA index.                                                        |
 | `security_mode.rs`         | Strict `classic` / `qkd` mode parsing and ChaCha20/AES-256 traffic cipher selection.                                     |
 | `third_party/qaxon-rustls` | Pinned vendored fork: rustls 0.23.40 plus the narrow TLS 1.3 external-PSK API used by QKD mode.                          |
 
@@ -638,16 +641,18 @@ wait set.
   same process cannot overwrite each other's unread samples.
 - Classic zero-config mode does not authenticate peer identity; configured
   mutual TLS or pinned identities authenticate transport, discovery HELLO (when
-  TLS credentials are configured), and graph-sync peers. QKD `psk_ke` has no
-  independent Diffie-Hellman forward secrecy. Local SHM payload slots and
+  TLS credentials are configured), and graph-sync peers. QKD uses `psk_dhe_ke`
+  with an ephemeral hybrid X25519+ML-KEM-768 key share for forward secrecy and
+  authenticated pre-session control datagrams. Local SHM payload slots and
   creator/slot metadata are encrypted by default, but structural ring header
   fields and ring/topic names remain plaintext, and same-UID processes can read
   keystore keys and map rings; use OS separation for hard isolation. CRL/OCSP
-  revocation supports configured local files, stapled OCSP, and opt-in online
-  distribution-point/AIA fetching; TLS listeners and direct/broker paths
-  hot-reload trust files and close tracked connections on change, but delta CRLs,
-  responder hosting, push updates, and periodic revalidation of untracked live
-  connections remain unimplemented. See
+  revocation supports configured/delta CRLs, stapled/online/hosted/pushed
+  OCSP/CRL material, periodic TLS reauthentication, and inotify TLS/keystore
+  hot reload with tracked connection teardown. External HSM/TPM/PKCS#11 signing
+  bridges, private-PKI enrollment/renewal, ML-DSA composite control signatures,
+  and chained local/remote audit anchoring are implemented; TLS X.509
+  certificate signatures themselves remain classical. See
   [`CRYPTOGRAPHY.md`](../security/CRYPTOGRAPHY.md).
 - A daemon crash is recovered without restarting ROS nodes, but deleting the
   discovery segment (`/dev/shm/qaxon_*`) while nodes are live still leaves
@@ -675,9 +680,9 @@ wait set.
   planning, service paths, and SHM ring creator/attacher checks. Signed keystore
   artifacts are verified with OpenSSL CMS, content-fingerprinted for hot reload
   (cert/key errors isolated per enclave; governance/permissions/signatures fail
-  globally), and checked for CRL/stapled/online-OCSP revocation. DDS
-  `<partitions>` criteria are enforced against the default partition `""`;
-  `<data_tags>` is rejected fail-closed.
+  globally), and checked for CRL/delta-CRL/stapled/online-OCSP/pushed
+  revocation. Named DDS partitions (`QAXON_DDS_PARTITION`), static data tags
+  (`QAXON_DDS_DATA_TAGS`), and governance protection kinds are enforced.
 - Multiple service servers with the same name in one session share the request
   ring but claim each request through unique server tokens, so each request is
   handled by exactly one server.

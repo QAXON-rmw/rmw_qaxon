@@ -1,7 +1,9 @@
 //! TLS 1.3 external pre-shared keys.
 //!
 //! This small API lets QAXON import a QKD-derived secret into the TLS 1.3
-//! key schedule. It uses RFC 8446 `psk_ke`, without an additional key share.
+//! key schedule. When the provider offers a key-exchange group QAXON uses
+//! RFC 8446 `psk_dhe_ke` so the PSK is combined with an ephemeral key share;
+//! an empty group list falls back to `psk_ke`.
 
 use alloc::vec::Vec;
 use core::fmt;

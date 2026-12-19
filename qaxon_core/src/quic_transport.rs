@@ -90,9 +90,16 @@ pub fn configure_server(
     let mode = SecurityMode::from_env().expect("invalid QAXON_SECURITY_MODE");
     let provider = transport_provider(mode).expect("invalid QAXON_QUIC_CIPHER");
     let credentials = crate::security_config::TlsCredentials::from_env(None)?;
+    let external_resolver = match credentials.as_ref() {
+        Some(credentials) => credentials.server_cert_resolver()?,
+        None => None,
+    };
     let (cert_chain, key) = match credentials.as_ref() {
-        Some(credentials) => (credentials.cert_chain.clone(), credentials.key.clone_key()),
-        None => (vec![cert], key),
+        Some(credentials) => (
+            credentials.cert_chain.clone(),
+            credentials.key.as_ref().map(|key| key.clone_key()),
+        ),
+        None => (vec![cert], Some(key)),
     };
     let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -107,14 +114,19 @@ pub fn configure_server(
         .as_ref()
         .map(|credentials| credentials.ocsp_response.clone())
         .unwrap_or_default();
-    let mut crypto = if ocsp_response.is_empty() {
-        builder
-            .with_single_cert(cert_chain, key)
-            .map_err(|error| format!("bad server cert: {error}"))?
+    let mut crypto = if let Some(resolver) = external_resolver {
+        builder.with_cert_resolver(resolver)
     } else {
-        builder
-            .with_single_cert_with_ocsp(cert_chain, key, ocsp_response)
-            .map_err(|error| format!("bad server cert: {error}"))?
+        let key = key.ok_or_else(|| "server private key is unavailable".to_string())?;
+        if ocsp_response.is_empty() {
+            builder
+                .with_single_cert(cert_chain, key)
+                .map_err(|error| format!("bad server cert: {error}"))?
+        } else {
+            builder
+                .with_single_cert_with_ocsp(cert_chain, key, ocsp_response)
+                .map_err(|error| format!("bad server cert: {error}"))?
+        }
     };
     if mode == SecurityMode::Qkd {
         // Propagate a missing QKD key store as a normal error instead of
@@ -164,9 +176,16 @@ pub fn configure_tcp_server(
     }
     let provider = transport_provider(mode)?;
     let credentials = crate::security_config::TlsCredentials::from_env(None)?;
+    let external_resolver = match credentials.as_ref() {
+        Some(credentials) => credentials.server_cert_resolver()?,
+        None => None,
+    };
     let (cert_chain, key) = match credentials.as_ref() {
-        Some(credentials) => (credentials.cert_chain.clone(), credentials.key.clone_key()),
-        None => (vec![cert], key),
+        Some(credentials) => (
+            credentials.cert_chain.clone(),
+            credentials.key.as_ref().map(|key| key.clone_key()),
+        ),
+        None => (vec![cert], Some(key)),
     };
     let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -181,14 +200,19 @@ pub fn configure_tcp_server(
         .as_ref()
         .map(|credentials| credentials.ocsp_response.clone())
         .unwrap_or_default();
-    let config = if ocsp_response.is_empty() {
-        builder
-            .with_single_cert(cert_chain, key)
-            .map_err(|error| format!("bad TCP/TLS server cert: {error}"))?
+    let config = if let Some(resolver) = external_resolver {
+        builder.with_cert_resolver(resolver)
     } else {
-        builder
-            .with_single_cert_with_ocsp(cert_chain, key, ocsp_response)
-            .map_err(|error| format!("bad TCP/TLS server cert: {error}"))?
+        let key = key.ok_or_else(|| "TCP/TLS server private key is unavailable".to_string())?;
+        if ocsp_response.is_empty() {
+            builder
+                .with_single_cert(cert_chain, key)
+                .map_err(|error| format!("bad TCP/TLS server cert: {error}"))?
+        } else {
+            builder
+                .with_single_cert_with_ocsp(cert_chain, key, ocsp_response)
+                .map_err(|error| format!("bad TCP/TLS server cert: {error}"))?
+        }
     };
     Ok(Arc::new(config))
 }
@@ -209,11 +233,21 @@ pub fn configure_tcp_client_for_daemon(
     let config = match credentials {
         Some(credentials) => {
             let verifier = credentials.server_verifier(provider)?;
-            builder
-                .dangerous()
-                .with_custom_certificate_verifier(verifier)
-                .with_client_auth_cert(credentials.cert_chain, credentials.key)
-                .map_err(|error| format!("bad TCP/TLS client cert: {error}"))?
+            if let Some(resolver) = credentials.client_cert_resolver()? {
+                builder
+                    .dangerous()
+                    .with_custom_certificate_verifier(verifier)
+                    .with_client_cert_resolver(resolver)
+            } else {
+                let key = credentials
+                    .key
+                    .ok_or_else(|| "TCP/TLS client private key is unavailable".to_string())?;
+                builder
+                    .dangerous()
+                    .with_custom_certificate_verifier(verifier)
+                    .with_client_auth_cert(credentials.cert_chain, key)
+                    .map_err(|error| format!("bad TCP/TLS client cert: {error}"))?
+            }
         }
         None => builder
             .dangerous()
@@ -233,11 +267,21 @@ pub fn configure_client_for_daemon(remote_daemon_id: Option<u64>) -> Result<Clie
     let mut crypto = match credentials {
         Some(credentials) => {
             let verifier = credentials.server_verifier(provider)?;
-            builder
-                .dangerous()
-                .with_custom_certificate_verifier(verifier)
-                .with_client_auth_cert(credentials.cert_chain, credentials.key)
-                .map_err(|error| format!("bad QUIC client cert: {error}"))?
+            if let Some(resolver) = credentials.client_cert_resolver()? {
+                builder
+                    .dangerous()
+                    .with_custom_certificate_verifier(verifier)
+                    .with_client_cert_resolver(resolver)
+            } else {
+                let key = credentials
+                    .key
+                    .ok_or_else(|| "QUIC client private key is unavailable".to_string())?;
+                builder
+                    .dangerous()
+                    .with_custom_certificate_verifier(verifier)
+                    .with_client_auth_cert(credentials.cert_chain, key)
+                    .map_err(|error| format!("bad QUIC client cert: {error}"))?
+            }
         }
         None => builder
             .dangerous()
@@ -271,7 +315,7 @@ fn transport_provider(mode: SecurityMode) -> Result<Arc<rustls::crypto::CryptoPr
 }
 
 fn transport_provider_with_cipher(
-    mode: SecurityMode,
+    _mode: SecurityMode,
     cipher: QuicCipher,
 ) -> Arc<rustls::crypto::CryptoProvider> {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
@@ -281,12 +325,10 @@ fn transport_provider_with_cipher(
         }
         QuicCipher::Aes256Gcm => rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
     }];
-    provider.kx_groups = match mode {
-        SecurityMode::Classic => {
-            vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768]
-        }
-        SecurityMode::Qkd => Vec::new(),
-    };
+    // QKD mode combines the ETSI KME-derived external PSK with an ephemeral
+    // hybrid X25519+ML-KEM-768 key share (TLS 1.3 psk_dhe_ke). The PSK remains
+    // mandatory authentication; the DHE secret supplies forward secrecy.
+    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
     Arc::new(provider)
 }
 
@@ -2208,9 +2250,13 @@ mod tests {
     }
 
     #[test]
-    fn qkd_provider_has_no_key_exchange_group() {
+    fn qkd_provider_uses_pske_dhe_hybrid_group_for_forward_secrecy() {
         let provider = transport_provider(SecurityMode::Qkd).unwrap();
-        assert!(provider.kx_groups.is_empty());
+        assert_eq!(provider.kx_groups.len(), 1);
+        assert_eq!(
+            provider.kx_groups[0].name(),
+            rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768.name()
+        );
     }
 
     #[test]

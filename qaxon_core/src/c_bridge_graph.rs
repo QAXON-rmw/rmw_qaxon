@@ -4,7 +4,8 @@ use std::ffi::CStr;
 use std::os::raw::c_char;
 
 use crate::events::EventKind;
-use crate::types::{fxhash, make_gid, service_request_topic};
+use crate::security_config::partitioned_fxhash;
+use crate::types::{make_gid, service_request_topic};
 
 #[allow(clippy::too_many_arguments)] // Mirrors the fixed C ABI output layout.
 unsafe fn write_qos_to_output(
@@ -568,7 +569,7 @@ pub extern "C" fn qaxon_session_data_available(
     let Ok(name) = (unsafe { CStr::from_ptr(topic_name) }).to_str() else {
         return -1;
     };
-    let hash = fxhash(name);
+    let hash = partitioned_fxhash(name);
     let available = with_session(session_id, |s| Ok(s.data_available_from(hash, next_seq)));
     match available {
         Ok(true) => 1,
@@ -734,7 +735,7 @@ pub extern "C" fn qaxon_session_client_gid(
         if s.service_actual_qos(service, 2).is_none() {
             return Err("no client".into());
         }
-        let service_id = fxhash(service);
+        let service_id = partitioned_fxhash(service);
         let req_topic = service_request_topic(service_id);
         let gid = make_gid("pub", s.node_id, req_topic);
         unsafe {
@@ -1652,7 +1653,7 @@ pub extern "C" fn qaxon_session_publisher_event_handle(
     let Some(kind) = event_kind_from_wire(event_kind) else {
         return 0;
     };
-    let hash = fxhash(name);
+    let hash = partitioned_fxhash(name);
     with_session(session_id, |s| Ok(s.publisher_event_handle(hash, kind)))
         .ok()
         .flatten()
@@ -1674,7 +1675,7 @@ pub extern "C" fn qaxon_session_subscription_event_handle(
     let Some(kind) = event_kind_from_wire(event_kind) else {
         return 0;
     };
-    let hash = fxhash(name);
+    let hash = partitioned_fxhash(name);
     with_session(session_id, |s| Ok(s.subscription_event_handle(hash, kind)))
         .ok()
         .flatten()

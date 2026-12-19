@@ -97,6 +97,9 @@ impl Session {
                 continue;
             }
             for topic_entry in &entry.published_topics[..entry.pub_count as usize] {
+                if !Self::topic_entry_matches_partition(topic_entry) {
+                    continue;
+                }
                 let name_end = topic_entry
                     .topic_name
                     .iter()
@@ -108,6 +111,9 @@ impl Session {
                 }
             }
             for topic_entry in &entry.subscribed_topics[..entry.sub_count as usize] {
+                if !Self::topic_entry_matches_partition(topic_entry) {
+                    continue;
+                }
                 let name_end = topic_entry
                     .topic_name
                     .iter()
@@ -186,6 +192,22 @@ impl Session {
     fn node_identity_matches(name: &str, ns: &str, want_name: &str, want_ns: &str) -> bool {
         name == want_name
             && Self::normalize_graph_namespace(ns) == Self::normalize_graph_namespace(want_ns)
+    }
+
+    fn topic_entry_matches_partition(te: &crate::daemon::discovery_shm::TopicEntry) -> bool {
+        let name = fixed_cstr(&te.topic_name, "");
+        if name.is_empty() {
+            return false;
+        }
+        if let Some(service) = name.strip_prefix(super::SERVICE_REQUEST_PREFIX) {
+            let service_id = crate::security_config::partitioned_fxhash(service);
+            return te.hash == service_request_topic(service_id);
+        }
+        if let Some(service) = name.strip_prefix(super::SERVICE_RESPONSE_PREFIX) {
+            let service_id = crate::security_config::partitioned_fxhash(service);
+            return te.hash == service_response_topic(service_id);
+        }
+        te.hash == crate::security_config::partitioned_fxhash(&name)
     }
 
     fn topic_entry_owner_matches(
@@ -414,6 +436,9 @@ impl Session {
                                 .iter(),
                         )
                     {
+                        if !Self::topic_entry_matches_partition(topic_entry) {
+                            continue;
+                        }
                         let name_end = topic_entry
                             .topic_name
                             .iter()
@@ -494,6 +519,9 @@ impl Session {
                         .iter()
                         .chain(entry.subscribed_topics[..entry.sub_count as usize].iter())
                     {
+                        if !Self::topic_entry_matches_partition(topic_entry) {
+                            continue;
+                        }
                         let name_end = topic_entry
                             .topic_name
                             .iter()
@@ -552,6 +580,9 @@ impl Session {
                         continue;
                     }
                     for te in &entry.published_topics[..entry.pub_count as usize] {
+                        if !Self::topic_entry_matches_partition(te) {
+                            continue;
+                        }
                         let name_end = te
                             .topic_name
                             .iter()
@@ -595,7 +626,7 @@ impl Session {
         if !self.graph_topic_visible(topic_name) {
             return 0;
         }
-        let topic_hash = fxhash(topic_name);
+        let topic_hash = crate::security_config::partitioned_fxhash(topic_name);
         let local_count = self
             .publisher_counts
             .lock()
@@ -650,7 +681,7 @@ impl Session {
         if !self.graph_topic_visible(topic_name) {
             return 0;
         }
-        let topic_hash = fxhash(topic_name);
+        let topic_hash = crate::security_config::partitioned_fxhash(topic_name);
         let local_count = self
             .subscription_counts
             .lock()
@@ -729,6 +760,9 @@ impl Session {
                     continue;
                 }
                 for te in &entry.published_topics[..entry.pub_count as usize] {
+                    if !Self::topic_entry_matches_partition(te) {
+                        continue;
+                    }
                     let name_end = te
                         .topic_name
                         .iter()
@@ -779,6 +813,9 @@ impl Session {
                     continue;
                 }
                 for te in &entry.published_topics[..entry.pub_count as usize] {
+                    if !Self::topic_entry_matches_partition(te) {
+                        continue;
+                    }
                     let name_end = te
                         .topic_name
                         .iter()
@@ -844,6 +881,9 @@ impl Session {
                     continue;
                 }
                 for te in &entry.published_topics[..entry.pub_count as usize] {
+                    if !Self::topic_entry_matches_partition(te) {
+                        continue;
+                    }
                     let name_end = te
                         .topic_name
                         .iter()
@@ -916,7 +956,8 @@ impl Session {
                 for te in &entry.published_topics[..entry.pub_count as usize] {
                     if !Self::topic_entry_owner_matches(
                         te, entry_name, entry_ns, node_name, node_ns,
-                    ) {
+                    ) || !Self::topic_entry_matches_partition(te)
+                    {
                         continue;
                     }
                     let name_end = te
@@ -1004,7 +1045,8 @@ impl Session {
                 for te in &entry.subscribed_topics[..entry.sub_count as usize] {
                     if !Self::topic_entry_owner_matches(
                         te, entry_name, entry_ns, node_name, node_ns,
-                    ) {
+                    ) || !Self::topic_entry_matches_partition(te)
+                    {
                         continue;
                     }
                     let name_end = te
@@ -1091,7 +1133,8 @@ impl Session {
                 for te in &entry.subscribed_topics[..entry.sub_count as usize] {
                     if !Self::topic_entry_owner_matches(
                         te, entry_name, entry_ns, node_name, node_ns,
-                    ) {
+                    ) || !Self::topic_entry_matches_partition(te)
+                    {
                         continue;
                     }
                     let name_end = te
@@ -1179,7 +1222,8 @@ impl Session {
                 for te in &entry.published_topics[..entry.pub_count as usize] {
                     if !Self::topic_entry_owner_matches(
                         te, entry_name, entry_ns, node_name, node_ns,
-                    ) {
+                    ) || !Self::topic_entry_matches_partition(te)
+                    {
                         continue;
                     }
                     let name_end = te
@@ -1223,7 +1267,7 @@ impl Session {
         if !self.graph_topic_visible(topic_name) {
             return Vec::new();
         }
-        let topic_hash = fxhash(topic_name);
+        let topic_hash = crate::security_config::partitioned_fxhash(topic_name);
         let mut result: Vec<TopicEndpointInfo> = Vec::new();
         // Local publishers
         let pubs = self.graph_cache.local_publishers.read().unwrap();
@@ -1358,7 +1402,7 @@ impl Session {
         if !self.graph_topic_visible(topic_name) {
             return Vec::new();
         }
-        let topic_hash = fxhash(topic_name);
+        let topic_hash = crate::security_config::partitioned_fxhash(topic_name);
         let mut result: Vec<TopicEndpointInfo> = Vec::new();
         // Local subscriptions
         let subs = self.graph_cache.local_subscriptions.read().unwrap();
@@ -1485,7 +1529,7 @@ impl Session {
     ///
     /// role: 0=request-reader, 1=response-sender, 2=request-sender, 3=response-reader
     pub fn service_actual_qos(&self, service_name: &str, role: u8) -> Option<QosProfile> {
-        let service_id = fxhash(service_name);
+        let service_id = crate::security_config::partitioned_fxhash(service_name);
         let topic_hash = match role {
             0 => service_request_topic(service_id),
             1 => service_response_topic(service_id),

@@ -18,7 +18,7 @@ use openssl::nid::Nid;
 use openssl::pkey::{PKey, Private};
 use openssl::symm::Cipher;
 use openssl::x509::extension::{
-    BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectAlternativeName,
+    BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectAlternativeName, SubjectKeyIdentifier,
 };
 use openssl::x509::{X509Builder, X509Extension, X509NameBuilder, X509};
 use qaxon_core::broker::link::{BrokerConfig, HostLinkManager};
@@ -27,15 +27,20 @@ use qaxon_core::daemon::peer_discovery::{
     decode_hello_daemon_auth, encode_hello_daemon_authenticated, verify_hello_packet, HelloAuth,
     HelloAuthVerifier, HelloDaemon,
 };
+use qaxon_core::ocsp_responder::{spawn_ocsp_responder, OcspResponderConfig};
 use qaxon_core::security_config::{
-    daemon_id_from_certificate_fingerprint, reload_quic_server_tls, sha256_fingerprint,
-    tls_source_fingerprint, TlsCredentials,
+    apply_revocation_push, certificate_common_name, clear_pushed_revocations,
+    clear_revocation_fetch_cache, daemon_id_from_certificate_fingerprint, encode_revocation_push,
+    reload_quic_server_tls, sha256_fingerprint, tls_file_change_generation, tls_source_fingerprint,
+    verify_direct_peer_certificate_der, verify_revocation_push, TlsCredentials,
 };
 use qaxon_core::security_mode::{QuicCipher, SecurityMode};
 use rustls_pki_types::ServerName;
 use std::net::UdpSocket;
 use std::sync::Arc;
 use tokio::io::AsyncReadExt;
+
+static NEXT_PKI_SERIAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x4000);
 
 static NEXT_SERIAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
@@ -93,6 +98,10 @@ fn make_ca(cn: &str) -> (PKey<Private>, X509) {
         .build()
         .unwrap();
     builder.append_extension(ku).unwrap();
+    let ski = SubjectKeyIdentifier::new()
+        .build(&builder.x509v3_context(None, None))
+        .unwrap();
+    builder.append_extension(ski).unwrap();
     builder.sign(&key, MessageDigest::sha256()).unwrap();
     (key, builder.build())
 }
@@ -205,6 +214,7 @@ fn write_cert_pair(dir: &Path, label: &str, key: &PKey<Private>, cert: &X509) ->
     let key_path = dir.join(format!("{label}.key.pem"));
     std::fs::write(&cert_path, cert.to_pem().unwrap()).unwrap();
     std::fs::write(&key_path, key.private_key_to_pem_pkcs8().unwrap()).unwrap();
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     CertFiles {
         cert: cert_path,
         key: key_path,
@@ -222,9 +232,33 @@ const TLS_ENV: &[&str] = &[
     "QAXON_TLS_REQUIRE_OCSP",
     "QAXON_TLS_ONLINE_REVOCATION",
     "QAXON_TLS_REVOCATION_CACHE_SECS",
+    "QAXON_TLS_REVOCATION_NEGATIVE_CACHE_SECS",
+    "QAXON_TLS_REVOCATION_FETCH_TIMEOUT_MS",
+    "QAXON_TLS_REVOCATION_ALLOW_PRIVATE",
+    "QAXON_TLS_REAUTH_INTERVAL_SECS",
     "QAXON_TLS_HELLO_LEGACY_COMPAT",
     "QAXON_TLS_KEY_PASSPHRASE",
     "QAXON_TLS_KEY_PASSPHRASE_FILE",
+    "QAXON_TLS_KEY_PROVIDER",
+    "QAXON_EXTERNAL_SIGNER_CMD",
+    "QAXON_EXTERNAL_SIGNER_TIMEOUT_MS",
+    "QAXON_REVOCATION_PUSH_FILE",
+    "QAXON_REVOCATION_PUSH_KEY_FILE",
+    "QAXON_REVOCATION_PUSH_TTL_SECS",
+    "QAXON_PQ_SIGNING_KEY_FILE",
+    "QAXON_PQ_TRUST_FILE",
+    "QAXON_PQ_REQUIRE",
+    "QAXON_PKI_ENROLL_URL",
+    "QAXON_PKI_CA_FILE",
+    "QAXON_PKI_CERT_FILE",
+    "QAXON_PKI_KEY_FILE",
+    "QAXON_PKI_TOKEN_FILE",
+    "QAXON_PKI_SUBJECT_CN",
+    "QAXON_PKI_SAN_DNS",
+    "QAXON_PKI_RENEW_BEFORE_SECS",
+    "QAXON_PKI_REQUEST_TIMEOUT_MS",
+    "QAXON_PKI_CHECK_INTERVAL_SECS",
+    "QAXON_PKI_ALLOW_INSECURE_HTTP",
     "ROS_SECURITY_KEYSTORE",
     "QAXON_TLS_ENCLAVE",
 ];
@@ -313,6 +347,9 @@ fn build_quic_client_revocation(
 
 fn build_quic_client_online(side: &Side<'_>) -> Result<quinn::ClientConfig, String> {
     apply_env_full(side, None, None, false, true);
+    // The in-process revocation HTTP responder binds to loopback; SSRF
+    // protection rejects localhost/private targets unless explicitly allowed.
+    std::env::set_var("QAXON_TLS_REVOCATION_ALLOW_PRIVATE", "1");
     let config = qaxon_core::quic_transport::configure_client_for_daemon(None);
     clear_tls_env();
     config
@@ -456,6 +493,78 @@ fn write_crl_file(
     target
 }
 
+#[allow(clippy::too_many_arguments)]
+fn write_delta_crl_bundle(
+    dir: &Path,
+    label: &str,
+    ca_cert_path: &Path,
+    ca_key_path: &Path,
+    leaf: &X509,
+    revoked_in_delta: bool,
+    base_number: u64,
+    delta_number: u64,
+) -> (PathBuf, PathBuf) {
+    let serial = serial_hex(leaf);
+    let now = now_epoch();
+    let expiry = utc_stamp(now + 365 * 86400);
+    let make_crl = |suffix: &str, index_line: &str, crl_number: u64, delta: bool| -> PathBuf {
+        let work = dir.join(format!("delta_{label}_{suffix}"));
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(work.join("newcerts")).unwrap();
+        let config = work.join("ca.cnf");
+        let crl_pem = work.join("crl.pem");
+        let index = work.join("index.txt");
+        std::fs::write(&index, index_line).unwrap();
+        std::fs::write(work.join("crlnumber"), format!("{crl_number:02X}\n")).unwrap();
+        let extra_section = if delta {
+            format!(
+                "[ delta_ext ]\nauthorityKeyIdentifier = keyid:always\n2.5.29.27 = ASN1:INTEGER:{base_number}\n2.5.29.20 = ASN1:INTEGER:{delta_number}\n"
+            )
+        } else {
+            String::new()
+        };
+        let config_text = format!(
+            "[ ca ]\ndefault_ca = CA_default\n[ CA_default ]\ndir = {}\ndatabase = $dir/index.txt\nnew_certs_dir = $dir/newcerts\ncertificate = {}\nprivate_key = {}\ncrlnumber = $dir/crlnumber\ndefault_md = sha256\ndefault_crl_days = 7\npolicy = policy_any\n{extra_section}[ policy_any ]\ncommonName = supplied\n",
+            work.display(),
+            ca_cert_path.display(),
+            ca_key_path.display()
+        );
+        std::fs::write(&config, config_text).unwrap();
+        let config_arg = config.to_string_lossy().into_owned();
+        let out_arg = crl_pem.to_string_lossy().into_owned();
+        let mut args = vec![
+            "ca",
+            "-gencrl",
+            "-config",
+            &config_arg,
+            "-out",
+            &out_arg,
+            "-batch",
+        ];
+        if delta {
+            args.extend(["-crlexts", "delta_ext"]);
+        }
+        run_openssl(&args, &work);
+        crl_pem
+    };
+    let base_line = format!("V\t{expiry}\t\t{serial}\tunknown\t/CN=leaf\n");
+    let delta_line = if revoked_in_delta {
+        format!(
+            "R\t{expiry}\t{}\t{serial}\tunknown\t/CN=leaf\n",
+            utc_stamp(now - 60)
+        )
+    } else {
+        base_line.clone()
+    };
+    let base = make_crl("base", &base_line, base_number, false);
+    let delta = make_crl("delta", &delta_line, delta_number, true);
+    let base_out = dir.join(format!("{label}_base.crl.pem"));
+    let delta_out = dir.join(format!("{label}_delta.crl.pem"));
+    std::fs::copy(&base, &base_out).unwrap();
+    std::fs::copy(&delta, &delta_out).unwrap();
+    (base_out, delta_out)
+}
+
 fn write_ocsp_file(
     dir: &Path,
     label: &str,
@@ -519,6 +628,154 @@ fn write_ocsp_file(
     let target = dir.join(format!("{label}.ocsp.der"));
     std::fs::copy(work.join("resp.der"), &target).unwrap();
     target
+}
+
+fn spawn_pki_server(
+    ca_cert_path: &Path,
+    ca_key_path: &Path,
+    valid_days: i64,
+    expected_token: Option<String>,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ca_cert_path = ca_cert_path.to_path_buf();
+    let ca_key_path = ca_key_path.to_path_buf();
+    let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let requests_thread = requests.clone();
+    std::thread::spawn(move || {
+        let ca_cert = X509::from_pem(&std::fs::read(&ca_cert_path).unwrap()).unwrap();
+        let ca_key = PKey::private_key_from_pem(&std::fs::read(&ca_key_path).unwrap()).unwrap();
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { break };
+            let expected_token = expected_token.clone();
+            let ca_cert = &ca_cert;
+            let ca_key = &ca_key;
+            let requests = requests_thread.clone();
+            let pki_cert_builder = move |mut stream: std::net::TcpStream| {
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 4096];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            request.extend_from_slice(&buffer[..n]);
+                            if request.len() > 1024 * 1024 {
+                                return;
+                            }
+                        }
+                    }
+                }
+                let header_end = request.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                let header = String::from_utf8_lossy(&request[..header_end]).to_string();
+                let mut content_length = 0usize;
+                for line in header.lines().skip(1) {
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.trim().eq_ignore_ascii_case("content-length") {
+                            content_length = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                while request.len() < header_end + content_length {
+                    match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => request.extend_from_slice(&buffer[..n]),
+                    }
+                }
+                let body = &request
+                    [header_end..header_end + content_length.min(request.len() - header_end)];
+                if let Some(token) = expected_token.as_deref() {
+                    let expected = format!("authorization: bearer {token}");
+                    if !header.to_ascii_lowercase().contains(&expected) {
+                        let response = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(response.as_bytes());
+                        return;
+                    }
+                }
+                let req = match openssl::x509::X509Req::from_pem(body) {
+                    Ok(req) => req,
+                    Err(_) => {
+                        let response = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(response.as_bytes());
+                        return;
+                    }
+                };
+                let _ = requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let serial_digits =
+                    NEXT_PKI_SERIAL.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let serial = BigNum::from_u32(serial_digits)
+                    .unwrap()
+                    .to_asn1_integer()
+                    .unwrap();
+                let now = now_epoch();
+                let mut builder = X509Builder::new().unwrap();
+                builder.set_version(2).unwrap();
+                builder.set_serial_number(&serial).unwrap();
+                builder.set_subject_name(req.subject_name()).unwrap();
+                builder.set_issuer_name(ca_cert.subject_name()).unwrap();
+                builder.set_pubkey(&req.public_key().unwrap()).unwrap();
+                builder
+                    .set_not_before(&Asn1Time::from_unix(now - 60).unwrap())
+                    .unwrap();
+                builder
+                    .set_not_after(&Asn1Time::from_unix(now + valid_days * 86400).unwrap())
+                    .unwrap();
+                builder
+                    .append_extension(BasicConstraints::new().build().unwrap())
+                    .unwrap();
+                builder
+                    .append_extension(
+                        KeyUsage::new()
+                            .critical()
+                            .digital_signature()
+                            .key_encipherment()
+                            .build()
+                            .unwrap(),
+                    )
+                    .unwrap();
+                builder
+                    .append_extension(
+                        ExtendedKeyUsage::new()
+                            .server_auth()
+                            .client_auth()
+                            .build()
+                            .unwrap(),
+                    )
+                    .unwrap();
+                let san = SubjectAlternativeName::new()
+                    .dns("qaxon")
+                    .build(&builder.x509v3_context(Some(ca_cert), None))
+                    .unwrap();
+                builder.append_extension(san).unwrap();
+                builder.sign(ca_key, MessageDigest::sha256()).unwrap();
+                let cert_pem = builder.build().to_pem().unwrap();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/x-pem-file\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    cert_pem.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.write_all(&cert_pem);
+                let _ = stream.flush();
+            };
+            pki_cert_builder(stream);
+        }
+    });
+    (format!("http://{addr}/enroll"), requests)
+}
+
+fn write_ocsp_index_file(path: &Path, leaf: &X509, revoked: bool) {
+    let serial = serial_hex(leaf);
+    let now = now_epoch();
+    let expiry = utc_stamp(now + 365 * 86400);
+    let line = if revoked {
+        format!(
+            "R\t{expiry}\t{}\t{serial}\tunknown\t/CN=leaf\n",
+            utc_stamp(now - 60)
+        )
+    } else {
+        format!("V\t{expiry}\t\t{serial}\tunknown\t/CN=leaf\n")
+    };
+    std::fs::write(path, line).unwrap();
 }
 
 fn pin_of(der: &[u8]) -> String {
@@ -797,6 +1054,7 @@ fn mtls_quic_and_tcp_positive_and_negative_cases() {
             .unwrap(),
     )
     .unwrap();
+    std::fs::set_permissions(&encrypted_key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     let passphrase_path = root.join("key_passphrase");
     std::fs::write(&passphrase_path, b"test-key-pass\n").unwrap();
     std::fs::set_permissions(&passphrase_path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -829,7 +1087,56 @@ fn mtls_quic_and_tcp_positive_and_negative_cases() {
         TlsCredentials::from_env(None).is_err(),
         "an encrypted key with the wrong passphrase must fail closed"
     );
+    let inline_key_path = root.join("srv_inline.key.pem");
+    std::fs::write(
+        &inline_key_path,
+        srv_key
+            .private_key_to_pem_pkcs8_passphrase(Cipher::aes_256_cbc(), b" spaced-pass ")
+            .unwrap(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&inline_key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     clear_tls_env();
+    std::env::set_var("QAXON_TLS_CA_FILE", &ca1_path);
+    std::env::set_var("QAXON_TLS_CERT_FILE", &srv.cert);
+    std::env::set_var("QAXON_TLS_KEY_FILE", &inline_key_path);
+    std::env::set_var("QAXON_TLS_KEY_PASSPHRASE", " spaced-pass ");
+    assert!(
+        TlsCredentials::from_env(None).is_ok(),
+        "inline passphrases must preserve leading/trailing whitespace"
+    );
+    clear_tls_env();
+
+    // Direct paths accept either host cert fingerprints or, in keystore mode,
+    // an enclave CN matching the authenticated discovery enclave.
+    let (direct_key, direct_cert) = make_leaf(&ca1_key, &ca1_cert, "/talker", "qaxon", -1, 30);
+    let direct_der = direct_cert.to_der().unwrap();
+    apply_env(&client_valid);
+    std::env::set_var("ROS_SECURITY_KEYSTORE", root.join("dummy_keystore"));
+    assert!(verify_direct_peer_certificate_der(
+        Some(direct_der.as_slice()),
+        0xdead_beef,
+        Some("/talker"),
+        "direct enclave test"
+    )
+    .is_ok());
+    assert!(verify_direct_peer_certificate_der(
+        Some(direct_der.as_slice()),
+        0xdead_beef,
+        Some("/other"),
+        "direct enclave test"
+    )
+    .is_err());
+    let direct_host_id = daemon_id_from_certificate_fingerprint(direct_der.as_slice());
+    assert!(verify_direct_peer_certificate_der(
+        Some(direct_der.as_slice()),
+        direct_host_id,
+        Some("/other"),
+        "direct host test"
+    )
+    .is_ok());
+    clear_tls_env();
+    let _ = direct_key;
 
     // Keystore TLS credentials must reject a certificate whose CN does not
     // match the selected enclave.
@@ -1084,6 +1391,89 @@ fn mtls_quic_and_tcp_positive_and_negative_cases() {
         "a CRL from an unrelated CA does not cover the peer chain"
     );
 
+    // Delta CRL handling: base + delta is accepted when clean, rejects a
+    // serial revoked only in the delta, and rejects a delta without a base.
+    let (delta_ok_key, delta_ok_cert) =
+        make_leaf(&ca1_key, &ca1_cert, "qaxon-delta-ok", "qaxon", -1, 30);
+    let delta_ok_files = write_cert_pair(root, "delta_ok", &delta_ok_key, &delta_ok_cert);
+    let (delta_ok_base, delta_ok_delta) = write_delta_crl_bundle(
+        root,
+        "delta_ok",
+        &ca1_cert_path,
+        &ca1_key_path,
+        &delta_ok_cert,
+        false,
+        1,
+        2,
+    );
+    let delta_ok_bundle = root.join("delta_ok_bundle.crl.pem");
+    std::fs::write(
+        &delta_ok_bundle,
+        [
+            std::fs::read(&delta_ok_base).unwrap(),
+            std::fs::read(&delta_ok_delta).unwrap(),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    let delta_ok_side = Side {
+        ca: Some(&ca1_path),
+        files: &delta_ok_files,
+        pin: None,
+        server_name: None,
+    };
+    let delta_ok_server = build_quic_server_revocation(&delta_ok_side, None, None).unwrap();
+    let delta_ok_client =
+        build_quic_client_revocation(&client_valid, Some(&delta_ok_bundle), false).unwrap();
+    assert!(
+        runtime.block_on(quic_accepts(delta_ok_server, delta_ok_client, "qaxon")),
+        "a valid base + delta CRL bundle must allow the handshake"
+    );
+
+    let (delta_bad_key, delta_bad_cert) =
+        make_leaf(&ca1_key, &ca1_cert, "qaxon-delta-bad", "qaxon", -1, 30);
+    let delta_bad_files = write_cert_pair(root, "delta_bad", &delta_bad_key, &delta_bad_cert);
+    let (delta_bad_base, delta_bad_delta) = write_delta_crl_bundle(
+        root,
+        "delta_bad",
+        &ca1_cert_path,
+        &ca1_key_path,
+        &delta_bad_cert,
+        true,
+        1,
+        2,
+    );
+    let delta_bad_bundle = root.join("delta_bad_bundle.crl.pem");
+    std::fs::write(
+        &delta_bad_bundle,
+        [
+            std::fs::read(&delta_bad_base).unwrap(),
+            std::fs::read(&delta_bad_delta).unwrap(),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    let delta_bad_side = Side {
+        ca: Some(&ca1_path),
+        files: &delta_bad_files,
+        pin: None,
+        server_name: None,
+    };
+    let delta_bad_server = build_quic_server_revocation(&delta_bad_side, None, None).unwrap();
+    let delta_bad_client =
+        build_quic_client_revocation(&client_valid, Some(&delta_bad_bundle), false).unwrap();
+    assert!(
+        !runtime.block_on(quic_accepts(delta_bad_server, delta_bad_client, "qaxon")),
+        "a certificate revoked by the delta CRL must be rejected"
+    );
+    let delta_only_server = build_quic_server_revocation(&delta_bad_side, None, None).unwrap();
+    let delta_only_client =
+        build_quic_client_revocation(&client_valid, Some(&delta_bad_delta), false).unwrap();
+    assert!(
+        !runtime.block_on(quic_accepts(delta_only_server, delta_only_client, "qaxon")),
+        "a delta CRL without its complete base CRL must fail closed"
+    );
+
     // OCSP stapling and the client-side requirement flag.
     let good_ocsp = write_ocsp_file(
         root,
@@ -1279,6 +1669,133 @@ fn mtls_quic_and_tcp_positive_and_negative_cases() {
         "online revocation mode must fail closed without CRL/OCSP material"
     );
 
+    // OCSP responder hosting: the client fetches from the hosted responder via
+    // the server certificate AIA OCSP URL and rejects once the CA index marks
+    // the leaf revoked.
+    let responder_dir = root.join("responder_test");
+    std::fs::create_dir_all(&responder_dir).unwrap();
+    let responder_index = responder_dir.join("index.txt");
+    std::fs::write(&responder_index, b"").unwrap();
+    let responder_config = OcspResponderConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        ca_cert: ca1_cert_path.clone(),
+        responder_cert: ca1_cert_path.clone(),
+        responder_key: ca1_key_path.clone(),
+        index_file: responder_index.clone(),
+        chain_cert: None,
+        openssl_bin: PathBuf::from("openssl"),
+        cache_secs: 0,
+    };
+    let (responder_addr, _responder_handle) = spawn_ocsp_responder(responder_config).unwrap();
+    let responder_url = format!("http://{responder_addr}/");
+    let (responder_leaf_key, responder_leaf_cert) = make_leaf_with_urls(
+        &ca1_key,
+        &ca1_cert,
+        "qaxon-hosted-ocsp",
+        "qaxon",
+        -1,
+        30,
+        None,
+        Some(&responder_url),
+    );
+    let responder_leaf_files = write_cert_pair(
+        root,
+        "hosted_ocsp_srv",
+        &responder_leaf_key,
+        &responder_leaf_cert,
+    );
+    write_ocsp_index_file(&responder_index, &responder_leaf_cert, false);
+    clear_revocation_fetch_cache();
+    let responder_client = build_quic_client_online(&client_valid).unwrap();
+    let responder_side = Side {
+        ca: Some(&ca1_path),
+        files: &responder_leaf_files,
+        pin: None,
+        server_name: None,
+    };
+    let responder_server = build_quic_server_revocation(&responder_side, None, None).unwrap();
+    assert!(
+        runtime.block_on(quic_accepts(
+            responder_server,
+            responder_client.clone(),
+            "qaxon"
+        )),
+        "hosted OCSP responder must serve a GOOD response over AIA"
+    );
+    write_ocsp_index_file(&responder_index, &responder_leaf_cert, true);
+    clear_revocation_fetch_cache();
+    let responder_server_revoked =
+        build_quic_server_revocation(&responder_side, None, None).unwrap();
+    assert!(
+        !runtime.block_on(quic_accepts(
+            responder_server_revoked,
+            responder_client,
+            "qaxon"
+        )),
+        "hosted OCSP responder must report REVOKED and fail the handshake"
+    );
+
+    // Push revocation updates: a signed CRL push is accepted only from a
+    // trusted TLS identity, applies to unconfigured CRL handshakes, and is
+    // persisted to QAXON_REVOCATION_PUSH_FILE for other local processes.
+    let push_file = root.join("pushed_revocations.bin");
+    let push_sender_id =
+        daemon_id_from_certificate_fingerprint(cli_cert.to_der().unwrap().as_slice());
+    let _ = std::fs::remove_file(&push_file);
+    clear_pushed_revocations();
+    apply_env(&client_valid);
+    let good_push =
+        encode_revocation_push(push_sender_id, 1, &std::fs::read(&valid_crl).unwrap()).unwrap();
+    let revoked_push =
+        encode_revocation_push(push_sender_id, 1, &std::fs::read(&revoked_srv_crl).unwrap())
+            .unwrap();
+    let mut tampered_push = good_push.clone();
+    let last = tampered_push.len() - 1;
+    tampered_push[last] ^= 0x40;
+    clear_tls_env();
+    apply_env(&server_valid);
+    assert!(
+        verify_revocation_push(&tampered_push, Some(push_sender_id)).is_err(),
+        "tampered revocation push must be rejected"
+    );
+    assert!(
+        verify_revocation_push(&good_push, Some(push_sender_id ^ 1)).is_err(),
+        "revocation push sender id mismatch must be rejected"
+    );
+    std::env::set_var("QAXON_REVOCATION_PUSH_FILE", &push_file);
+    let applied = apply_revocation_push(&good_push, Some(push_sender_id)).unwrap();
+    assert_eq!(applied.kind, 1);
+    clear_tls_env();
+    let push_server = build_quic_server(&server_valid);
+    let push_client = build_quic_client(&client_valid);
+    assert!(
+        runtime.block_on(quic_accepts(push_server, push_client, "qaxon")),
+        "a valid pushed CRL must allow a clean handshake"
+    );
+    clear_pushed_revocations();
+    assert!(
+        runtime.block_on(quic_accepts(
+            build_quic_server(&server_valid),
+            build_quic_client(&client_valid),
+            "qaxon"
+        )),
+        "the push file must keep the clean CRL effective after clearing in-memory state"
+    );
+    apply_env(&server_valid);
+    apply_revocation_push(&revoked_push, Some(push_sender_id)).unwrap();
+    clear_tls_env();
+    assert!(
+        !runtime.block_on(quic_accepts(
+            build_quic_server(&server_valid),
+            build_quic_client(&client_valid),
+            "qaxon"
+        )),
+        "a pushed CRL revoking the server must reject the handshake via the push file"
+    );
+    clear_pushed_revocations();
+    let _ = std::fs::remove_file(&push_file);
+    std::env::remove_var("QAXON_REVOCATION_PUSH_FILE");
+
     clear_tls_env();
     let _ = pinned_other;
 
@@ -1300,6 +1817,12 @@ fn mtls_quic_and_tcp_positive_and_negative_cases() {
         server_id,
         client_id,
         &valid_crl,
+    ));
+    runtime.block_on(broker_periodic_reauth_closes_link(
+        &server_valid,
+        &client_valid,
+        server_id,
+        client_id,
     ));
 
     // Authenticated UDP discovery HELLO: a TLS-signed HELLO verifies the chain,
@@ -1391,6 +1914,255 @@ fn mtls_quic_and_tcp_positive_and_negative_cases() {
     };
     assert!(verify_hello_packet(&unsigned_hello, &relaxed).is_ok());
     clear_tls_env();
+
+    // Composite ML-DSA-65 signatures on discovery HELLOs and revocation
+    // pushes: both the classical certificate signature and pinned ML-DSA
+    // signature must verify, and QAXON_PQ_REQUIRE=1 rejects classical-only
+    // messages.
+    let (pq_priv_srv, pq_pub_srv) = qaxon_core::pq::generate_ml_dsa_65_keypair().unwrap();
+    let (pq_priv_cli, pq_pub_cli) = qaxon_core::pq::generate_ml_dsa_65_keypair().unwrap();
+    let pq_key_path = root.join("pq_srv.key");
+    let pq_cli_key_path = root.join("pq_cli.key");
+    let pq_trust_path = root.join("pq_trust.txt");
+    std::fs::write(&pq_key_path, &pq_priv_srv).unwrap();
+    std::fs::set_permissions(&pq_key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(&pq_cli_key_path, &pq_priv_cli).unwrap();
+    std::fs::set_permissions(&pq_cli_key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(
+        &pq_trust_path,
+        format!(
+            "{}\n",
+            qaxon_core::pq::trust_entry_line(server_id, &pq_pub_srv)
+        ),
+    )
+    .unwrap();
+    apply_env(&server_valid);
+    std::env::set_var("QAXON_PQ_SIGNING_KEY_FILE", &pq_key_path);
+    std::env::set_var("QAXON_PQ_TRUST_FILE", &pq_trust_path);
+    let pq_hello = encode_hello_daemon_authenticated(&hello);
+    let pq_decoded = decode_hello_daemon_auth(&pq_hello).unwrap();
+    assert!(matches!(
+        pq_decoded.auth,
+        HelloAuth::Tls { ref pq_trailer, .. } if !pq_trailer.is_empty()
+    ));
+    assert_eq!(
+        verify_hello_packet(&pq_hello, &verifier).unwrap(),
+        hello,
+        "composite classical + ML-DSA HELLO must verify"
+    );
+    let mut pq_tampered = pq_hello.clone();
+    let pq_last = pq_tampered.len() - 1;
+    pq_tampered[pq_last] ^= 0x01;
+    assert!(
+        verify_hello_packet(&pq_tampered, &verifier).is_err(),
+        "tampered ML-DSA HELLO trailer must be rejected"
+    );
+    // A different pinned key for the claimed daemon id must reject the
+    // embedded ML-DSA public key even when the ML-DSA signature is valid.
+    std::fs::write(
+        &pq_trust_path,
+        format!(
+            "{}\n",
+            qaxon_core::pq::trust_entry_line(server_id, &pq_pub_cli)
+        ),
+    )
+    .unwrap();
+    assert!(
+        verify_hello_packet(&pq_hello, &verifier).is_err(),
+        "ML-DSA public key must match the pinned trust entry"
+    );
+    std::fs::write(
+        &pq_trust_path,
+        format!(
+            "{}\n",
+            qaxon_core::pq::trust_entry_line(server_id, &pq_pub_srv)
+        ),
+    )
+    .unwrap();
+    // Requiring PQ rejects a classical-only signed HELLO fail-closed.
+    std::env::set_var("QAXON_PQ_REQUIRE", "1");
+    std::env::remove_var("QAXON_PQ_SIGNING_KEY_FILE");
+    let classical_only_hello = encode_hello_daemon_authenticated(&hello);
+    assert!(
+        verify_hello_packet(&classical_only_hello, &verifier).is_err(),
+        "QAXON_PQ_REQUIRE=1 must reject a missing ML-DSA signature"
+    );
+    std::env::set_var("QAXON_PQ_SIGNING_KEY_FILE", &pq_key_path);
+    assert!(verify_hello_packet(&pq_hello, &verifier).is_ok());
+    // QKD bootstrap control datagrams use the same TLS/ML-DSA signed
+    // envelope when TLS credentials are configured.
+    let qkd_control = qaxon_core::qkd::encode_qkd_control(server_id, b"\x51control").unwrap();
+    assert_eq!(
+        qaxon_core::qkd::decode_qkd_control(&qkd_control).unwrap(),
+        (b"\x51control".to_vec(), server_id)
+    );
+    let mut qkd_control_bad = qkd_control.clone();
+    let qkd_last = qkd_control_bad.len() - 1;
+    qkd_control_bad[qkd_last] ^= 0x01;
+    assert!(qaxon_core::qkd::decode_qkd_control(&qkd_control_bad).is_err());
+    // Composite revocation push uses the same pinned ML-DSA trust binding.
+    let pq_push =
+        encode_revocation_push(server_id, 1, &std::fs::read(&valid_crl).unwrap()).unwrap();
+    assert!(
+        verify_revocation_push(&pq_push, Some(server_id)).is_ok(),
+        "composite ML-DSA revocation push must verify"
+    );
+    let mut pq_push_tampered = pq_push.clone();
+    let pq_push_last = pq_push_tampered.len() - 1;
+    pq_push_tampered[pq_push_last] ^= 0x01;
+    assert!(
+        verify_revocation_push(&pq_push_tampered, Some(server_id)).is_err(),
+        "tampered composite revocation push must be rejected"
+    );
+    clear_tls_env();
+    let _ = pq_pub_cli;
+
+    // Private-PKI enrollment and renewal: a CSR is signed by the CA, verified
+    // against QAXON_PKI_CA_FILE, installed atomically (key 0600), and only
+    // renewed when within QAXON_PKI_RENEW_BEFORE_SECS of expiry.
+    let pki_dir = root.join("pki_test");
+    std::fs::create_dir_all(&pki_dir).unwrap();
+    let (pki_url, pki_requests) = spawn_pki_server(
+        &ca1_cert_path,
+        &ca1_key_path,
+        30,
+        Some("pki-secret-token".into()),
+    );
+    let token_path = pki_dir.join("token");
+    std::fs::write(&token_path, b"pki-secret-token\n").unwrap();
+    std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let pki_cert = pki_dir.join("host.crt");
+    let pki_key = pki_dir.join("host.key");
+    clear_tls_env();
+    std::env::set_var("QAXON_PKI_ENROLL_URL", &pki_url);
+    std::env::set_var("QAXON_PKI_ALLOW_INSECURE_HTTP", "1");
+    std::env::set_var("QAXON_PKI_CA_FILE", &ca1_cert_path);
+    std::env::set_var("QAXON_PKI_CERT_FILE", &pki_cert);
+    std::env::set_var("QAXON_PKI_KEY_FILE", &pki_key);
+    std::env::set_var("QAXON_PKI_TOKEN_FILE", &token_path);
+    std::env::set_var("QAXON_PKI_SUBJECT_CN", "qaxon");
+    std::env::set_var("QAXON_PKI_SAN_DNS", "qaxon");
+    std::env::set_var("QAXON_PKI_RENEW_BEFORE_SECS", "60");
+    assert!(
+        qaxon_core::pki::maybe_enroll_or_renew_from_env().unwrap(),
+        "missing host certificate must trigger enrollment"
+    );
+    assert_eq!(pki_requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        std::fs::metadata(&pki_key).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let enrolled_cert = X509::from_pem(&std::fs::read(&pki_cert).unwrap()).unwrap();
+    let enrolled_serial = serial_hex(&enrolled_cert);
+    assert_eq!(
+        certificate_common_name(enrolled_cert.to_der().unwrap().as_slice()).as_deref(),
+        Some("qaxon")
+    );
+    std::env::set_var("QAXON_TLS_CA_FILE", &ca1_cert_path);
+    std::env::set_var("QAXON_TLS_CERT_FILE", &pki_cert);
+    std::env::set_var("QAXON_TLS_KEY_FILE", &pki_key);
+    assert!(
+        TlsCredentials::from_env(None).unwrap().is_some(),
+        "enrolled certificate/key must load through the TLS credential loader"
+    );
+    std::env::remove_var("QAXON_TLS_CA_FILE");
+    std::env::remove_var("QAXON_TLS_CERT_FILE");
+    std::env::remove_var("QAXON_TLS_KEY_FILE");
+    assert!(
+        !qaxon_core::pki::maybe_enroll_or_renew_from_env().unwrap(),
+        "a fresh certificate outside the renewal window must not be re-enrolled"
+    );
+    assert_eq!(pki_requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // Certificate is valid for 30 days; request renewal with a >30-day
+    // renewal window so renewal is deterministic without clock edges.
+    let (pki_url_2, pki_requests_2) = spawn_pki_server(
+        &ca1_cert_path,
+        &ca1_key_path,
+        30,
+        Some("pki-secret-token".into()),
+    );
+    std::env::set_var("QAXON_PKI_ENROLL_URL", &pki_url_2);
+    std::env::set_var("QAXON_PKI_RENEW_BEFORE_SECS", "2678400");
+    // 2678400s = 31 days > 30-day cert lifetime, so renewal must happen.
+    assert!(
+        qaxon_core::pki::maybe_enroll_or_renew_from_env().unwrap(),
+        "certificate inside the renewal window must renew"
+    );
+    assert_eq!(pki_requests_2.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let renewed_cert = X509::from_pem(&std::fs::read(&pki_cert).unwrap()).unwrap();
+    assert_ne!(serial_hex(&renewed_cert), enrolled_serial);
+    // Wrong CA signing must fail closed and leave the existing files intact.
+    let (wrong_url, _) = spawn_pki_server(
+        &ca2_cert_path,
+        &ca2_key_path,
+        30,
+        Some("pki-secret-token".into()),
+    );
+    std::env::set_var("QAXON_PKI_ENROLL_URL", &wrong_url);
+    let bad_cert = pki_dir.join("bad.crt");
+    let bad_key = pki_dir.join("bad.key");
+    std::env::set_var("QAXON_PKI_CERT_FILE", &bad_cert);
+    std::env::set_var("QAXON_PKI_KEY_FILE", &bad_key);
+    assert!(
+        qaxon_core::pki::maybe_enroll_or_renew_from_env().is_err(),
+        "a certificate signed by an unrelated CA must be rejected"
+    );
+    assert!(!bad_cert.exists() && !bad_key.exists());
+    clear_tls_env();
+
+    // External HSM/TPM signer provider: QAXON never reads a TLS private key
+    // file, delegates every signature to QAXON_EXTERNAL_SIGNER_CMD, validates
+    // the signer against the certificate at startup, and uses the custom
+    // rustls SigningKey for the real QUIC handshake.
+    let signer_script = root.join("external_signer.sh");
+    std::fs::write(
+        &signer_script,
+        b"#!/bin/sh\nset -e\nif [ \"$1\" != \"sign\" ]; then exit 2; fi\ncase \"$2\" in\n  ecdsa_nistp256_sha256) exec openssl dgst -sha256 -sign \"$QAXON_TEST_EXTERNAL_KEY\" ;;\n  *) echo unsupported-scheme >&2; exit 3 ;;\nesac\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&signer_script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    clear_tls_env();
+    std::env::set_var("QAXON_TLS_CA_FILE", &ca1_path);
+    std::env::set_var("QAXON_TLS_CERT_FILE", &srv.cert);
+    std::env::set_var("QAXON_TLS_KEY_PROVIDER", "hsm");
+    std::env::set_var("QAXON_EXTERNAL_SIGNER_CMD", &signer_script);
+    std::env::set_var("QAXON_EXTERNAL_SIGNER_TIMEOUT_MS", "2000");
+    std::env::set_var("QAXON_TEST_EXTERNAL_KEY", &srv.key);
+    let loaded = TlsCredentials::from_env(None).unwrap().unwrap();
+    assert!(
+        loaded.key.is_none(),
+        "HSM provider must not load a key file"
+    );
+    assert!(loaded.external_signer.is_some());
+    let _ = loaded
+        .sign_message(b"external hsm control signature")
+        .unwrap();
+    let hsm_server = qaxon_core::quic_transport::configure_server_from_env().unwrap();
+    // A mismatched HSM key must fail the startup self-test (fail closed).
+    std::env::set_var("QAXON_TEST_EXTERNAL_KEY", &cli.key);
+    assert!(
+        TlsCredentials::from_env(None).is_err(),
+        "external signer using a key that does not match the certificate must be rejected"
+    );
+    // Supplying a plaintext key file with a non-file provider is rejected.
+    std::env::set_var("QAXON_TEST_EXTERNAL_KEY", &srv.key);
+    std::env::set_var("QAXON_TLS_KEY_FILE", &srv.key);
+    assert!(TlsCredentials::from_env(None).is_err());
+    std::env::remove_var("QAXON_TLS_KEY_FILE");
+    clear_tls_env();
+    let hsm_client = build_quic_client(&client_valid);
+    assert!(
+        runtime.block_on(quic_accepts(hsm_server, hsm_client, "qaxon")),
+        "external HSM signer must complete a real mTLS QUIC handshake"
+    );
+    // Missing signer command fails closed.
+    clear_tls_env();
+    std::env::set_var("QAXON_TLS_CA_FILE", &ca1_path);
+    std::env::set_var("QAXON_TLS_CERT_FILE", &srv.cert);
+    std::env::set_var("QAXON_TLS_KEY_PROVIDER", "tpm");
+    assert!(TlsCredentials::from_env(None).is_err());
+    clear_tls_env();
+    std::env::remove_var("QAXON_TEST_EXTERNAL_KEY");
 
     // Runtime TLS trust/material reload for a live QUIC server endpoint.
     let (reload_key1, reload_cert1) =
@@ -1505,6 +2277,20 @@ fn mtls_quic_and_tcp_positive_and_negative_cases() {
     std::fs::write(&reload_files.cert, reload_cert2.to_pem().unwrap()).unwrap();
     assert!(reload_quic_server_tls(&endpoint, &mut tls_state).unwrap());
     assert!(runtime.block_on(quic_endpoint_accepts(&endpoint, ca1_client_cfg, "qaxon")));
+    // TLS file changes must bump the inotify generation promptly (event-driven
+    // reload) rather than waiting for the one-second poll fallback.
+    apply_env(&reload_side);
+    let generation_before = tls_file_change_generation();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    std::fs::write(&reload_ca, ca2_cert.to_pem().unwrap()).unwrap();
+    let generation_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while tls_file_change_generation() == generation_before {
+        assert!(
+            std::time::Instant::now() < generation_deadline,
+            "TLS inotify watcher did not report a file change promptly"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     clear_tls_env();
 }
 
@@ -1604,6 +2390,53 @@ async fn broker_reload_closes_active_link(
     assert!(
         !client_manager.is_connected(server_id),
         "the peer must observe the closed link"
+    );
+}
+
+async fn broker_periodic_reauth_closes_link(
+    server_side: &Side<'_>,
+    client_side: &Side<'_>,
+    server_id: u64,
+    client_id: u64,
+) {
+    let server_manager = broker_manager(broker_endpoint(build_quic_server(server_side)), server_id);
+    server_manager.spawn_accept();
+    let server_addr = server_manager.local_addr().unwrap();
+    let client_manager = broker_manager(broker_endpoint(build_quic_server(client_side)), client_id);
+    apply_env(client_side);
+    let connected = client_manager
+        .ensure_connected(
+            server_id,
+            vec![format!("127.0.0.1:{}", server_addr.port()).parse().unwrap()],
+        )
+        .await;
+    clear_tls_env();
+    assert!(connected.is_ok(), "initial broker link must connect");
+    assert!(server_manager.is_connected(client_id));
+    std::env::set_var("QAXON_TLS_CA_FILE", server_side.ca.unwrap());
+    std::env::set_var("QAXON_TLS_CERT_FILE", &server_side.files.cert);
+    std::env::set_var("QAXON_TLS_KEY_FILE", &server_side.files.key);
+    std::env::set_var("QAXON_TLS_REAUTH_INTERVAL_SECS", "1");
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let reloaded = server_manager.reload_server_tls();
+    clear_tls_env();
+    assert!(
+        reloaded.unwrap(),
+        "periodic reauth should report a reload sweep"
+    );
+    assert!(
+        !server_manager.is_connected(client_id),
+        "periodic TLS reauthentication must close existing links"
+    );
+    for _ in 0..100 {
+        if !client_manager.is_connected(server_id) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        !client_manager.is_connected(server_id),
+        "the peer must observe periodic reauthentication teardown"
     );
 }
 

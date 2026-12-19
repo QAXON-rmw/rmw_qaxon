@@ -209,19 +209,21 @@ fn emit_client_hello_for_retry(
     assert!(supported_versions.any(|_| true));
 
     let mut exts = Box::new(ClientExtensions {
-        // offer groups which are usable for any offered version
-        named_groups: if config.external_psk.is_some() {
-            None
-        } else {
-            Some(
-                config
-                    .provider
-                    .kx_groups
-                    .iter()
-                    .filter(|skxg| supported_versions.any(|v| skxg.usable_for_version(v)))
-                    .map(|skxg| skxg.name())
-                    .collect(),
-            )
+        // offer groups which are usable for any offered version. External
+        // PSKs can combine with an ephemeral key share (psk_dhe_ke).
+        named_groups: {
+            let groups = config
+                .provider
+                .kx_groups
+                .iter()
+                .filter(|skxg| supported_versions.any(|v| skxg.usable_for_version(v)))
+                .map(|skxg| skxg.name())
+                .collect::<Vec<_>>();
+            if groups.is_empty() {
+                None
+            } else {
+                Some(groups)
+            }
         },
         supported_versions: Some(supported_versions),
         signature_schemes: Some(
@@ -308,9 +310,14 @@ fn emit_client_hello_for_retry(
     }
 
     if supported_versions.tls13 {
+        let has_groups = config
+            .provider
+            .kx_groups
+            .iter()
+            .any(|skxg| skxg.usable_for_version(ProtocolVersion::TLSv1_3));
         exts.preshared_key_modes = Some(PskKeyExchangeModes {
-            psk: config.external_psk.is_some(),
-            psk_dhe: config.external_psk.is_none(),
+            psk: !has_groups && config.external_psk.is_some(),
+            psk_dhe: has_groups,
         });
     }
 

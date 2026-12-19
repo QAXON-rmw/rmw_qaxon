@@ -106,7 +106,7 @@ impl Session {
             return true;
         }
         if let Some(policy) = policy.as_ref() {
-            let service_id = fxhash(service_name);
+            let service_id = crate::security_config::partitioned_fxhash(service_name);
             let allowed = if topic_hash == service_request_topic(service_id) {
                 policy.allows_service_request(service_name, direction)
             } else if topic_hash == service_response_topic(service_id) {
@@ -1144,7 +1144,7 @@ impl Session {
     /// # Returns
     /// The QoS profile if a publisher exists for the topic.
     pub fn publisher_actual_qos(&self, topic_name: &str) -> Option<QosProfile> {
-        let topic_hash = fxhash(topic_name);
+        let topic_hash = crate::security_config::partitioned_fxhash(topic_name);
         let pubs = self.graph_cache.local_publishers.read().unwrap();
         pubs.values()
             .flatten()
@@ -1160,7 +1160,7 @@ impl Session {
     /// # Returns
     /// `Some(gid)` if a publisher exists for the topic.
     pub fn publisher_gid(&self, topic_name: &str) -> Option<[u8; 16]> {
-        let topic_hash = fxhash(topic_name);
+        let topic_hash = crate::security_config::partitioned_fxhash(topic_name);
         let pubs = self.graph_cache.local_publishers.read().unwrap();
         pubs.values()
             .flatten()
@@ -1259,7 +1259,7 @@ impl Session {
     /// # Returns
     /// Vector of remote socket addresses.
     pub fn publisher_flow_endpoints(&self, topic_name: &str) -> Vec<std::net::SocketAddr> {
-        let topic_hash = fxhash(topic_name);
+        let topic_hash = crate::security_config::partitioned_fxhash(topic_name);
         let routes = self.remote_routes.lock().unwrap();
         routes.get(&topic_hash).cloned().unwrap_or_default()
     }

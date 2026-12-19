@@ -41,7 +41,15 @@ export QAXON_SECURITY_MODE=classic
 The included SAE certificates expire on 2027-07-24. These credentials are
 beta test fixtures and are not suitable for production identity provisioning.
 Replace them with host-specific credentials before exposing the repository or
-using it outside the beta account.
+using it outside the beta account. Build a production profile with
+`qaxon_qkd_provision` (or an explicit `QAXON_QKD_*` configuration) and set
+`QAXON_QKD_REQUIRE_PRODUCTION=1` to reject the bundled beta profiles.
+
+Pre-session QKD key-announcement/ACK/error datagrams require authentication by
+default: set the same shared `QAXON_QKD_CONTROL_KEY_FILE` (mode `0600`, at
+least 16 bytes) on both hosts, or configure TLS credentials so QAXON signs them.
+`QAXON_QKD_ALLOW_UNAUTHENTICATED_CONTROL=1` is an explicit simulator-only
+opt-out used by the interactive demo script when no key is configured.
 
 For Docker, select the profile while building the image:
 

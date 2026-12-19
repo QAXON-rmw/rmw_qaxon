@@ -3,12 +3,17 @@
 //! These tests mutate process-wide environment variables, so they all run in
 //! one sequential test function inside a dedicated integration-test binary.
 
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use qaxon_core::local::{remove_ring_storage, LocalPubSub, RingBuffer};
 use qaxon_core::qos::QosProfile;
-use qaxon_core::security_config::{audit_event, load_shm_key, load_shm_key_for_id};
+use qaxon_core::security_config::{
+    audit_event, load_shm_key, load_shm_key_for_id, verify_audit_log,
+};
 use qaxon_core::session::Session;
 use qaxon_core::types::{fxhash, AclDirection, SourceQos};
 
@@ -21,6 +26,57 @@ fn temp_path(label: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+fn spawn_audit_http_server() -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let captured = requests.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let captured = captured.clone();
+            std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut data = Vec::new();
+                let mut buf = [0u8; 4096];
+                let header_end = loop {
+                    if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => data.extend_from_slice(&buf[..n]),
+                    }
+                };
+                let header = String::from_utf8_lossy(&data[..header_end]).to_string();
+                let mut content_length = 0usize;
+                for line in header.lines().skip(1) {
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.trim().eq_ignore_ascii_case("content-length") {
+                            content_length = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                while data.len() < header_end + content_length {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => data.extend_from_slice(&buf[..n]),
+                    }
+                }
+                captured
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&data).to_string());
+                let response =
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            });
+        }
+    });
+    (format!("http://{addr}/audit"), requests)
 }
 
 #[test]
@@ -83,7 +139,15 @@ fn shm_encryption_opt_out_key_hardening_and_audit_log() {
     std::env::remove_var("QAXON_SHM_ENCRYPTION");
     std::env::remove_var("QAXON_SHM_KEY_FILE");
 
-    // 3. Permission denials are written to QAXON_AUDIT_LOG.
+    // 3. Permission denials are written to QAXON_AUDIT_LOG and anchored to a
+    // remote audit endpoint with a tamper-evident hash chain.
+    let (audit_url, audit_requests) = spawn_audit_http_server();
+    let audit_token_path = root.join("audit_token");
+    std::fs::write(&audit_token_path, b"test-audit-token\n").unwrap();
+    std::fs::set_permissions(&audit_token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::env::set_var("QAXON_AUDIT_REMOTE_URL", &audit_url);
+    std::env::set_var("QAXON_AUDIT_REMOTE_ALLOW_INSECURE_HTTP", "1");
+    std::env::set_var("QAXON_AUDIT_REMOTE_TOKEN_FILE", &audit_token_path);
     let audit_path = root.join("audit.log");
     std::env::set_var("QAXON_AUDIT_LOG", &audit_path);
     audit_event("test_event", "detail");
@@ -113,7 +177,43 @@ fn shm_encryption_opt_out_key_hardening_and_audit_log() {
     assert!(log.contains("peer_rejected"), "audit log: {log}");
     assert!(log.contains("permission_denied"), "audit log: {log}");
     assert!(log.contains(&denied_topic), "audit log: {log}");
+    let lines = verify_audit_log(&audit_path).unwrap();
+    assert!(lines >= 3, "verified audit lines: {lines}");
+    let mut tampered = log.clone();
+    tampered.push_str("0 tampered injected line prev=00 hash=00\n");
+    let tampered_path = root.join("audit_tampered.log");
+    std::fs::write(&tampered_path, tampered).unwrap();
+    assert!(verify_audit_log(&tampered_path).is_err());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let captured = audit_requests.lock().unwrap();
+        if captured.len() >= 3 {
+            let joined = captured.join("\n");
+            assert!(
+                joined
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer test-audit-token"),
+                "remote audit request missing bearer token: {joined}"
+            );
+            assert!(
+                joined.contains("\"kind\":\"test_event\"")
+                    && joined.contains("\"hash\":\"")
+                    && joined.contains("\"prev\":\""),
+                "remote audit request missing chained event fields: {joined}"
+            );
+            break;
+        }
+        drop(captured);
+        assert!(
+            std::time::Instant::now() < deadline,
+            "remote audit events were not delivered"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     std::env::remove_var("QAXON_AUDIT_LOG");
+    std::env::remove_var("QAXON_AUDIT_REMOTE_URL");
+    std::env::remove_var("QAXON_AUDIT_REMOTE_ALLOW_INSECURE_HTTP");
+    std::env::remove_var("QAXON_AUDIT_REMOTE_TOKEN_FILE");
 
     // 4. Keystore deployments derive a distinct SHM key per enclave and
     // rediscover the right key when attaching without any plaintext creator
@@ -190,6 +290,83 @@ fn shm_encryption_opt_out_key_hardening_and_audit_log() {
     }
     remove_ring_storage(&ring_name);
     std::env::remove_var("ROS_SECURITY_KEYSTORE");
+
+    // 5. Encrypted and plaintext PKCS#8 keystore keys derive the same canonical
+    // SHM key (no re-encoding edge when a key is encrypted at rest).
+    use openssl::ec::{EcGroup, EcKey};
+    use openssl::nid::Nid;
+    use openssl::pkey::PKey;
+    use openssl::symm::Cipher;
+    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+    let ec = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+    let plain_ks = root.join("ks_plain");
+    let enc_ks = root.join("ks_encrypted");
+    for (ks, encrypted) in [(&plain_ks, false), (&enc_ks, true)] {
+        let dir = ks.join("enclaves/talker");
+        std::fs::create_dir_all(&dir).unwrap();
+        let pem = if encrypted {
+            ec.private_key_to_pem_pkcs8_passphrase(Cipher::aes_256_cbc(), b" shm-pass ")
+                .unwrap()
+        } else {
+            ec.private_key_to_pem_pkcs8().unwrap()
+        };
+        let key_path = dir.join("key.pem");
+        std::fs::write(&key_path, pem).unwrap();
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    std::env::set_var("ROS_SECURITY_KEYSTORE", &plain_ks);
+    let plain_shm_key = load_shm_key(Some("/talker")).unwrap().unwrap();
+    std::env::set_var("ROS_SECURITY_KEYSTORE", &enc_ks);
+    std::env::set_var("QAXON_TLS_KEY_PASSPHRASE", " shm-pass ");
+    let encrypted_shm_key = load_shm_key(Some("/talker")).unwrap().unwrap();
+    assert_eq!(
+        plain_shm_key.key, encrypted_shm_key.key,
+        "encrypting a keystore key must not change its SHM key"
+    );
+    assert_eq!(plain_shm_key.key_id, encrypted_shm_key.key_id);
+    assert_eq!(
+        load_shm_key_for_id(&encrypted_shm_key.key_id)
+            .unwrap()
+            .unwrap()
+            .key,
+        plain_shm_key.key
+    );
+    std::env::remove_var("QAXON_TLS_KEY_PASSPHRASE");
+    std::env::remove_var("ROS_SECURITY_KEYSTORE");
+
+    // 6. Pre-session QKD control datagrams require authentication by default
+    // (shared HMAC key or TLS signature) and reject tampering/unsigned input.
+    let qkd_control_key = root.join("qkd_control.key");
+    std::fs::write(&qkd_control_key, [0x5au8; 32]).unwrap();
+    std::fs::set_permissions(&qkd_control_key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(
+        qaxon_core::qkd::encode_qkd_control(7, b"\x51payload").is_err(),
+        "QKD control must fail closed without authentication material"
+    );
+    assert!(
+        qaxon_core::qkd::decode_qkd_control(b"raw-unsigned").is_err(),
+        "unsigned raw QKD control must be rejected by default"
+    );
+    std::env::set_var("QAXON_QKD_CONTROL_KEY_FILE", &qkd_control_key);
+    let control = qaxon_core::qkd::encode_qkd_control(7, b"\x51payload").unwrap();
+    assert_eq!(
+        qaxon_core::qkd::decode_qkd_control(&control).unwrap(),
+        (b"\x51payload".to_vec(), 7)
+    );
+    let mut tampered_control = control.clone();
+    let last = tampered_control.len() - 1;
+    tampered_control[last] ^= 0x01;
+    assert!(qaxon_core::qkd::decode_qkd_control(&tampered_control).is_err());
+    assert!(qaxon_core::qkd::decode_qkd_control(b"raw-unsigned")
+        .unwrap_err()
+        .contains("unauthenticated"));
+    std::env::remove_var("QAXON_QKD_CONTROL_KEY_FILE");
+    std::env::set_var("QAXON_QKD_ALLOW_UNAUTHENTICATED_CONTROL", "1");
+    assert_eq!(
+        qaxon_core::qkd::decode_qkd_control(b"raw-unsigned").unwrap(),
+        (b"raw-unsigned".to_vec(), 0)
+    );
+    std::env::remove_var("QAXON_QKD_ALLOW_UNAUTHENTICATED_CONTROL");
 
     let _ = std::fs::remove_dir_all(&root);
 }

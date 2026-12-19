@@ -347,7 +347,11 @@ mod client_hello {
                 .as_ref()
                 .is_some_and(|offer| {
                     if external_psk_selected {
-                        offer.psk
+                        if self.config.provider.kx_groups.is_empty() {
+                            offer.psk
+                        } else {
+                            offer.psk_dhe
+                        }
                     } else {
                         offer.psk_dhe
                     }

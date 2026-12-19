@@ -70,6 +70,8 @@ pub const HELLO_AUTH_MAGIC: &[u8; 8] = b"QXHAUTH1";
 const HELLO_AUTH_TLS: u8 = 1;
 const HELLO_AUTH_QKD: u8 = 2;
 const HELLO_AUTH_TLS_OCSP: u8 = 3;
+const HELLO_AUTH_TLS_PQ: u8 = 6;
+const HELLO_AUTH_TLS_OCSP_PQ: u8 = 7;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QkdHelloAuthEntry {
@@ -85,6 +87,8 @@ pub enum HelloAuth {
         certificate_chain: Vec<Vec<u8>>,
         signature: Vec<u8>,
         ocsp_response: Vec<u8>,
+        classical_payload: Vec<u8>,
+        pq_trailer: Vec<u8>,
     },
     Qkd {
         entries: Vec<QkdHelloAuthEntry>,
@@ -216,13 +220,23 @@ fn verify_hello_auth(
             certificate_chain,
             signature,
             ocsp_response,
-        } => crate::security_config::verify_tls_hello_auth(
-            base,
-            certificate_chain,
-            signature,
-            ocsp_response,
-            decoded.hello.daemon_id,
-        ),
+            classical_payload,
+            pq_trailer,
+        } => {
+            crate::security_config::verify_tls_hello_auth(
+                base,
+                certificate_chain,
+                signature,
+                ocsp_response,
+                decoded.hello.daemon_id,
+            )?;
+            crate::pq::verify_composite_trailer(
+                decoded.hello.daemon_id,
+                base,
+                classical_payload,
+                pq_trailer,
+            )
+        }
         HelloAuth::Qkd { entries } => {
             let entry = entries
                 .iter()
@@ -379,7 +393,9 @@ fn decode_hello_daemon_base(buf: &[u8]) -> Result<HelloDaemon, &'static str> {
 fn parse_hello_auth(payload: &[u8]) -> Result<HelloAuth, &'static str> {
     let (kind, mut off) = payload.split_first().ok_or("empty HELLO auth payload")?;
     match *kind {
-        HELLO_AUTH_TLS | HELLO_AUTH_TLS_OCSP => {
+        HELLO_AUTH_TLS | HELLO_AUTH_TLS_OCSP | HELLO_AUTH_TLS_PQ | HELLO_AUTH_TLS_OCSP_PQ => {
+            let has_ocsp = matches!(*kind, HELLO_AUTH_TLS_OCSP | HELLO_AUTH_TLS_OCSP_PQ);
+            let has_pq = matches!(*kind, HELLO_AUTH_TLS_PQ | HELLO_AUTH_TLS_OCSP_PQ);
             if off.len() < 2 {
                 return Err("truncated HELLO TLS auth");
             }
@@ -411,26 +427,42 @@ fn parse_hello_auth(payload: &[u8]) -> Result<HelloAuth, &'static str> {
             }
             let signature = off[..signature_len].to_vec();
             off = &off[signature_len..];
-            let ocsp_response = if *kind == HELLO_AUTH_TLS_OCSP {
+            let ocsp_response = if has_ocsp {
                 if off.len() < 2 {
                     return Err("truncated HELLO OCSP length");
                 }
                 let ocsp_len = u16::from_le_bytes(off[..2].try_into().unwrap()) as usize;
                 off = &off[2..];
-                if ocsp_len == 0 || off.len() != ocsp_len {
+                if ocsp_len == 0 || off.len() < ocsp_len {
                     return Err("truncated HELLO OCSP response");
                 }
-                off.to_vec()
+                let ocsp = off[..ocsp_len].to_vec();
+                off = &off[ocsp_len..];
+                ocsp
+            } else {
+                Vec::new()
+            };
+            let (classical_payload, pq_trailer) = if has_pq {
+                if off.is_empty() {
+                    return Err("missing HELLO ML-DSA trailer");
+                }
+                let classical_len = payload.len() - off.len();
+                if classical_len == 0 {
+                    return Err("invalid HELLO ML-DSA trailer");
+                }
+                (payload[..classical_len].to_vec(), off.to_vec())
             } else {
                 if !off.is_empty() {
                     return Err("trailing HELLO TLS auth data");
                 }
-                Vec::new()
+                (payload.to_vec(), Vec::new())
             };
             Ok(HelloAuth::Tls {
                 certificate_chain,
                 signature,
                 ocsp_response,
+                classical_payload,
+                pq_trailer,
             })
         }
         HELLO_AUTH_QKD => {
@@ -561,11 +593,20 @@ pub fn start_daemon_multicast_listener_authenticated(
     socket.set_read_timeout(Some(Duration::from_secs(1)))?;
 
     std::thread::spawn(move || {
-        let mut buf = [0u8; MAX_HELLO_PACKET_LEN];
+        // Larger than the HELLO cap so authenticated revocation-push control
+        // datagrams carrying a CRL can also be received over UDP.
+        let mut buf = vec![0u8; 65_535];
         loop {
             match socket.recv_from(&mut buf) {
                 Ok((n, src)) => {
                     if buf[..n].first() == Some(&0xdd) {
+                        if n > MAX_HELLO_PACKET_LEN {
+                            crate::security_config::audit_event(
+                                "peer_rejected",
+                                &format!("discovery HELLO from {src}: packet exceeds {MAX_HELLO_PACKET_LEN} bytes"),
+                            );
+                            continue;
+                        }
                         let hello = match verify_hello_packet(&buf[..n], &verifier) {
                             Ok(hello) => hello,
                             Err(error) => {
@@ -589,7 +630,9 @@ pub fn start_daemon_multicast_listener_authenticated(
                         Some(&crate::qkd::MSG_QKD_KEY_ANNOUNCE)
                             | Some(&crate::qkd::MSG_QKD_KEY_ACK)
                             | Some(&crate::qkd::MSG_QKD_KEY_ERROR)
-                    ) {
+                            | Some(&crate::security_config::MSG_REVOCATION_PUSH)
+                    ) || buf[..n].starts_with(crate::qkd::QKD_CONTROL_MAGIC)
+                    {
                         let _ = qkd_tx.try_send(QkdControlMessage {
                             data: buf[..n].to_vec(),
                             src_addr: src,
@@ -627,17 +670,36 @@ pub fn send_hello_multicast(socket: &UdpSocket, hello: &HelloDaemon, port: u16) 
 
 pub fn send_hello_multicast_all_interfaces(sockets: &[UdpSocket], hello: &HelloDaemon, port: u16) {
     let encoded = encode_hello_daemon_authenticated(hello);
+    send_control_all_interfaces(sockets, &encoded, port);
+}
+
+/// Send an authenticated daemon control datagram (for example a revocation
+/// push) over multicast, limited broadcast, and each interface's directed
+/// broadcast address.
+pub fn send_control_all_interfaces(sockets: &[UdpSocket], packet: &[u8], port: u16) {
     let mcast_addr: std::net::SocketAddr = format!("{}:{}", DAEMON_MULTICAST_ADDR, port)
         .parse()
         .unwrap();
     let bcast_addr: std::net::SocketAddr = format!("255.255.255.255:{}", port).parse().unwrap();
     let directed = directed_broadcasts(port);
     for socket in sockets {
-        let _ = socket.send_to(&encoded, mcast_addr);
-        let _ = socket.send_to(&encoded, bcast_addr);
+        let _ = socket.send_to(packet, mcast_addr);
+        let _ = socket.send_to(packet, bcast_addr);
         for addr in &directed {
-            let _ = socket.send_to(&encoded, addr);
+            let _ = socket.send_to(packet, addr);
         }
+    }
+}
+
+pub fn send_control_multicast(socket: &UdpSocket, packet: &[u8], port: u16) {
+    let addr: std::net::SocketAddr = format!("{}:{}", DAEMON_MULTICAST_ADDR, port)
+        .parse()
+        .unwrap();
+    let _ = socket.send_to(packet, addr);
+    let bcast_addr: std::net::SocketAddr = format!("255.255.255.255:{}", port).parse().unwrap();
+    let _ = socket.send_to(packet, bcast_addr);
+    for addr in directed_broadcasts(port) {
+        let _ = socket.send_to(packet, addr);
     }
 }
 

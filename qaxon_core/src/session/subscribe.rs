@@ -1212,7 +1212,7 @@ impl Session {
     /// # Returns
     /// The QoS profile if a subscription exists for the topic.
     pub fn subscription_actual_qos(&self, topic_name: &str) -> Option<QosProfile> {
-        let topic_hash = fxhash(topic_name);
+        let topic_hash = crate::security_config::partitioned_fxhash(topic_name);
         let subs = self.graph_cache.local_subscriptions.read().unwrap();
         subs.values()
             .flatten()
@@ -1228,7 +1228,7 @@ impl Session {
     /// # Returns
     /// `Some(gid)` if a subscription exists for the topic.
     pub fn subscription_gid(&self, topic_name: &str) -> Option<[u8; 16]> {
-        let topic_hash = fxhash(topic_name);
+        let topic_hash = crate::security_config::partitioned_fxhash(topic_name);
         let subs = self.graph_cache.local_subscriptions.read().unwrap();
         subs.values()
             .flatten()
@@ -1298,7 +1298,7 @@ impl Session {
         expression: &str,
         parameters: HashMap<String, String>,
     ) {
-        let topic_hash = fxhash(topic_name);
+        let topic_hash = crate::security_config::partitioned_fxhash(topic_name);
         let filter = ContentFilter::new(name, expression, parameters);
         self.content_filters
             .lock()
@@ -1314,7 +1314,7 @@ impl Session {
     /// # Returns
     /// Reference to the ContentFilter if one exists.
     pub fn get_content_filter(&self, topic_name: &str) -> Option<ContentFilter> {
-        let topic_hash = fxhash(topic_name);
+        let topic_hash = crate::security_config::partitioned_fxhash(topic_name);
         self.content_filters
             .lock()
             .unwrap()

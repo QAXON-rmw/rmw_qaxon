@@ -278,9 +278,21 @@ fn main() -> Result<(), String> {
     }
     qaxon_core::quic_transport::install_quic_crypto();
     qaxon_core::security_config::warn_if_unauthenticated();
+    match qaxon_core::ocsp_responder::spawn_from_env() {
+        Ok(Some((addr, _handle))) => {
+            eprintln!("qaxon_broker: OCSP responder listening on {addr}");
+        }
+        Ok(None) => {}
+        Err(error) => return Err(format!("invalid OCSP responder configuration: {error}")),
+    }
     if !qaxon_core::session::gateway_enabled() {
         eprintln!("qaxon_broker: QAXON_GATEWAY=0; broker disabled");
         return Ok(());
+    }
+    match qaxon_core::pki::maybe_enroll_or_renew_from_env() {
+        Ok(true) => eprintln!("qaxon_broker: PKI certificate enrolled/renewed"),
+        Ok(false) => {}
+        Err(error) => return Err(format!("PKI enrollment failed: {error}")),
     }
     let security_mode = SecurityMode::from_env().map_err(|e| e.to_string())?;
     let cipher = QuicCipher::from_env().map_err(|e| e.to_string())?;
@@ -570,6 +582,7 @@ fn main() -> Result<(), String> {
             let mut last_reconnect = Instant::now()
                 .checked_sub(RECONNECT_INTERVAL)
                 .unwrap_or_else(Instant::now);
+            let mut last_tls_generation = qaxon_core::security_config::tls_file_change_generation();
             let mut last_reconcile = Instant::now()
                 .checked_sub(RECONCILE_INTERVAL)
                 .unwrap_or_else(Instant::now);
@@ -640,7 +653,11 @@ fn main() -> Result<(), String> {
                 // this loop, so one unreachable host can never stall pump or
                 // flush; the throttle only avoids rebuilding the address list
                 // every 5 ms flush tick.
-                if last_reconnect.elapsed() >= RECONNECT_INTERVAL {
+                let tls_generation = qaxon_core::security_config::tls_file_change_generation();
+                if last_reconnect.elapsed() >= RECONNECT_INTERVAL
+                    || tls_generation != last_tls_generation
+                {
+                    last_tls_generation = tls_generation;
                     last_reconnect = Instant::now();
                     if let Err(error) = loop_manager.reload_server_tls() {
                         eprintln!("qaxon_broker: TLS reload rejected: {error}");

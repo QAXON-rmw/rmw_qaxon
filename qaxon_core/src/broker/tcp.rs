@@ -159,6 +159,7 @@ pub struct TcpLinkManager {
     tls_server: RwLock<Option<Arc<rustls::ServerConfig>>>,
     tls_client: RwLock<Option<Arc<rustls::ClientConfig>>>,
     last_tls_fingerprint: Mutex<Option<Option<[u8; 32]>>>,
+    last_tls_reauth: Mutex<Option<std::time::Instant>>,
     config: BrokerConfig,
     sink: Mutex<Option<TopicSink>>,
     links: Mutex<HashMap<HostId, Arc<TcpLink>>>,
@@ -195,6 +196,7 @@ impl TcpLinkManager {
             tls_server: RwLock::new(tls_server),
             tls_client: RwLock::new(tls_client),
             last_tls_fingerprint: Mutex::new(Some(initial_fingerprint)),
+            last_tls_reauth: Mutex::new(Some(std::time::Instant::now())),
             config,
             sink: Mutex::new(None),
             links: Mutex::new(HashMap::new()),
@@ -218,10 +220,24 @@ impl TcpLinkManager {
         if self.config.transport == crate::broker::transport::BrokerTransport::TcpPlain {
             return Ok(false);
         }
+        let reauth = if let Some(interval) = crate::security_config::tls_reauth_interval() {
+            let mut last = self.last_tls_reauth.lock().unwrap();
+            let due = last.is_none_or(|last| last.elapsed() >= interval);
+            if due {
+                *last = Some(std::time::Instant::now());
+            }
+            due
+        } else {
+            false
+        };
         let current = crate::security_config::tls_source_fingerprint(None)?;
         let mut guard = self.last_tls_fingerprint.lock().unwrap();
         let previous = *guard;
         if previous == Some(current) {
+            if reauth {
+                drop(guard);
+                self.close_all_links();
+            }
             return Ok(false);
         }
         *guard = Some(current);
@@ -257,7 +273,7 @@ impl TcpLinkManager {
                 }
             }
         };
-        if !matches!(result, Ok(false)) {
+        if !matches!(result, Ok(false)) || reauth {
             self.close_all_links();
         }
         result

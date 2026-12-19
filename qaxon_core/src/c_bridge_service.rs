@@ -3,7 +3,8 @@ use crate::session::service::{ServiceRequestTake, ServiceResponseTake};
 use std::ffi::CStr;
 use std::os::raw::c_char;
 
-use crate::types::{fxhash, Durability, HistoryKind, QosProfile, Reliability};
+use crate::security_config::partitioned_fxhash;
+use crate::types::{Durability, HistoryKind, QosProfile, Reliability};
 
 thread_local! {
     /// Reused staging buffer for the C service take APIs. The session take
@@ -144,7 +145,7 @@ pub extern "C" fn qaxon_session_create_service_with_qos(
     let Ok(typ) = (unsafe { CStr::from_ptr(service_type) }).to_str() else {
         return -1;
     };
-    let sid = fxhash(name);
+    let sid = partitioned_fxhash(name);
     let qos = qos_from_ffi(
         typ,
         reliability,
@@ -200,7 +201,7 @@ pub extern "C" fn qaxon_session_create_service_with_qos_token(
     let Ok(typ) = (unsafe { CStr::from_ptr(service_type) }).to_str() else {
         return -1;
     };
-    let sid = fxhash(name);
+    let sid = partitioned_fxhash(name);
     let qos = qos_from_ffi(
         typ,
         reliability,
@@ -268,7 +269,7 @@ pub extern "C" fn qaxon_session_create_service(
     let Ok(typ) = (unsafe { CStr::from_ptr(service_type) }).to_str() else {
         return -1;
     };
-    let sid = fxhash(name);
+    let sid = partitioned_fxhash(name);
     let qos = if reliability == 0 {
         let mut qos = QosProfile::default_sensor();
         qos.max_message_size = service_max_message_size(typ);
@@ -310,7 +311,7 @@ pub extern "C" fn qaxon_session_destroy_service_token(
         return -1;
     };
     with_session(session_id, |s| {
-        s.destroy_service_with_token(fxhash(name), server_token)
+        s.destroy_service_with_token(partitioned_fxhash(name), server_token)
     })
     .map_or(-1, |_| 0)
 }
@@ -345,7 +346,7 @@ pub extern "C" fn qaxon_session_take_request(
     let Ok(name) = (unsafe { CStr::from_ptr(service_name) }).to_str() else {
         return -1;
     };
-    let sid = fxhash(name);
+    let sid = partitioned_fxhash(name);
     let max_len = (unsafe { *out_len }) as usize;
     let scratch = service_ffi_scratch();
     scratch.resize(max_len, 0);
@@ -403,7 +404,7 @@ pub extern "C" fn qaxon_session_take_request_with_info(
     let Ok(name) = (unsafe { CStr::from_ptr(service_name) }).to_str() else {
         return -1;
     };
-    let sid = fxhash(name);
+    let sid = partitioned_fxhash(name);
     let seq = unsafe { *next_seq_inout };
     let max_len = (unsafe { *out_len }) as usize;
     let scratch = service_ffi_scratch();
@@ -459,7 +460,7 @@ pub extern "C" fn qaxon_session_service_initial_seq(
     let Ok(name) = (unsafe { CStr::from_ptr(service_name) }).to_str() else {
         return -1;
     };
-    let sid = fxhash(name);
+    let sid = partitioned_fxhash(name);
     with_session(session_id, |s| Ok(s.service_initial_seq(sid) as i64)).unwrap_or(-1)
 }
 
@@ -479,7 +480,7 @@ pub extern "C" fn qaxon_session_service_initial_seq_at_create(
     let Ok(name) = (unsafe { CStr::from_ptr(service_name) }).to_str() else {
         return -1;
     };
-    let sid = fxhash(name);
+    let sid = partitioned_fxhash(name);
     with_session(session_id, |s| {
         Ok(s.service_initial_seq_at_create(sid) as i64)
     })
@@ -510,7 +511,7 @@ pub extern "C" fn qaxon_session_take_request_with_info_token(
     let Ok(name) = (unsafe { CStr::from_ptr(service_name) }).to_str() else {
         return -1;
     };
-    let sid = fxhash(name);
+    let sid = partitioned_fxhash(name);
     let seq = unsafe { *next_seq_inout };
     let max_len = (unsafe { *out_len }) as usize;
     let scratch = service_ffi_scratch();
@@ -578,7 +579,7 @@ pub extern "C" fn qaxon_session_send_response(
     let Ok(name) = (unsafe { CStr::from_ptr(service_name) }).to_str() else {
         return -1;
     };
-    let sid = fxhash(name);
+    let sid = partitioned_fxhash(name);
     let data_slice = unsafe { std::slice::from_raw_parts(data, len as usize) };
     match with_session(session_id, |s| s.send_response(sid, data_slice)) {
         Ok(seq) => seq as i64,
@@ -610,7 +611,7 @@ pub extern "C" fn qaxon_session_send_response_with_info(
     let Ok(name) = (unsafe { CStr::from_ptr(service_name) }).to_str() else {
         return -1;
     };
-    let sid = fxhash(name);
+    let sid = partitioned_fxhash(name);
     let mut gid = [0u8; 16];
     unsafe {
         std::ptr::copy_nonoverlapping(client_gid, gid.as_mut_ptr(), 16);
@@ -644,7 +645,7 @@ pub extern "C" fn qaxon_session_send_response_with_info_token(
     let Ok(name) = (unsafe { CStr::from_ptr(service_name) }).to_str() else {
         return -1;
     };
-    let sid = fxhash(name);
+    let sid = partitioned_fxhash(name);
     let mut gid = [0u8; 16];
     unsafe {
         std::ptr::copy_nonoverlapping(client_gid, gid.as_mut_ptr(), 16);
@@ -690,7 +691,7 @@ pub extern "C" fn qaxon_session_create_client_with_qos(
     let Ok(typ) = (unsafe { CStr::from_ptr(service_type) }).to_str() else {
         return -1;
     };
-    let sid = fxhash(name);
+    let sid = partitioned_fxhash(name);
     let qos = qos_from_ffi(
         typ,
         reliability,
@@ -745,7 +746,7 @@ pub extern "C" fn qaxon_session_create_client(
     let Ok(typ) = (unsafe { CStr::from_ptr(service_type) }).to_str() else {
         return -1;
     };
-    let sid = fxhash(name);
+    let sid = partitioned_fxhash(name);
     let qos = if reliability == 0 {
         let mut qos = QosProfile::default_sensor();
         qos.max_message_size = service_max_message_size(typ);
@@ -777,7 +778,7 @@ pub extern "C" fn qaxon_session_destroy_client(
     let Ok(name) = (unsafe { CStr::from_ptr(service_name) }).to_str() else {
         return -1;
     };
-    with_session(session_id, |s| s.destroy_client(fxhash(name))).map_or(-1, |_| 0)
+    with_session(session_id, |s| s.destroy_client(partitioned_fxhash(name))).map_or(-1, |_| 0)
 }
 /// Send a service request from the client side.
 ///
@@ -806,7 +807,7 @@ pub extern "C" fn qaxon_session_send_request(
     let Ok(name) = (unsafe { CStr::from_ptr(service_name) }).to_str() else {
         return -1;
     };
-    let sid = fxhash(name);
+    let sid = partitioned_fxhash(name);
     let data_slice = unsafe { std::slice::from_raw_parts(data, len as usize) };
     match with_session(session_id, |s| s.send_request(sid, data_slice)) {
         Ok(seq) => seq as i64,
@@ -832,7 +833,7 @@ pub extern "C" fn qaxon_session_send_request_with_gid(
     let Ok(name) = (unsafe { CStr::from_ptr(service_name) }).to_str() else {
         return -1;
     };
-    let sid = fxhash(name);
+    let sid = partitioned_fxhash(name);
     let mut gid = [0u8; 16];
     unsafe {
         std::ptr::copy_nonoverlapping(client_gid, gid.as_mut_ptr(), gid.len());
@@ -881,7 +882,7 @@ pub extern "C" fn qaxon_session_take_response(
     let Ok(name) = (unsafe { CStr::from_ptr(service_name) }).to_str() else {
         return -1;
     };
-    let sid = fxhash(name);
+    let sid = partitioned_fxhash(name);
     let max_len = (unsafe { *out_len }) as usize;
 
     // First check the actual message size
@@ -941,7 +942,7 @@ pub extern "C" fn qaxon_session_take_response_for_client(
     let Ok(name) = (unsafe { CStr::from_ptr(service_name) }).to_str() else {
         return -1;
     };
-    let sid = fxhash(name);
+    let sid = partitioned_fxhash(name);
     let next_seq = unsafe { *next_seq_inout };
     let max_len = (unsafe { *out_len }) as usize;
     let mut gid = [0u8; 16];
@@ -1004,7 +1005,7 @@ pub extern "C" fn qaxon_session_client_initial_seq(
     let Ok(name) = (unsafe { CStr::from_ptr(service_name) }).to_str() else {
         return -1;
     };
-    let sid = fxhash(name);
+    let sid = partitioned_fxhash(name);
     with_session(session_id, |s| Ok(s.client_initial_seq(sid) as i64)).unwrap_or(-1)
 }
 /// Check whether service request data is available at or after a sequence number.
@@ -1026,7 +1027,7 @@ pub extern "C" fn qaxon_session_service_request_data_available(
     let Ok(name) = (unsafe { CStr::from_ptr(service_name) }).to_str() else {
         return -1;
     };
-    let sid = fxhash(name);
+    let sid = partitioned_fxhash(name);
     let available = with_session(session_id, |s| {
         Ok(s.service_request_data_available(sid, next_seq))
     });
@@ -1055,7 +1056,7 @@ pub extern "C" fn qaxon_session_service_response_data_available(
     let Ok(name) = (unsafe { CStr::from_ptr(service_name) }).to_str() else {
         return -1;
     };
-    let sid = fxhash(name);
+    let sid = partitioned_fxhash(name);
     let available = with_session(session_id, |s| {
         Ok(s.service_response_data_available(sid, next_seq))
     });
@@ -1087,7 +1088,7 @@ pub extern "C" fn qaxon_session_service_request_eventfd(
     let Ok(name) = (unsafe { CStr::from_ptr(service_name) }).to_str() else {
         return -1;
     };
-    let sid = fxhash(name);
+    let sid = partitioned_fxhash(name);
     with_session(session_id, |s| {
         s.ensure_request_sub(sid);
         Ok(s.service_request_eventfd(sid))
@@ -1119,7 +1120,7 @@ pub extern "C" fn qaxon_session_service_response_eventfd(
     let Ok(name) = (unsafe { CStr::from_ptr(service_name) }).to_str() else {
         return -1;
     };
-    let sid = fxhash(name);
+    let sid = partitioned_fxhash(name);
     with_session(session_id, |s| {
         s.ensure_response_sub(sid);
         Ok(s.service_response_eventfd(sid))

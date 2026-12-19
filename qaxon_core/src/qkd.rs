@@ -106,6 +106,9 @@ impl QkdConfig {
                 "QKD HTTPS requires QAXON_QKD_CA_CERT, QAXON_QKD_CLIENT_CERT, and QAXON_QKD_CLIENT_KEY".into()
             );
         }
+        if let (Some(cert), Some(key)) = (&client_certificate, &client_private_key) {
+            validate_sae_credentials(ca_certificate.as_deref(), cert, key, &local_sae_id, true)?;
+        }
 
         Ok(Self {
             kme_base_url,
@@ -139,14 +142,21 @@ impl QkdConfig {
 
     fn from_beta_profile_dir(profile_dir: &Path) -> Result<Self, String> {
         let profile_path = profile_dir.join("profile");
-        let profile_text = std::fs
-            ::read_to_string(&profile_path)
-            .map_err(|error| {
-                format!(
-                    "QKD configuration is missing: set the QAXON_QKD_* variables or install {} ({error})",
-                    profile_path.display()
-                )
-            })?;
+        let profile_text = std::fs::read_to_string(&profile_path).map_err(|error| {
+            format!(
+                "QKD configuration is missing: set the QAXON_QKD_* variables or install {} ({error})",
+                profile_path.display()
+            )
+        })?;
+        if looks_like_production_profile(&profile_text) {
+            return Self::from_production_profile(profile_dir, &profile_text);
+        }
+        if env_bool("QAXON_QKD_REQUIRE_PRODUCTION", false) {
+            return Err(
+                "QAXON_QKD_REQUIRE_PRODUCTION=1 rejects the bundled beta simulator profile; provision a production SAE profile"
+                    .into(),
+            );
+        }
         let profile = BetaProfile::parse(&profile_text)?;
         let sae_id = format!("sae-{}", profile.role);
         let kme_base_url = Url::parse(&format!(
@@ -172,6 +182,9 @@ impl QkdConfig {
                 ));
             }
         }
+        eprintln!(
+            "qaxon_qkd: using bundled beta simulator SAE profile for {sae_id}; not production identity provisioning"
+        );
 
         Ok(Self {
             kme_base_url,
@@ -183,6 +196,281 @@ impl QkdConfig {
             allow_insecure_http: false,
         })
     }
+
+    fn from_production_profile(profile_dir: &Path, text: &str) -> Result<Self, String> {
+        let mut kme_url = None;
+        let mut sae_id = None;
+        let mut ca_rel = None;
+        let mut cert_rel = None;
+        let mut key_rel = None;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (name, value) = line
+                .split_once('=')
+                .ok_or_else(|| format!("invalid QKD profile line: {line}"))?;
+            let value = value.trim();
+            match name.trim() {
+                "production" => {
+                    if !matches!(
+                        value.to_ascii_lowercase().as_str(),
+                        "true" | "1" | "yes" | "on"
+                    ) {
+                        return Err("production QKD profile field must be true".into());
+                    }
+                }
+                "kme_base_url" => kme_url = Some(value.to_string()),
+                "local_sae_id" => sae_id = Some(value.to_string()),
+                "ca_cert" => ca_rel = Some(value.to_string()),
+                "client_cert" => cert_rel = Some(value.to_string()),
+                "client_key" => key_rel = Some(value.to_string()),
+                other => return Err(format!("unknown production QKD profile field: {other}")),
+            }
+        }
+        let kme_base_url = Url::parse(
+            kme_url
+                .as_deref()
+                .ok_or_else(|| "production QKD profile requires kme_base_url".to_string())?,
+        )
+        .map_err(|error| format!("invalid production QKD profile kme_base_url: {error}"))?;
+        if kme_base_url.scheme() != "https" {
+            return Err("production QKD profile kme_base_url must use https".into());
+        }
+        let local_sae_id =
+            sae_id.ok_or_else(|| "production QKD profile requires local_sae_id".to_string())?;
+        validate_identifier("QKD SAE ID", &local_sae_id, MAX_SAE_ID_LEN)?;
+        let resolve = |value: Option<String>, label: &str| -> Result<PathBuf, String> {
+            let value = value.ok_or_else(|| format!("production QKD profile requires {label}"))?;
+            let path = Path::new(&value);
+            if path.is_absolute()
+                || path
+                    .components()
+                    .any(|component| matches!(component, std::path::Component::ParentDir))
+            {
+                return Err(format!(
+                    "production QKD profile {label} must be a relative path inside the profile directory"
+                ));
+            }
+            let joined = profile_dir.join(path);
+            if !joined.is_file() {
+                return Err(format!(
+                    "production QKD profile {label} is missing: {}",
+                    joined.display()
+                ));
+            }
+            Ok(joined)
+        };
+        let ca_certificate = resolve(ca_rel, "ca_cert")?;
+        let client_certificate = resolve(cert_rel, "client_cert")?;
+        let client_private_key = resolve(key_rel, "client_key")?;
+        validate_sae_credentials(
+            Some(&ca_certificate),
+            &client_certificate,
+            &client_private_key,
+            &local_sae_id,
+            true,
+        )?;
+        Ok(Self {
+            kme_base_url,
+            local_sae_id,
+            ca_certificate: Some(ca_certificate),
+            client_certificate: Some(client_certificate),
+            client_private_key: Some(client_private_key),
+            request_timeout: qkd_request_timeout(),
+            allow_insecure_http: false,
+        })
+    }
+}
+
+fn looks_like_production_profile(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim();
+        line.starts_with("production=")
+            || line.starts_with("kme_base_url=")
+            || line.starts_with("local_sae_id=")
+            || line.starts_with("ca_cert=")
+            || line.starts_with("client_cert=")
+            || line.starts_with("client_key=")
+    })
+}
+
+/// Validate a production SAE certificate/key pair and optional CA bundle.
+/// Checks owner/mode/symlink safety (unless `allow_loose_beta_perms` for a
+/// legacy simulator profile), certificate validity, CN match, key match, and
+/// basic PEM structure.
+pub fn validate_sae_credentials(
+    ca_cert: Option<&Path>,
+    cert_path: &Path,
+    key_path: &Path,
+    expected_sae_id: &str,
+    strict_key_permissions: bool,
+) -> Result<(), String> {
+    use openssl::pkey::PKey;
+    use openssl::x509::X509;
+    let cert_pem = read_secret_file(cert_path, "QKD SAE certificate")?;
+    let cert = X509::from_pem(&cert_pem)
+        .map_err(|error| format!("parse QKD SAE certificate {}: {error}", cert_path.display()))?;
+    let now = openssl::asn1::Asn1Time::days_from_now(0)
+        .map_err(|error| format!("read current time: {error}"))?;
+    if cert
+        .not_before()
+        .compare(&now)
+        .map_err(|error| format!("compare SAE certificate notBefore: {error}"))?
+        == std::cmp::Ordering::Greater
+    {
+        return Err("QKD SAE certificate is not yet valid".into());
+    }
+    if cert
+        .not_after()
+        .compare(&now)
+        .map_err(|error| format!("compare SAE certificate notAfter: {error}"))?
+        == std::cmp::Ordering::Less
+    {
+        return Err("QKD SAE certificate has expired".into());
+    }
+    let cn = cert
+        .subject_name()
+        .entries()
+        .find_map(|entry| {
+            if entry.object().nid() == openssl::nid::Nid::COMMONNAME {
+                Some(String::from_utf8_lossy(entry.data().as_slice()).to_string())
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| "QKD SAE certificate has no Common Name".to_string())?;
+    if cn != expected_sae_id {
+        return Err(format!(
+            "QKD SAE certificate CN '{cn}' does not match local SAE id '{expected_sae_id}'"
+        ));
+    }
+    if let Some(ca_path) = ca_cert {
+        let ca_pem = read_secret_file(ca_path, "QKD CA certificate")?;
+        let certs = openssl::x509::X509::stack_from_pem(&ca_pem)
+            .map_err(|error| format!("invalid QKD CA bundle {}: {error}", ca_path.display()))?;
+        if certs.is_empty() {
+            return Err(format!(
+                "QKD CA certificate {} contains no certificates",
+                ca_path.display()
+            ));
+        }
+    }
+    // Read the private key with owner/symlink/mode checks.
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let mut key_file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(key_path)
+        .map_err(|error| format!("open QKD SAE private key {}: {error}", key_path.display()))?;
+    let metadata = key_file
+        .metadata()
+        .map_err(|error| format!("stat QKD SAE private key {}: {error}", key_path.display()))?;
+    if !metadata.file_type().is_file() {
+        return Err(format!(
+            "QKD SAE private key {} is not a regular file",
+            key_path.display()
+        ));
+    }
+    let euid = unsafe { libc::geteuid() };
+    if metadata.uid() != euid && euid != 0 {
+        return Err(format!(
+            "QKD SAE private key {} is not owned by the current user",
+            key_path.display()
+        ));
+    }
+    let mode = metadata.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        if strict_key_permissions {
+            return Err(format!(
+                "QKD SAE private key {} has permissions {mode:04o}; restrict it to 0600",
+                key_path.display()
+            ));
+        }
+        crate::security_config::audit_event(
+            "insecure_key_permissions",
+            &format!(
+                "QKD SAE private key {} has permissions {mode:04o}",
+                key_path.display()
+            ),
+        );
+    }
+    let mut key_pem = Vec::new();
+    key_file
+        .by_ref()
+        .take((1024 * 1024 + 1) as u64)
+        .read_to_end(&mut key_pem)
+        .map_err(|error| format!("read QKD SAE private key {}: {error}", key_path.display()))?;
+    if key_pem.len() > 1024 * 1024 {
+        return Err("QKD SAE private key is too large".into());
+    }
+    let key = PKey::private_key_from_pem(&key_pem)
+        .map_err(|error| format!("parse QKD SAE private key {}: {error}", key_path.display()))?;
+    let cert_key = cert
+        .public_key()
+        .map_err(|error| format!("read QKD SAE certificate public key: {error}"))?;
+    if !key.public_eq(&cert_key) {
+        return Err(format!(
+            "QKD SAE private key {} does not match certificate {}",
+            key_path.display(),
+            cert_path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Install a validated production SAE profile directory for QAXON profile
+/// discovery (point `QAXON_QKD_PROFILE_DIR` or `$HOME/.config/qaxon/qkd` at it).
+pub fn provision_qkd_profile(
+    output_dir: &Path,
+    kme_url: &str,
+    local_sae_id: &str,
+    ca_cert: &Path,
+    client_cert: &Path,
+    client_key: &Path,
+) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let parsed = Url::parse(kme_url).map_err(|error| format!("invalid KME URL: {error}"))?;
+    if parsed.scheme() != "https" {
+        return Err("production QKD KME URL must use https".into());
+    }
+    validate_identifier("QKD SAE ID", local_sae_id, MAX_SAE_ID_LEN)?;
+    validate_sae_credentials(Some(ca_cert), client_cert, client_key, local_sae_id, true)?;
+    if output_dir.exists() {
+        return Err(format!(
+            "QKD profile output directory {} already exists",
+            output_dir.display()
+        ));
+    }
+    std::fs::create_dir_all(output_dir)
+        .map_err(|error| format!("create QKD profile dir {}: {error}", output_dir.display()))?;
+    std::fs::set_permissions(output_dir, std::fs::Permissions::from_mode(0o700))
+        .map_err(|error| format!("chmod QKD profile dir: {error}"))?;
+    let ca_bytes = std::fs::read(ca_cert)
+        .map_err(|error| format!("read CA certificate {}: {error}", ca_cert.display()))?;
+    let cert_bytes = std::fs::read(client_cert)
+        .map_err(|error| format!("read SAE certificate {}: {error}", client_cert.display()))?;
+    let key_bytes = std::fs::read(client_key)
+        .map_err(|error| format!("read SAE private key {}: {error}", client_key.display()))?;
+    std::fs::write(output_dir.join("ca.crt"), ca_bytes)
+        .map_err(|error| format!("write profile CA: {error}"))?;
+    std::fs::write(output_dir.join("sae.crt"), cert_bytes)
+        .map_err(|error| format!("write profile SAE cert: {error}"))?;
+    std::fs::write(output_dir.join("sae.key"), key_bytes)
+        .map_err(|error| format!("write profile SAE key: {error}"))?;
+    std::fs::set_permissions(
+        output_dir.join("sae.key"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .map_err(|error| format!("chmod profile SAE key: {error}"))?;
+    let profile = format!(
+        "production=true\nkme_base_url={kme_url}\nlocal_sae_id={local_sae_id}\nca_cert=ca.crt\nclient_cert=sae.crt\nclient_key=sae.key\n"
+    );
+    std::fs::write(output_dir.join("profile"), profile)
+        .map_err(|error| format!("write profile metadata: {error}"))?;
+    Ok(())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1661,6 +1949,141 @@ impl Drop for QkdDaemonManager {
     }
 }
 
+/// Authentication envelope for pre-session QKD discovery control datagrams.
+pub const QKD_CONTROL_MAGIC: &[u8; 8] = b"\x9aQKDCTL1";
+const QKD_CONTROL_HEADER_LEN: usize = 8 + 8 + 2;
+const QKD_CONTROL_AUTH_NONE: u8 = 0;
+const QKD_CONTROL_AUTH_TLS: u8 = 1;
+const QKD_CONTROL_AUTH_HMAC: u8 = 2;
+const MAX_QKD_CONTROL_PAYLOAD: usize = 4096;
+
+fn qkd_control_key() -> Result<Option<Vec<u8>>, String> {
+    let path = optional_path("QAXON_QKD_CONTROL_KEY_FILE");
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let bytes = crate::security_config::read_private_key_bytes(&path, "QKD control key file")?;
+    let bytes = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+    let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+    if bytes.len() < 16 {
+        return Err("QAXON_QKD_CONTROL_KEY_FILE must contain at least 16 bytes".into());
+    }
+    Ok(Some(bytes.to_vec()))
+}
+
+fn qkd_control_allow_unauthenticated() -> bool {
+    env_bool("QAXON_QKD_ALLOW_UNAUTHENTICATED_CONTROL", false)
+}
+
+/// Validate that this QKD process has authentication material for pre-session
+/// control datagrams (TLS certificate signature, shared control key, or an
+/// explicit simulator-only opt-out). Called at daemon startup.
+pub fn validate_control_auth_config() -> Result<(), String> {
+    if crate::security_config::tls_hello_auth_payload(b"qaxon-qkd-control-probe")?.is_some() {
+        return Ok(());
+    }
+    if qkd_control_key()?.is_some() || qkd_control_allow_unauthenticated() {
+        return Ok(());
+    }
+    Err(
+        "QKD pre-session control datagrams require TLS credentials, QAXON_QKD_CONTROL_KEY_FILE, or explicit QAXON_QKD_ALLOW_UNAUTHENTICATED_CONTROL=1 for simulator tests"
+            .into(),
+    )
+}
+
+/// Wrap a QKD bootstrap control payload (key announcement/ACK/error) in an
+/// authenticated envelope. Uses the configured TLS certificate signature when
+/// available, otherwise HMAC-SHA256 with `QAXON_QKD_CONTROL_KEY_FILE`.
+pub fn encode_qkd_control(sender_daemon_id: u64, payload: &[u8]) -> Result<Vec<u8>, String> {
+    if payload.is_empty() || payload.len() > MAX_QKD_CONTROL_PAYLOAD {
+        return Err("QKD control payload is empty or too large".into());
+    }
+    let mut base = Vec::with_capacity(QKD_CONTROL_HEADER_LEN + payload.len());
+    base.extend_from_slice(QKD_CONTROL_MAGIC);
+    base.extend_from_slice(&sender_daemon_id.to_le_bytes());
+    base.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+    base.extend_from_slice(payload);
+    if let Some(auth) = crate::security_config::tls_hello_auth_payload(&base)? {
+        if auth.len() > u16::MAX as usize {
+            return Err("QKD control TLS auth payload is too large".into());
+        }
+        base.push(QKD_CONTROL_AUTH_TLS);
+        base.extend_from_slice(&(auth.len() as u16).to_le_bytes());
+        base.extend_from_slice(&auth);
+        return Ok(base);
+    }
+    if let Some(key) = qkd_control_key()? {
+        let hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key);
+        let tag = ring::hmac::sign(&hmac_key, &base);
+        base.push(QKD_CONTROL_AUTH_HMAC);
+        base.extend_from_slice(tag.as_ref());
+        return Ok(base);
+    }
+    if qkd_control_allow_unauthenticated() {
+        base.push(QKD_CONTROL_AUTH_NONE);
+        return Ok(base);
+    }
+    Err(
+        "QKD control datagram has no authentication (configure TLS credentials/QAXON_QKD_CONTROL_KEY_FILE or simulator opt-out)"
+            .into(),
+    )
+}
+
+/// Verify and unwrap a QKD bootstrap control datagram. Returns the raw payload
+/// and authenticated sender daemon id (0 for legacy unsigned opt-out packets).
+pub fn decode_qkd_control(data: &[u8]) -> Result<(Vec<u8>, u64), String> {
+    if !data.starts_with(QKD_CONTROL_MAGIC) {
+        if qkd_control_allow_unauthenticated() {
+            return Ok((data.to_vec(), 0));
+        }
+        return Err("unauthenticated QKD control datagram rejected".into());
+    }
+    if data.len() < QKD_CONTROL_HEADER_LEN + 1 {
+        return Err("truncated QKD control datagram".into());
+    }
+    let sender = u64::from_le_bytes(data[8..16].try_into().unwrap());
+    let len = u16::from_le_bytes([data[16], data[17]]) as usize;
+    if len == 0 || len > MAX_QKD_CONTROL_PAYLOAD || data.len() < QKD_CONTROL_HEADER_LEN + len + 1 {
+        return Err("invalid QKD control payload length".into());
+    }
+    let base_len = QKD_CONTROL_HEADER_LEN + len;
+    let payload = data[QKD_CONTROL_HEADER_LEN..base_len].to_vec();
+    let auth_kind = data[base_len];
+    match auth_kind {
+        QKD_CONTROL_AUTH_NONE => {
+            if !qkd_control_allow_unauthenticated() {
+                return Err("unauthenticated QKD control datagram rejected".into());
+            }
+        }
+        QKD_CONTROL_AUTH_TLS => {
+            if data.len() < base_len + 3 {
+                return Err("truncated QKD control TLS auth".into());
+            }
+            let auth_len = u16::from_le_bytes([data[base_len + 1], data[base_len + 2]]) as usize;
+            if auth_len == 0 || data.len() != base_len + 3 + auth_len {
+                return Err("invalid QKD control TLS auth length".into());
+            }
+            crate::security_config::verify_tls_signed_payload(
+                &data[..base_len],
+                &data[base_len + 3..],
+                sender,
+            )?;
+        }
+        QKD_CONTROL_AUTH_HMAC => {
+            if data.len() != base_len + 1 + 32 {
+                return Err("invalid QKD control HMAC length".into());
+            }
+            let key = qkd_control_key()?
+                .ok_or_else(|| "no QKD control HMAC key configured".to_string())?;
+            let hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key);
+            ring::hmac::verify(&hmac_key, &data[..base_len], &data[base_len + 1..])
+                .map_err(|_| "invalid QKD control HMAC".to_string())?;
+        }
+        _ => return Err("unknown QKD control authentication kind".into()),
+    }
+    Ok((payload, sender))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QkdKeyAnnouncement {
     pub daemon_id: u64,
@@ -1761,6 +2184,113 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn provision_qkd_profile_validates_sae_identity_and_key_permissions() {
+        use openssl::asn1::Asn1Time;
+        use openssl::bn::BigNum;
+        use openssl::ec::{EcGroup, EcKey};
+        use openssl::hash::MessageDigest;
+        use openssl::nid::Nid;
+        use openssl::pkey::PKey;
+        use openssl::x509::extension::{BasicConstraints, KeyUsage};
+        use openssl::x509::{X509Builder, X509NameBuilder};
+        use std::os::unix::fs::PermissionsExt;
+        let make_cert =
+            |cn: &str, ca: Option<(&PKey<openssl::pkey::Private>, &openssl::x509::X509)>| {
+                let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+                let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+                let mut name = X509NameBuilder::new().unwrap();
+                name.append_entry_by_text("CN", cn).unwrap();
+                let name = name.build();
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64;
+                let mut builder = X509Builder::new().unwrap();
+                builder.set_version(2).unwrap();
+                let serial = BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap();
+                builder.set_serial_number(&serial).unwrap();
+                builder.set_subject_name(&name).unwrap();
+                builder.set_pubkey(&key).unwrap();
+                if let Some((ca_key, ca_cert)) = ca {
+                    builder.set_issuer_name(ca_cert.subject_name()).unwrap();
+                    builder.sign(ca_key, MessageDigest::sha256()).unwrap();
+                } else {
+                    builder.set_issuer_name(&name).unwrap();
+                    let bc = BasicConstraints::new().critical().ca().build().unwrap();
+                    builder.append_extension(bc).unwrap();
+                    let ku = KeyUsage::new().critical().key_cert_sign().build().unwrap();
+                    builder.append_extension(ku).unwrap();
+                    builder.sign(&key, MessageDigest::sha256()).unwrap();
+                }
+                builder
+                    .set_not_before(&Asn1Time::from_unix(now - 3600).unwrap())
+                    .unwrap();
+                builder
+                    .set_not_after(&Asn1Time::from_unix(now + 3600).unwrap())
+                    .unwrap();
+                (key, builder.build())
+            };
+        let (ca_key, ca_cert) = make_cert("QKD Test CA", None);
+        let (sae_key, sae_cert) = make_cert("sae-prod-1", Some((&ca_key, &ca_cert)));
+        let root = std::env::temp_dir().join(format!("qaxon_qkd_provision_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let ca_path = root.join("ca.pem");
+        let cert_path = root.join("sae.pem");
+        let key_path = root.join("sae.key");
+        std::fs::write(&ca_path, ca_cert.to_pem().unwrap()).unwrap();
+        std::fs::write(&cert_path, sae_cert.to_pem().unwrap()).unwrap();
+        std::fs::write(&key_path, sae_key.private_key_to_pem_pkcs8().unwrap()).unwrap();
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            validate_sae_credentials(Some(&ca_path), &cert_path, &key_path, "sae-prod-1", true)
+                .is_err(),
+            "production SAE provisioning must reject loose private key permissions"
+        );
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            validate_sae_credentials(Some(&ca_path), &cert_path, &key_path, "sae-other", true)
+                .is_err()
+        );
+        let output = root.join("profile_out");
+        provision_qkd_profile(
+            &output,
+            "https://kme.example/api/v1/keys",
+            "sae-prod-1",
+            &ca_path,
+            &cert_path,
+            &key_path,
+        )
+        .unwrap();
+        let config = QkdConfig::from_beta_profile_dir(&output).unwrap();
+        assert_eq!(config.local_sae_id, "sae-prod-1");
+        assert_eq!(
+            config.kme_base_url.as_str(),
+            "https://kme.example/api/v1/keys"
+        );
+        assert_eq!(
+            std::fs::metadata(output.join("sae.key"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        // A second provision into the same directory must fail rather than
+        // silently overwrite credentials.
+        assert!(provision_qkd_profile(
+            &output,
+            "https://kme.example/api/v1/keys",
+            "sae-prod-1",
+            &ca_path,
+            &cert_path,
+            &key_path
+        )
+        .is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn beta_profile_accepts_two_fixed_roles() {

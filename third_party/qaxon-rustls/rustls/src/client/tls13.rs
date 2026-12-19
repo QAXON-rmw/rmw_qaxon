@@ -154,24 +154,13 @@ pub(super) fn handle_server_hello(
         }
     };
 
-    let shared_secret = if using_external_psk {
-        if server_hello.preshared_key != Some(0) || server_hello.key_share.is_some() {
-            return Err(cx.common.send_fatal_alert(
-                AlertDescription::IllegalParameter,
-                PeerMisbehaved::SelectedUnofferedPsk,
-            ));
-        }
-        SharedSecret::from(&[][..])
-    } else {
-        let their_key_share = server_hello
-            .key_share
-            .as_ref()
-            .ok_or_else(|| {
-                cx.common.send_fatal_alert(
-                    AlertDescription::MissingExtension,
-                    PeerMisbehaved::MissingKeyShare,
-                )
-            })?;
+    if using_external_psk && server_hello.preshared_key != Some(0) {
+        return Err(cx.common.send_fatal_alert(
+            AlertDescription::IllegalParameter,
+            PeerMisbehaved::SelectedUnofferedPsk,
+        ));
+    }
+    let shared_secret = if let Some(their_key_share) = server_hello.key_share.as_ref() {
         let our_key_share = KeyExchangeChoice::new(
             &config,
             cx,
@@ -196,6 +185,14 @@ pub(super) fn handle_server_hello(
             .store
             .set_kx_hint(server_name.clone(), their_key_share.group);
         secret
+    } else if using_external_psk && config.provider.kx_groups.is_empty() {
+        // Legacy psk_ke is only accepted when the provider has no groups.
+        SharedSecret::from(&[][..])
+    } else {
+        return Err(cx.common.send_fatal_alert(
+            AlertDescription::MissingExtension,
+            PeerMisbehaved::MissingKeyShare,
+        ));
     };
 
     let mut key_schedule = key_schedule_pre_handshake.into_handshake(shared_secret);

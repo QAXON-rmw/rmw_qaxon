@@ -2,12 +2,13 @@
 
 ## Purpose
 
-QKD mode replaces the classic X25519+ML-KEM-768 TLS key exchange. A daemon-pair
-key from the KME authenticates the TLS 1.3 QUIC bootstrap. `session` uses that
-exchange only and lets QUIC derive its traffic keys. `messages10` additionally
-seals every remote ROS message in an AEAD envelope and rotates its KME key after
-10 outgoing messages. QKD bytes are never sent on the wire and are not used as
-a one-time pad.
+QKD mode replaces the classic certificate-authenticated key exchange with a
+daemon-pair key from the KME used as a TLS 1.3 external PSK, combined with an
+ephemeral hybrid X25519+ML-KEM-768 key share (`psk_dhe_ke`) for forward
+secrecy. `session` uses that exchange only and lets QUIC derive its traffic
+keys. `messages10` additionally seals every remote ROS message in an AEAD
+envelope and rotates its KME key after 10 outgoing messages. QKD bytes are
+never sent on the wire and are not used as a one-time pad.
 
 In the default gateway mode (`QAXON_GATEWAY=1`), the daemon establishes the
 bootstrap key and `qaxon_broker` applies the `messages10` envelope for cross-host
@@ -50,6 +51,15 @@ export QAXON_SECURITY_MODE=qkd
 export QAXON_QKD_KEY_MODE=messages10
 ```
 
+The bundled beta profile is a simulator fixture, not production identity.
+Pre-session key-announcement/ACK/error UDP control datagrams require
+authentication: configure the same shared `QAXON_QKD_CONTROL_KEY_FILE` (mode
+`0600`, at least 16 bytes) on both daemons, or TLS credentials so QAXON signs
+control datagrams with its certificate (and optional ML-DSA composite key).
+For the bundled simulator demo only, `QAXON_QKD_ALLOW_UNAUTHENTICATED_CONTROL=1`
+is an explicit opt-out; `QAXON_QKD_REQUIRE_PRODUCTION=1` rejects the bundled
+profile entirely.
+
 Or select the standard mode with:
 
 ```bash
@@ -80,6 +90,10 @@ configured QuKayDee beta account.
 These bundled simulator credentials prioritize rapid beta deployment over
 identity secrecy. They must be replaced for production or for any evaluation
 whose authentication claim assumes an SAE private key known only to one host.
+Use `qaxon_qkd_provision --output-dir DIR --kme-url URL --sae-id ID --ca-cert
+CA.pem --client-cert SAE.crt --client-key SAE.key` to create a validated
+production profile directory with `0600` private key and a `production=true`
+profile descriptor.
 
 ## Custom or production deployment
 
@@ -128,18 +142,24 @@ network is not flat.
 5. The peer acknowledges the public identifier. Announcements and ACKs are
    retried through discovery heartbeats.
 6. Each side derives a TLS-specific PSK with HKDF-SHA256.
-7. QUIC starts a TLS 1.3 external-PSK handshake without any EC or ML-KEM key
-   share.
-8. The TLS binder proves that both peers hold the same KME key. QUIC derives
-   unique handshake and 1-RTT traffic keys for each connection.
+7. QUIC starts a TLS 1.3 external-PSK `psk_dhe_ke` handshake carrying an
+   ephemeral hybrid X25519+ML-KEM-768 key share; the server requires a matching
+   key share and cannot fall back to certificate-only or classical-PSK-only.
+8. The TLS binder proves that both peers hold the same KME key while the
+   ephemeral share adds forward secrecy. QUIC derives unique handshake and
+   1-RTT traffic keys for each connection.
 9. In `messages10`, the sender requests a KME key, uses it for 10 outgoing
    message envelopes with independent nonces, and then rotates it. The receiver
    retrieves each new key with `dec_keys` before AEAD verification. In
    `session`, this application-envelope step is omitted.
 
 The public UDP control exchange is bootstrap metadata, not a secret transport.
-Spoofing it cannot produce a valid TLS binder, although it can cause denial of
-service. KME HTTPS uses mutual TLS and remains a separate trust boundary.
+By default its datagrams carry an authenticated envelope (TLS certificate
+signature, optional composite ML-DSA-65 trailer, or HMAC-SHA256 using
+`QAXON_QKD_CONTROL_KEY_FILE`); unsigned/tampered control datagrams are rejected
+and audited. Spoofing cannot produce a valid TLS binder even with the simulator
+opt-out, although it can cause denial of service. KME HTTPS uses mutual TLS and
+remains a separate trust boundary.
 
 ## Failure behavior
 
@@ -150,18 +170,22 @@ QKD mode stops remote setup when:
 - the peer does not advertise QKD mode;
 - the peer cannot retrieve the announced `key_ID`;
 - the TLS external-PSK identity is unknown;
-- binder verification fails.
+- binder verification or the `psk_dhe_ke` key share fails;
+- pre-session control authentication is missing or invalid.
 
-There is no fallback to classic ML-KEM, a file PSK, or plaintext. If a required
+There is no fallback to certificate-only TLS, classical-PSK-only, a file PSK,
+or plaintext. If a required
 message key cannot be obtained or verified, that message is rejected. The KME
 is therefore intentionally on the remote publish/service path. A new
 daemon-pair session still requires the bootstrap KME exchange.
 
-Because this is TLS 1.3 PSK-only (`psk_ke`), QKD mode does not add an
-independent ephemeral Diffie-Hellman secret. The daemon-pair key must be erased
-at session end: disclosure of that key can compromise recorded traffic from the
-same session. Classic mode instead derives its session through ephemeral
-X25519+ML-KEM-768.
+QKD mode uses TLS 1.3 `psk_dhe_ke`, so recorded traffic is not compromised by
+disclosure of the daemon-pair KME key alone; the ephemeral hybrid
+X25519+ML-KEM-768 secret contributes independent forward secrecy. The KME, SAE
+credentials, and pre-session control authentication remain trust boundaries;
+the daemon-pair key should still be erased at session end. Classic mode uses
+hybrid X25519+ML-KEM-768 with classical certificate authentication and can
+layer optional composite ML-DSA-65 signatures over QAXON control datagrams.
 
 ## Local test KME
 

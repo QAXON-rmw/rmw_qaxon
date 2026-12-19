@@ -9,11 +9,16 @@ out of this repository.
 - Rust formatting, strict Clippy, and rustdoc pass with the pinned lockfile.
 - The Rust unit and deterministic integration suites pass. The CI integration
   set covers SHM, SHM payload/metadata encryption and per-enclave key discovery,
-  encryption opt-out/key hardening, audit logging, mTLS and pinned QUIC/TCP
-  handshakes (positive and negative), CRL/OCSP and online CRL/OCSP enforcement,
-  runtime TLS reload with active-link teardown, authenticated discovery HELLOs
-  with OCSP enforcement, keystore permission hot reload/fail-closed updates, daemon discovery, daemon-restart registration recovery, session
-  APIs, external-PSK QKD, QUIC transport, stall recovery, and the broker
+  encryption opt-out/key hardening, encrypted-vs-plain key-seed equivalence,
+  hash/HMAC-chained local and remote audit anchoring, mTLS and pinned QUIC/TCP
+  handshakes (positive and negative), CRL/delta-CRL/OCSP, online revocation,
+  hosted OCSP responder, signed push revocation, runtime TLS/keystore inotify
+  reload and periodic reauthentication teardown, composite ML-DSA-65 control
+  signatures, external HSM signer handshakes/self-tests, PKI enrollment/renewal,
+  authenticated discovery HELLOs with OCSP enforcement, SROS2 partition/data-tag/
+  governance protection-kind enforcement, authenticated QKD control datagrams,
+  daemon discovery, daemon-restart registration recovery, session APIs,
+  external-PSK `psk_dhe_ke` QKD, QUIC transport, stall recovery, and the broker
   link/bridge/gateway/integration/lifecycle/registry paths.
 - One timing-sensitive cross-session test remains explicitly ignored unless an
   isolated live daemon is provided.
@@ -37,8 +42,10 @@ out of this repository.
   created. `.github/scripts/two_host_security_test.sh` adds a privileged
   two-host mTLS/CRL/stapled-OCSP broker relay and unsigned-HELLO rejection pass;
   Jazzy CI runs both in a privileged container.
-- The QKD QUIC integration test exercises the external-PSK handshake and
-  rejects missing or mismatched key material.
+- The QKD QUIC integration test exercises the external-PSK `psk_dhe_ke`
+  handshake, rejects missing or mismatched key material, and the QKD/security
+  tests cover production profile validation/provisioning and authenticated
+  pre-session control datagrams.
 - The broker link suite includes a real 1 MiB striped-QUIC reassembly test,
   and the `rcl_loaned` cell asserts 500/500 valid typed publisher loans on every
   QAXON transport. Subscription take-loans are implemented but not exercised by

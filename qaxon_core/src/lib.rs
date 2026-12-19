@@ -16,6 +16,12 @@ pub mod filter;
 pub mod graph_cache;
 /// Local shared-memory pub/sub transport.
 pub mod local;
+/// Private-PKI OCSP responder hosting.
+pub mod ocsp_responder;
+/// Private-PKI certificate enrollment and renewal.
+pub mod pki;
+/// Post-quantum ML-DSA-65 composite control-message signatures.
+pub mod pq;
 /// ETSI GS QKD 014 clients, bootstrap session store, and message-key rotation.
 pub mod qkd;
 /// QoS profiles, policies, and compatibility checking.

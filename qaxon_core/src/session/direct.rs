@@ -264,6 +264,18 @@ fn tls_source_fingerprint() -> Result<Option<[u8; 32]>, String> {
     crate::security_config::tls_source_fingerprint(None)
 }
 
+fn direct_tls_reauth_due(last: &Mutex<Option<Instant>>) -> bool {
+    let Some(interval) = crate::security_config::tls_reauth_interval() else {
+        return false;
+    };
+    let mut last = last.lock().unwrap();
+    let due = last.is_none_or(|time| time.elapsed() >= interval);
+    if due {
+        *last = Some(Instant::now());
+    }
+    due
+}
+
 type PublisherCache = Mutex<HashMap<TopicHash, (u64, bool)>>;
 
 /// One remote subscriber session that can receive a topic directly.
@@ -273,6 +285,8 @@ pub(crate) struct DirectPeer {
     pub host: u64,
     /// Remote session node id; also the connection key.
     pub node_id: u64,
+    /// Authenticated discovery enclave path for this node (empty/unknown = "/").
+    pub enclave: String,
     pub addrs: Vec<[u8; 4]>,
     pub port: u16,
 }
@@ -361,6 +375,7 @@ pub struct DirectBulk {
     tls_client: Mutex<Option<Arc<rustls::ClientConfig>>>,
     tls_fingerprint: Mutex<Option<Option<[u8; 32]>>>,
     tls_disabled: AtomicBool,
+    last_tls_reauth: Mutex<Option<Instant>>,
     connections: Mutex<HashMap<u64, Box<dyn DirectStream>>>,
     debug: bool,
 }
@@ -406,6 +421,7 @@ impl DirectBulk {
             tls_client: Mutex::new(tls_client),
             tls_fingerprint: Mutex::new(initial_fingerprint),
             tls_disabled: AtomicBool::new(false),
+            last_tls_reauth: Mutex::new(Some(Instant::now())),
             connections: Mutex::new(HashMap::new()),
             debug: std::env::var("QAXON_TCP_DEBUG").ok().as_deref() == Some("1"),
         })
@@ -414,6 +430,9 @@ impl DirectBulk {
     fn refresh_tls(&self) -> Result<(), String> {
         if self.transport != BrokerTransport::TcpTls {
             return Ok(());
+        }
+        if direct_tls_reauth_due(&self.last_tls_reauth) {
+            self.connections.lock().unwrap().clear();
         }
         let current = tls_source_fingerprint()?;
         let mut state = self.tls_fingerprint.lock().unwrap();
@@ -617,6 +636,7 @@ pub(crate) struct TcpDirectSessionSender {
     tls_client: Mutex<Option<Arc<rustls::ClientConfig>>>,
     tls_fingerprint: Mutex<Option<Option<[u8; 32]>>>,
     tls_disabled: AtomicBool,
+    last_tls_reauth: Mutex<Option<Instant>>,
     connections: Mutex<HashMap<u64, Box<dyn DirectStream>>>,
 }
 
@@ -646,6 +666,7 @@ impl TcpDirectSessionSender {
             tls_client: Mutex::new(config.tls_client()?),
             tls_fingerprint: Mutex::new(initial_fingerprint),
             tls_disabled: AtomicBool::new(false),
+            last_tls_reauth: Mutex::new(Some(Instant::now())),
             connections: Mutex::new(HashMap::new()),
         })
     }
@@ -653,6 +674,9 @@ impl TcpDirectSessionSender {
     fn refresh_tls(&self) -> Result<(), String> {
         if self.config.transport != BrokerTransport::TcpTls {
             return Ok(());
+        }
+        if direct_tls_reauth_due(&self.last_tls_reauth) {
+            self.connections.lock().unwrap().clear();
         }
         let current = tls_source_fingerprint()?;
         let mut state = self.tls_fingerprint.lock().unwrap();
@@ -833,9 +857,10 @@ impl TcpDirectSessionSender {
             {
                 return Err(format!("direct session {} profile mismatch", peer.node_id));
             }
-            crate::security_config::verify_peer_certificate_der(
+            crate::security_config::verify_direct_peer_certificate_der(
                 stream.peer_leaf().as_deref(),
                 peer.host,
+                Some(&peer.enclave),
                 "direct session server identity",
             )?;
             return Ok(stream);
@@ -859,6 +884,7 @@ pub(crate) struct QuicDirectSessionSender {
     client_config: Mutex<quinn::ClientConfig>,
     tls_fingerprint: Mutex<Option<Option<[u8; 32]>>>,
     tls_disabled: AtomicBool,
+    last_tls_reauth: Mutex<Option<Instant>>,
     connections: Mutex<HashMap<u64, quinn::Connection>>,
     streams: Mutex<HashMap<u64, quinn::SendStream>>,
     connect_lock: Mutex<()>,
@@ -908,6 +934,7 @@ impl QuicDirectSessionSender {
             client_config: Mutex::new(client_config),
             tls_fingerprint: Mutex::new(initial_fingerprint),
             tls_disabled: AtomicBool::new(false),
+            last_tls_reauth: Mutex::new(Some(Instant::now())),
             connections: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
             connect_lock: Mutex::new(()),
@@ -916,6 +943,13 @@ impl QuicDirectSessionSender {
     }
 
     fn refresh_tls(&self) -> Result<(), String> {
+        if direct_tls_reauth_due(&self.last_tls_reauth) {
+            self.streams.lock().unwrap().clear();
+            let connections = std::mem::take(&mut *self.connections.lock().unwrap());
+            for (_, connection) in connections {
+                connection.close(0u32.into(), b"TLS periodic reauthentication");
+            }
+        }
         let current = tls_source_fingerprint()?;
         let mut state = self.tls_fingerprint.lock().unwrap();
         if *state == Some(current) {
@@ -1150,62 +1184,69 @@ impl QuicDirectSessionSender {
         }
         let mut last = "no session address".to_string();
         for addr in addrs {
-            let result = runtime.block_on(async {
-                let connecting = self
-                    .endpoint
-                    .connect_with(
-                        client_config.clone(),
-                        addr,
-                        &crate::security_config::tls_server_name(),
-                    )
-                    .map_err(|error| format!("connect {addr}: {error}"))?;
-                let connection = tokio::time::timeout(CONNECT_TIMEOUT, connecting)
-                    .await
-                    .map_err(|_| format!("connect {addr}: timed out"))?
-                    .map_err(|error| format!("connect {addr}: {error}"))?;
-                let handshake = async {
-                    let (mut send, mut recv) = connection
-                        .open_bi()
+            let result =
+                runtime.block_on(async {
+                    let connecting = self
+                        .endpoint
+                        .connect_with(
+                            client_config.clone(),
+                            addr,
+                            &crate::security_config::tls_server_name(),
+                        )
+                        .map_err(|error| format!("connect {addr}: {error}"))?;
+                    let connection = tokio::time::timeout(CONNECT_TIMEOUT, connecting)
                         .await
-                        .map_err(|error| format!("session direct handshake: {error}"))?;
-                    write_hello_async(&mut send, &hello).await?;
-                    send.finish()
-                        .map_err(|error| format!("session direct handshake: {error}"))?;
-                    let remote = read_hello_async(&mut recv).await?;
-                    if remote.gateway_version != GATEWAY_VERSION
-                        || remote.daemon_id != peer.node_id
-                        || remote.transport != self.config.transport
-                        || remote.security_mode != self.config.security_mode
-                        || remote.cipher != self.config.cipher
-                        || !remote.domains.contains(&self.domain_id)
-                    {
-                        return Err(format!("direct session {} profile mismatch", peer.node_id));
-                    }
-                    Ok(())
-                };
-                match tokio::time::timeout(CONNECT_TIMEOUT, handshake).await {
-                    Ok(Ok(())) => {
-                        if let Err(error) = crate::security_config::verify_quic_peer_identity(
-                            &connection,
-                            peer.host,
-                            "direct session server identity",
-                        ) {
-                            connection.close(0u32.into(), b"peer identity mismatch");
+                        .map_err(|_| format!("connect {addr}: timed out"))?
+                        .map_err(|error| format!("connect {addr}: {error}"))?;
+                    let handshake = async {
+                        let (mut send, mut recv) = connection
+                            .open_bi()
+                            .await
+                            .map_err(|error| format!("session direct handshake: {error}"))?;
+                        write_hello_async(&mut send, &hello).await?;
+                        send.finish()
+                            .map_err(|error| format!("session direct handshake: {error}"))?;
+                        let remote = read_hello_async(&mut recv).await?;
+                        if remote.gateway_version != GATEWAY_VERSION
+                            || remote.daemon_id != peer.node_id
+                            || remote.transport != self.config.transport
+                            || remote.security_mode != self.config.security_mode
+                            || remote.cipher != self.config.cipher
+                            || !remote.domains.contains(&self.domain_id)
+                        {
+                            return Err(format!(
+                                "direct session {} profile mismatch",
+                                peer.node_id
+                            ));
+                        }
+                        Ok(())
+                    };
+                    match tokio::time::timeout(CONNECT_TIMEOUT, handshake).await {
+                        Ok(Ok(())) => {
+                            if let Err(error) =
+                                crate::security_config::verify_direct_quic_peer_identity(
+                                    &connection,
+                                    peer.host,
+                                    Some(&peer.enclave),
+                                    "direct session server identity",
+                                )
+                            {
+                                connection.close(0u32.into(), b"peer identity mismatch");
+                                Err(error)
+                            } else {
+                                Ok(connection)
+                            }
+                        }
+                        Ok(Err(error)) => {
+                            connection.close(0u32.into(), b"handshake rejected");
                             Err(error)
-                        } else {
-                            Ok(connection)
+                        }
+                        Err(_) => {
+                            connection.close(0u32.into(), b"handshake timeout");
+                            Err(format!("session direct handshake to {addr} timed out"))
                         }
                     }
-                    Ok(Err(error)) => {
-                        connection.close(0u32.into(), b"handshake rejected");
-                        Err(error)
-                    }
-                    Err(_) => {
-                        connection.close(0u32.into(), b"handshake timeout");
-                        Err(format!("session direct handshake to {addr} timed out"))
-                    }
-                }
-            });
+                });
             match result {
                 Ok(connection) => return Ok(connection),
                 Err(error) => last = error,
@@ -1570,9 +1611,24 @@ async fn quic_direct_accept_loop(
         Arc::new(Mutex::new(HashMap::new()));
     let mut tls_fingerprint = Some(tls_source_fingerprint().unwrap_or(None));
     let mut last_tls_check = Instant::now();
+    let mut last_tls_reauth = Instant::now();
+    let mut last_tls_generation = crate::security_config::tls_file_change_generation();
     while !stop.load(Ordering::Acquire) {
-        if last_tls_check.elapsed() >= Duration::from_secs(1) {
+        let tls_generation = crate::security_config::tls_file_change_generation();
+        if last_tls_check.elapsed() >= Duration::from_secs(1)
+            || tls_generation != last_tls_generation
+        {
+            last_tls_generation = tls_generation;
             last_tls_check = Instant::now();
+            if crate::security_config::tls_reauth_interval()
+                .is_some_and(|interval| last_tls_reauth.elapsed() >= interval)
+            {
+                last_tls_reauth = Instant::now();
+                close_direct_quic_connections(
+                    &active_connections,
+                    b"TLS periodic reauthentication",
+                );
+            }
             match crate::security_config::reload_quic_server_tls(&endpoint, &mut tls_fingerprint) {
                 Ok(false) => {}
                 Ok(true) => {
@@ -1649,7 +1705,7 @@ async fn handle_quic_direct_connection(
             return Err("direct session profile mismatch".to_string());
         }
         if crate::security_config::tls_configured() {
-            let expected_host = shm.as_deref().and_then(|shm| {
+            let expected = shm.as_deref().and_then(|shm| {
                 shm.node_table()
                     .iter()
                     .find(|entry| {
@@ -1658,13 +1714,24 @@ async fn handle_quic_direct_connection(
                             && entry.domain_id == domain_id
                             && entry.daemon_origin != 0
                     })
-                    .map(|entry| entry.daemon_origin)
+                    .map(|entry| {
+                        let end = entry
+                            .node_enclave
+                            .iter()
+                            .position(|byte| *byte == 0)
+                            .unwrap_or(entry.node_enclave.len());
+                        let enclave = std::str::from_utf8(&entry.node_enclave[..end])
+                            .unwrap_or("/")
+                            .to_string();
+                        (entry.daemon_origin, enclave)
+                    })
             });
-            let expected_host = expected_host
+            let (expected_host, expected_enclave) = expected
                 .ok_or_else(|| "direct session peer host identity is unknown".to_string())?;
-            crate::security_config::verify_quic_peer_identity(
+            crate::security_config::verify_direct_quic_peer_identity(
                 &connection,
                 expected_host,
+                Some(&expected_enclave),
                 "direct session client identity",
             )?;
         }
@@ -1927,11 +1994,24 @@ fn direct_accept_loop(
     publisher_cache: Option<Arc<PublisherCache>>,
 ) {
     let mut last_tls_check = Instant::now();
+    let mut last_tls_reauth = Instant::now();
+    let mut last_tls_generation = crate::security_config::tls_file_change_generation();
     while !stop.load(Ordering::Acquire) {
+        let tls_generation = crate::security_config::tls_file_change_generation();
         if config.transport == BrokerTransport::TcpTls
-            && last_tls_check.elapsed() >= Duration::from_secs(1)
+            && (last_tls_check.elapsed() >= Duration::from_secs(1)
+                || tls_generation != last_tls_generation)
         {
+            last_tls_generation = tls_generation;
             last_tls_check = Instant::now();
+            if crate::security_config::tls_reauth_interval()
+                .is_some_and(|interval| last_tls_reauth.elapsed() >= interval)
+            {
+                last_tls_reauth = Instant::now();
+                for (_, socket) in sockets.lock().unwrap().drain() {
+                    let _ = socket.shutdown(std::net::Shutdown::Both);
+                }
+            }
             let current = tls_source_fingerprint().unwrap_or(None);
             if tls_fingerprint != Some(current) {
                 let previous = tls_fingerprint;
@@ -2082,7 +2162,7 @@ fn handle_direct_connection(
         return;
     }
     if crate::security_config::tls_configured() {
-        let expected_host = shm.as_deref().and_then(|shm| {
+        let expected = shm.as_deref().and_then(|shm| {
             shm.node_table()
                 .iter()
                 .find(|entry| {
@@ -2091,14 +2171,25 @@ fn handle_direct_connection(
                         && entry.domain_id == domain_id
                         && entry.daemon_origin != 0
                 })
-                .map(|entry| entry.daemon_origin)
+                .map(|entry| {
+                    let end = entry
+                        .node_enclave
+                        .iter()
+                        .position(|byte| *byte == 0)
+                        .unwrap_or(entry.node_enclave.len());
+                    let enclave = std::str::from_utf8(&entry.node_enclave[..end])
+                        .unwrap_or("/")
+                        .to_string();
+                    (entry.daemon_origin, enclave)
+                })
         });
-        let Some(expected_host) = expected_host else {
+        let Some((expected_host, expected_enclave)) = expected else {
             return;
         };
-        if crate::security_config::verify_peer_certificate_der(
+        if crate::security_config::verify_direct_peer_certificate_der(
             stream.peer_leaf().as_deref(),
             expected_host,
+            Some(&expected_enclave),
             "direct session client identity",
         )
         .is_err()
@@ -2561,6 +2652,7 @@ mod tests {
             tls_client: Mutex::new(None),
             tls_fingerprint: Mutex::new(None),
             tls_disabled: AtomicBool::new(false),
+            last_tls_reauth: Mutex::new(None),
             connections: Mutex::new(connections),
             debug: false,
         };
@@ -2587,6 +2679,7 @@ mod tests {
         DirectPeer {
             host,
             node_id,
+            enclave: "/".into(),
             addrs: vec![[127, 0, 0, 1]],
             port: 4000,
         }
@@ -2608,6 +2701,7 @@ mod tests {
         let peer = DirectPeer {
             host: 42,
             node_id: 7,
+            enclave: "/".into(),
             addrs: vec![[127, 0, 0, 1]],
             port: listener.port(),
         };
@@ -2690,6 +2784,7 @@ mod tests {
         let peer = DirectPeer {
             host: 42,
             node_id: 7,
+            enclave: "/".into(),
             addrs: vec![[127, 0, 0, 1]],
             port: listener.port(),
         };
@@ -2846,6 +2941,7 @@ mod tests {
         let peer = DirectPeer {
             host: 42,
             node_id: 7,
+            enclave: "/".into(),
             addrs: vec![[127, 0, 0, 1]],
             port: listener.port(),
         };
@@ -2901,6 +2997,7 @@ mod tests {
         let peer = |host: u64, node_id: u64| DirectPeer {
             host,
             node_id,
+            enclave: "/".into(),
             addrs: vec![[127, 0, 0, 1]],
             port: 4000,
         };

@@ -13,9 +13,10 @@ pub(crate) mod c_bridge_service;
 use once_cell::sync::Lazy;
 use ring::rand::{SecureRandom, SystemRandom};
 
+use crate::security_config::partitioned_fxhash;
 use crate::session::{GraphEventFd, Session};
 use crate::types::{
-    fxhash, make_gid, Durability, HistoryKind, Liveliness, QosProfile, Reliability,
+    make_gid, Durability, HistoryKind, Liveliness, QosProfile, Reliability,
     DEFAULT_MAX_MESSAGE_SIZE,
 };
 #[cfg(test)]
@@ -546,7 +547,7 @@ fn create_publisher_with_optional_gid(
     let Ok(typ) = (unsafe { CStr::from_ptr(topic_type) }).to_str() else {
         return -1;
     };
-    let hash = fxhash(name);
+    let hash = partitioned_fxhash(name);
     let deadline = duration_from_rmw_parts(deadline_s, deadline_ns);
     let lifespan = duration_from_rmw_parts(lifespan_s, lifespan_ns);
     let liveliness = liveliness_from_ffi(liveliness);
@@ -635,7 +636,7 @@ pub extern "C" fn qaxon_session_publish(
     let Ok(name) = (unsafe { CStr::from_ptr(topic_name) }).to_str() else {
         return -1;
     };
-    let hash = fxhash(name);
+    let hash = partitioned_fxhash(name);
     let data_slice = unsafe { std::slice::from_raw_parts(data, len as usize) };
     match with_session(session_id, |s| {
         let gid = make_gid("pub", s.node_id, hash);
@@ -662,7 +663,7 @@ pub extern "C" fn qaxon_session_publish_with_gid(
     let Ok(name) = (unsafe { CStr::from_ptr(topic_name) }).to_str() else {
         return -1;
     };
-    let hash = fxhash(name);
+    let hash = partitioned_fxhash(name);
     let mut gid = [0u8; 16];
     unsafe {
         std::ptr::copy_nonoverlapping(publisher_gid, gid.as_mut_ptr(), 16);
@@ -702,7 +703,7 @@ pub extern "C" fn qaxon_session_publish_direct(
     let Ok(name) = (unsafe { CStr::from_ptr(topic_name) }).to_str() else {
         return -1;
     };
-    let hash = fxhash(name);
+    let hash = partitioned_fxhash(name);
     let mut gid = [0u8; 16];
     if !publisher_gid.is_null() {
         unsafe {
@@ -749,7 +750,7 @@ pub extern "C" fn qaxon_session_publisher_gid_for_seq(
     let Ok(name) = (unsafe { CStr::from_ptr(topic_name) }).to_str() else {
         return -1;
     };
-    let hash = fxhash(name);
+    let hash = partitioned_fxhash(name);
     let gid = with_session(session_id, |s| s.publisher_gid_for_seq(hash, seq));
     match gid {
         Ok(gid_bytes) => {
@@ -777,7 +778,7 @@ pub extern "C" fn qaxon_session_message_metadata(
     let Ok(name) = (unsafe { CStr::from_ptr(topic_name) }).to_str() else {
         return -1;
     };
-    let hash = fxhash(name);
+    let hash = partitioned_fxhash(name);
     match with_session(session_id, |s| s.message_metadata_for_seq(hash, seq)) {
         Ok((timestamp, gid)) => {
             unsafe {
@@ -807,7 +808,7 @@ pub extern "C" fn qaxon_session_publish_timestamp(
     let Ok(name) = (unsafe { CStr::from_ptr(topic_name) }).to_str() else {
         return -1;
     };
-    let hash = fxhash(name);
+    let hash = partitioned_fxhash(name);
     match with_session(session_id, |s| s.publish_timestamp_for_seq(hash, seq)) {
         Ok(Some(ts)) => {
             unsafe {
@@ -924,7 +925,7 @@ fn create_subscription_ffi(
     let Ok(typ) = (unsafe { CStr::from_ptr(topic_type) }).to_str() else {
         return -1;
     };
-    let hash = fxhash(name);
+    let hash = partitioned_fxhash(name);
     let deadline = duration_from_rmw_parts(deadline_s, deadline_ns);
     let lifespan = duration_from_rmw_parts(lifespan_s, lifespan_ns);
     let liveliness = liveliness_from_ffi(liveliness);
@@ -1027,7 +1028,7 @@ pub extern "C" fn qaxon_session_destroy_publisher(
     let Ok(name) = (unsafe { CStr::from_ptr(topic_name) }).to_str() else {
         return -1;
     };
-    let hash = fxhash(name);
+    let hash = partitioned_fxhash(name);
     with_session(session_id, |s| s.destroy_publisher(hash)).map_or(-1, |_| 0)
 }
 #[no_mangle]
@@ -1041,7 +1042,7 @@ pub extern "C" fn qaxon_session_destroy_subscription(
     let Ok(name) = (unsafe { CStr::from_ptr(topic_name) }).to_str() else {
         return -1;
     };
-    let hash = fxhash(name);
+    let hash = partitioned_fxhash(name);
     with_session(session_id, |s| s.destroy_subscription(hash)).map_or(-1, |_| 0)
 }
 #[no_mangle]
@@ -1058,7 +1059,7 @@ pub extern "C" fn qaxon_session_take(
     let Ok(name) = (unsafe { CStr::from_ptr(topic_name) }).to_str() else {
         return -1;
     };
-    let hash = fxhash(name);
+    let hash = partitioned_fxhash(name);
     let capacity = (unsafe { *out_len }) as usize;
 
     // If caller provided an empty buffer, peek at the actual data size,
@@ -1122,7 +1123,7 @@ fn take_next_impl(
     let Ok(name) = (unsafe { CStr::from_ptr(topic_name) }).to_str() else {
         return -1;
     };
-    let hash = fxhash(name);
+    let hash = partitioned_fxhash(name);
     let requested_seq = unsafe { *seq_inout };
     let capacity = (unsafe { *out_len }) as usize;
 
@@ -1276,7 +1277,7 @@ fn take_direct_impl(
     let Ok(name) = (unsafe { CStr::from_ptr(topic_name) }).to_str() else {
         return -1;
     };
-    let hash = fxhash(name);
+    let hash = partitioned_fxhash(name);
     let requested_seq = unsafe { *seq_inout };
     let result = with_session(session_id, |s| {
         s.take_direct(hash, requested_seq, reader_token, |slice| {
@@ -1367,7 +1368,7 @@ pub extern "C" fn qaxon_session_register_reader(
     let Ok(name) = (unsafe { CStr::from_ptr(topic_name) }).to_str() else {
         return 0;
     };
-    let hash = fxhash(name);
+    let hash = partitioned_fxhash(name);
     with_session(session_id, |s| {
         Ok(s.register_subscription_reader(hash, initial_seq)
             .unwrap_or(0))
@@ -1387,7 +1388,7 @@ pub extern "C" fn qaxon_session_unregister_reader(
     let Ok(name) = (unsafe { CStr::from_ptr(topic_name) }).to_str() else {
         return -1;
     };
-    let hash = fxhash(name);
+    let hash = partitioned_fxhash(name);
     let _ = with_session(session_id, |s| {
         s.unregister_subscription_reader(hash, reader_token);
         Ok(())
@@ -1428,7 +1429,7 @@ pub extern "C" fn qaxon_add_remote_service_route(
     let Ok(name) = (unsafe { CStr::from_ptr(service_name) }).to_str() else {
         return -1;
     };
-    let sid = fxhash(name);
+    let sid = partitioned_fxhash(name);
     let sessions = SESSIONS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1615,7 +1616,7 @@ pub extern "C" fn qaxon_session_borrow_loaned(
         return std::ptr::null_mut();
     };
     match with_session(session_id, |s| {
-        let topic_hash = fxhash(topic_str);
+        let topic_hash = partitioned_fxhash(topic_str);
         let (ptr, _) = s.borrow_loaned(topic_hash, max_size).ok_or("not found")?;
         Ok(ptr)
     }) {
@@ -1637,7 +1638,7 @@ pub extern "C" fn qaxon_session_publish_loaned(
         return -1;
     };
     match with_session(session_id, |s| {
-        let topic_hash = fxhash(topic_str);
+        let topic_hash = partitioned_fxhash(topic_str);
         if s.commit_loaned(topic_hash, ptr, size) {
             Ok(())
         } else {
@@ -1662,7 +1663,7 @@ pub extern "C" fn qaxon_session_take_loaned(
         return std::ptr::null();
     };
     match with_session(session_id, |s| {
-        let topic_hash = fxhash(topic_str);
+        let topic_hash = partitioned_fxhash(topic_str);
         let (ptr, size) = s.take_loaned(topic_hash, seq).ok_or("not found")?;
         unsafe {
             *size_out = size;
@@ -1687,7 +1688,7 @@ pub extern "C" fn qaxon_session_return_loaned(
         return -1;
     };
     match with_session(session_id, |s| {
-        let topic_hash = fxhash(topic_str);
+        let topic_hash = partitioned_fxhash(topic_str);
         s.return_loaned(topic_hash, ptr, size);
         Ok(())
     }) {
@@ -1761,7 +1762,7 @@ mod tests {
     }
 
     fn cleanup_topic_shm(name: &str) {
-        let hash = fxhash(name);
+        let hash = partitioned_fxhash(name);
         let channel = crate::session::local_channel_name(0, hash);
         crate::local::remove_ring_storage(&channel);
     }
@@ -2315,7 +2316,7 @@ mod tests {
         qaxon_add_remote_service_route(sid, svc_name.as_ptr(), node_id);
 
         // Verify via the session's remote routes
-        let sid_hash = fxhash("test_service");
+        let sid_hash = partitioned_fxhash("test_service");
         let req_topic = service_request_topic(sid_hash);
         let res_topic = service_response_topic(sid_hash);
         let expected_addr: std::net::SocketAddr = "127.0.0.1:9999".parse().unwrap();

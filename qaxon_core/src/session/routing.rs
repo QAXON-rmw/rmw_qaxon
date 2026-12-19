@@ -448,9 +448,18 @@ impl Session {
             if !matching {
                 continue;
             }
+            let enclave_end = remote
+                .node_enclave
+                .iter()
+                .position(|byte| *byte == 0)
+                .unwrap_or(remote.node_enclave.len());
+            let enclave = std::str::from_utf8(&remote.node_enclave[..enclave_end])
+                .unwrap_or("/")
+                .to_string();
             peers.push(DirectPeer {
                 host: remote.daemon_origin,
                 node_id: remote.node_id,
+                enclave,
                 addrs: remote.quic_addrs
                     [..(remote.quic_addr_count as usize).min(remote.quic_addrs.len())]
                     .to_vec(),

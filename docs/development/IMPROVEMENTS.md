@@ -237,12 +237,16 @@ help are recorded as rejected.
 3. **SROS2 parity (implemented in this cycle).** Keep the signed-keystore,
    mutual-TLS, enclave permission, graph-filtering, broker-planning, local SHM
    creator/attacher, authenticated discovery/graph-sync, SHM payload/metadata
-   encryption, CRL/OCSP revocation, runtime permission/TLS reload, and DDS
-   partition criteria aligned with [`CRYPTOGRAPHY.md`](../security/CRYPTOGRAPHY.md)
-   and [`SECURITY_ROADMAP.md`](../security/SECURITY_ROADMAP.md). Remaining gaps
-   include delta CRLs/OCSP responder hosting and push revocation updates,
-   periodic revalidation of untracked live connections, `<data_tags>`/named DDS
-   partition selection, post-quantum signatures, and hard same-UID isolation.
+   encryption, delta-CRL/OCSP/hosted-responder/push revocation, inotify
+   TLS/keystore reload, periodic reauthentication, named-partition/data-tag/
+   governance protection-kind enforcement, external HSM/TPM signing bridges,
+   private-PKI enrollment/renewal, composite ML-DSA control signatures, chained
+   local/remote audit anchoring, and QKD `psk_dhe_ke`/authenticated control
+   behavior aligned with [`CRYPTOGRAPHY.md`](../security/CRYPTOGRAPHY.md) and
+   [`SECURITY_ROADMAP.md`](../security/SECURITY_ROADMAP.md). Remaining gaps are
+   external hardware/services (physical QKD, CA/KME/HSM/TPM hardware) and hard
+   same-UID OS isolation; X.509 certificate signatures remain classical on the
+   current rustls/OpenSSL stack.
 4. **mDNS edge cases.** mDNS cannot cross AP client isolation or a network
    that drops 5353; those need a seed service or relay. Nested/array `%N`
    content filters are now supported; unsupported fields fail closed.
