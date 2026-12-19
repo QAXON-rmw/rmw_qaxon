@@ -441,15 +441,25 @@ impl TcpLinkManager {
                 }
             };
             tune_tcp_stream(&stream);
+            let mut peer_leaf: Option<Vec<u8>> = None;
             let mut stream: BoxedIo = if let Some(connector) = connector.as_ref() {
-                let server_name = match rustls_pki_types::ServerName::try_from("qaxon") {
-                    Ok(name) => name,
-                    Err(_) => return Err("invalid TLS server name".to_string()),
-                };
+                let server_name = rustls_pki_types::ServerName::try_from(
+                    crate::security_config::tls_server_name(),
+                )
+                .map_err(|_| "invalid TLS server name".to_string())?
+                .to_owned();
                 match tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(server_name, stream))
                     .await
                 {
-                    Ok(Ok(stream)) => Box::new(stream),
+                    Ok(Ok(stream)) => {
+                        peer_leaf = stream
+                            .get_ref()
+                            .1
+                            .peer_certificates()
+                            .and_then(|certs| certs.first())
+                            .map(|cert| cert.as_ref().to_vec());
+                        Box::new(stream)
+                    }
                     Ok(Err(error)) => {
                         last = format!("TLS handshake {addr}: {error}");
                         continue;
@@ -478,6 +488,14 @@ impl TcpLinkManager {
                     continue;
                 }
             };
+            if let Err(error) = crate::security_config::verify_peer_certificate_der(
+                peer_leaf.as_deref(),
+                remote.daemon_id,
+                "TCP broker client identity",
+            ) {
+                last = error;
+                continue;
+            }
             if !self.hello_compatible(&remote) {
                 last = format!(
                     "profile mismatch on {addr}: remote daemon {} transport {}",
@@ -1193,14 +1211,20 @@ impl TcpLinkManager {
         sink: TopicSink,
     ) -> Result<(), String> {
         tune_tcp_stream(&stream);
+        let mut peer_leaf: Option<Vec<u8>> = None;
         let mut stream: BoxedIo = if let Some(server) = self.tls_server.clone() {
             let acceptor = TlsAcceptor::from(server);
-            Box::new(
-                tokio::time::timeout(CONNECT_TIMEOUT, acceptor.accept(stream))
-                    .await
-                    .map_err(|_| "TLS accept timeout".to_string())?
-                    .map_err(|error| format!("TLS accept: {error}"))?,
-            )
+            let tls_stream = tokio::time::timeout(CONNECT_TIMEOUT, acceptor.accept(stream))
+                .await
+                .map_err(|_| "TLS accept timeout".to_string())?
+                .map_err(|error| format!("TLS accept: {error}"))?;
+            peer_leaf = tls_stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|certs| certs.first())
+                .map(|cert| cert.as_ref().to_vec());
+            Box::new(tls_stream)
         } else {
             Box::new(stream)
         };
@@ -1209,6 +1233,11 @@ impl TcpLinkManager {
                 .await
                 .map_err(|_| "hello timeout".to_string())?
                 .map_err(|error| format!("hello: {error}"))?;
+        crate::security_config::verify_peer_certificate_der(
+            peer_leaf.as_deref(),
+            remote.daemon_id,
+            "TCP broker server identity",
+        )?;
         if !self.hello_compatible(&remote) {
             return Err(format!(
                 "profile mismatch from daemon {} transport {}",

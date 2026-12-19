@@ -53,16 +53,35 @@ impl Session {
         topic_hash: TopicHash,
         qos: &QosProfile,
     ) -> Result<SubscriptionHandle, String> {
-        // Match ACL globs against the real topic name (documented QAXON_ACL_*
-        // semantics), keeping the hex-hash fallback for compatibility with
-        // rules written against internal hash strings.
-        {
-            let acl = self.acl_engine.lock().unwrap();
-            if !acl.check(AclDirection::Subscribe, topic_name)
-                && !acl.check(AclDirection::Subscribe, &format!("{:x}", topic_hash))
-            {
-                return Err("access denied".into());
-            }
+        self.create_subscription_inner(topic_name, topic_type, topic_hash, qos, false)
+            .map(|(handle, _)| handle)
+    }
+
+    /// Create a subscription together with a per-subscription reader cursor.
+    ///
+    /// The reader token is used by the QAXON C++ layer to take samples for
+    /// this exact subscription without sharing QoS state with other
+    /// subscriptions to the same topic in the same session.
+    pub fn create_subscription_with_reader(
+        &self,
+        topic_name: &str,
+        topic_type: &str,
+        topic_hash: TopicHash,
+        qos: &QosProfile,
+    ) -> Result<(SubscriptionHandle, u64), String> {
+        self.create_subscription_inner(topic_name, topic_type, topic_hash, qos, true)
+    }
+
+    fn create_subscription_inner(
+        &self,
+        topic_name: &str,
+        topic_type: &str,
+        topic_hash: TopicHash,
+        qos: &QosProfile,
+        register_reader: bool,
+    ) -> Result<(SubscriptionHandle, u64), String> {
+        if !self.acl_allows_topic_name(AclDirection::Subscribe, topic_name, topic_hash) {
+            return Err("access denied".into());
         }
         let name = super::local_channel_name(self.domain_id, topic_hash);
         let (slot_size, effective_depth) = topic_ring_layout(qos, qos.max_message_size);
@@ -73,14 +92,18 @@ impl Session {
         let existing_subscription = self.subscriptions.lock().unwrap().get(&topic_hash).cloned();
         let existing_publisher = self.publishers.lock().unwrap().get(&topic_hash).cloned();
         let existing = existing_subscription.or(existing_publisher);
+        let creator = self.ring_creator_for(AclDirection::Subscribe);
         let pubsub = match existing {
             Some(pubsub) => pubsub,
             _ => Arc::new(
-                LocalPubSub::create_or_attach(
+                LocalPubSub::create_or_attach_with_creator(
                     &name,
                     effective_depth as u32,
                     slot_size,
                     matches!(qos.history, HistoryKind::KeepAll),
+                    creator
+                        .as_ref()
+                        .map(|(enclave, direction)| (enclave.as_str(), *direction)),
                 )
                 .map_err(|e| {
                     format!(
@@ -92,6 +115,7 @@ impl Session {
                 })?,
             ),
         };
+        self.validate_ring_security(&pubsub, topic_name, AclDirection::Subscribe)?;
         if self
             .publisher_counts
             .lock()
@@ -151,6 +175,17 @@ impl Session {
                 qt.register_recv_subscriber(topic_hash, pubsub.clone(), queue);
             }
         }
+        let reader_token = if register_reader {
+            pubsub.register_reader_token(initial_seq).unwrap_or(0)
+        } else {
+            0
+        };
+        if reader_token != 0 {
+            self.subscription_reader_qos
+                .lock()
+                .unwrap()
+                .insert((topic_hash, reader_token), RemoteQos::from_qos_profile(qos));
+        }
         let handle = SubscriptionHandle {
             topic_hash,
             shm_path: crate::local::ring_storage_path(&name)
@@ -160,6 +195,7 @@ impl Session {
             data_ptr: std::ptr::null_mut(),
             eventfd,
             initial_seq,
+            reader_token,
         };
         self.direct_subscriptions
             .lock()
@@ -225,7 +261,7 @@ impl Session {
             }
         }
 
-        Ok(handle)
+        Ok((handle, reader_token))
     }
 
     /// Destroy one subscription endpoint for a topic.
@@ -264,6 +300,10 @@ impl Session {
             .lock()
             .unwrap()
             .remove(&topic_hash);
+        self.subscription_reader_qos
+            .lock()
+            .unwrap()
+            .retain(|(topic, _), _| *topic != topic_hash);
         self.content_filters.lock().unwrap().remove(&topic_hash);
         self.graph_cache
             .local_subscriptions
@@ -307,6 +347,9 @@ impl Session {
         seq: u64,
         out: &mut [u8],
     ) -> Result<usize, String> {
+        if !self.acl_allows(AclDirection::Subscribe, topic_hash) {
+            return Err("access denied".into());
+        }
         let queue = self
             .remote_recv_queues
             .lock()
@@ -538,11 +581,28 @@ impl Session {
         topic_hash: TopicHash,
         initial_cursor: u64,
     ) -> Option<u64> {
-        self.subscriptions
+        let token = self
+            .subscriptions
             .lock()
             .unwrap()
             .get(&topic_hash)
-            .and_then(|pubsub| pubsub.register_reader_token(initial_cursor))
+            .and_then(|pubsub| pubsub.register_reader_token(initial_cursor))?;
+        // Legacy callers register a reader after creating a subscription; bind
+        // the session's latest QoS to this cursor so per-reader receive paths
+        // still use independent QoS state.
+        if let Some(qos) = self
+            .subscription_qos_cache
+            .read()
+            .unwrap()
+            .get(&(self.node_id, topic_hash))
+            .copied()
+        {
+            self.subscription_reader_qos
+                .lock()
+                .unwrap()
+                .insert((topic_hash, token), qos);
+        }
+        Some(token)
     }
 
     pub fn update_subscription_reader(&self, topic_hash: TopicHash, token: u64, cursor: u64) {
@@ -555,6 +615,31 @@ impl Session {
         if let Some(pubsub) = self.subscriptions.lock().unwrap().get(&topic_hash) {
             pubsub.unregister_reader_token(token);
         }
+        self.subscription_reader_qos
+            .lock()
+            .unwrap()
+            .remove(&(topic_hash, token));
+    }
+
+    /// Resolve the QoS for one subscription cursor, falling back to the
+    /// legacy per-topic cache when no reader token is supplied.
+    fn subscription_qos_for(&self, topic_hash: TopicHash, reader_token: u64) -> Option<RemoteQos> {
+        if reader_token != 0 {
+            if let Some(qos) = self
+                .subscription_reader_qos
+                .lock()
+                .unwrap()
+                .get(&(topic_hash, reader_token))
+                .copied()
+            {
+                return Some(qos);
+            }
+        }
+        self.subscription_qos_cache
+            .read()
+            .unwrap()
+            .get(&(self.node_id, topic_hash))
+            .copied()
     }
 
     pub fn data_available(&self, topic_hash: TopicHash) -> bool {
@@ -605,15 +690,15 @@ impl Session {
         topic_hash: TopicHash,
         pubsub: &Arc<LocalPubSub>,
         start: u64,
+        reader_token: u64,
     ) -> bool {
         let Some(source_qos) = pubsub.source_qos_at(start) else {
             return true;
         };
-        let cache = self.subscription_qos_cache.read().unwrap();
-        let Some(remote_qos) = cache.get(&(self.node_id, topic_hash)) else {
+        let Some(remote_qos) = self.subscription_qos_for(topic_hash, reader_token) else {
             return true;
         };
-        let subscription_qos: QosProfile = (*remote_qos).into();
+        let subscription_qos: QosProfile = remote_qos.into();
         source_qos.is_compatible_with(&subscription_qos)
     }
 
@@ -625,17 +710,15 @@ impl Session {
         requested_seq: u64,
         latest_seq: u64,
         oldest: u64,
+        reader_token: u64,
     ) -> bool {
         if latest_seq <= requested_seq || requested_seq < oldest || !super::sensor_latest_wins() {
             return false;
         }
         let sample_bytes = pubsub.message_size(latest_seq).unwrap_or(0);
         let streaming_qos = self
-            .subscription_qos_cache
-            .read()
-            .unwrap()
-            .get(&(self.node_id, topic_hash))
-            .is_some_and(|qos| stale_backlog_applies(qos, sample_bytes));
+            .subscription_qos_for(topic_hash, reader_token)
+            .is_some_and(|qos| stale_backlog_applies(&qos, sample_bytes));
         match (
             streaming_qos,
             super::stale_backlog_timeout(),
@@ -663,6 +746,19 @@ impl Session {
         requested_seq: u64,
         out: &mut [u8],
     ) -> Result<(usize, u64, u64), String> {
+        self.receive_next_for_reader(topic_hash, requested_seq, out, 0)
+    }
+
+    pub fn receive_next_for_reader(
+        &self,
+        topic_hash: TopicHash,
+        requested_seq: u64,
+        out: &mut [u8],
+        reader_token: u64,
+    ) -> Result<(usize, u64, u64), String> {
+        if !self.acl_allows(AclDirection::Subscribe, topic_hash) {
+            return Err("access denied".into());
+        }
         let queue = self
             .remote_recv_queues
             .lock()
@@ -707,9 +803,10 @@ impl Session {
                 size,
                 ts.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0)
             );
-            let qos_cache = self.subscription_qos_cache.read().unwrap();
-            if let Some(rq) = qos_cache.get(&(self.node_id, topic_hash)) {
-                let qos: QosProfile = (*rq).into();
+            if let Some(qos) = self
+                .subscription_qos_for(topic_hash, reader_token)
+                .map(QosProfile::from)
+            {
                 if let Some(lifespan) = qos.lifespan {
                     if !lifespan.is_zero() {
                         let now = Instant::now();
@@ -752,8 +849,14 @@ impl Session {
         // pending sample is older than the stale-backlog window should jump to
         // the newest sample. This is based on timestamps and QoS, so it covers
         // any camera/inference message type without a type table.
-        let stale_backlog =
-            self.stale_backlog(topic_hash, &pubsub, requested_seq, latest_seq, oldest);
+        let stale_backlog = self.stale_backlog(
+            topic_hash,
+            &pubsub,
+            requested_seq,
+            latest_seq,
+            oldest,
+            reader_token,
+        );
         let initial_seq = if stale_backlog {
             latest_seq
         } else if requested_seq >= oldest {
@@ -783,7 +886,7 @@ impl Session {
             // sample while the writer gets an accurate consumer watermark.
             match pubsub.receive_resolved(actual_seq, out) {
                 Ok((start, size)) => {
-                    if !self.source_qos_matches(topic_hash, &pubsub, start) {
+                    if !self.source_qos_matches(topic_hash, &pubsub, start, reader_token) {
                         return Err("qos incompatible".into());
                     }
                     break (start, size);
@@ -831,9 +934,8 @@ impl Session {
         actual_seq = start;
 
         {
-            let qos_cache = self.subscription_qos_cache.read().unwrap();
-            if let Some(remote_qos) = qos_cache.get(&(self.node_id, topic_hash)) {
-                let qos: QosProfile = (*remote_qos).into();
+            if let Some(remote_qos) = self.subscription_qos_for(topic_hash, reader_token) {
+                let qos: QosProfile = remote_qos.into();
                 if let Some(lifespan) = qos.lifespan {
                     if !lifespan.is_zero() {
                         let ts_map = self.message_timestamps.lock().unwrap();
@@ -902,6 +1004,9 @@ impl Session {
     where
         F: FnMut(&[u8]) -> Result<bool, String>,
     {
+        if !self.acl_allows(AclDirection::Subscribe, topic_hash) {
+            return Err("access denied".into());
+        }
         if !super::direct_cdr_enabled()
             || self
                 .remote_recv_queues
@@ -912,10 +1017,7 @@ impl Session {
             return Ok(DirectTake::Fallback);
         }
         if self
-            .subscription_qos_cache
-            .read()
-            .unwrap()
-            .get(&(self.node_id, topic_hash))
+            .subscription_qos_for(topic_hash, reader_token)
             .is_some_and(|qos| !qos.lifespan.is_zero())
         {
             return Ok(DirectTake::Fallback);
@@ -932,7 +1034,14 @@ impl Session {
         }
         let oldest = pubsub.oldest_available_seq();
         let latest = pubsub.newest_message_start();
-        let stale = self.stale_backlog(topic_hash, &pubsub, requested_seq, latest, oldest);
+        let stale = self.stale_backlog(
+            topic_hash,
+            &pubsub,
+            requested_seq,
+            latest,
+            oldest,
+            reader_token,
+        );
         let mut actual_seq = if stale {
             latest
         } else if requested_seq >= oldest {
@@ -942,9 +1051,71 @@ impl Session {
         };
         for _retry in 0..4 {
             match pubsub.receive_view_resolved(actual_seq) {
+                Err("slot is encrypted") => {
+                    let size = match pubsub.message_size(actual_seq) {
+                        Ok(size) if size > 0 => size,
+                        Ok(_) => return Ok(DirectTake::Empty),
+                        Err("slot overwritten") if _retry < 3 => {
+                            let newest = pubsub.newest_message_start();
+                            if newest == actual_seq {
+                                return Ok(DirectTake::Empty);
+                            }
+                            actual_seq = newest;
+                            continue;
+                        }
+                        Err("slot not yet written") if _retry < 3 => {
+                            let newest = pubsub.newest_message_start();
+                            if newest > actual_seq {
+                                actual_seq = newest;
+                            } else {
+                                std::thread::yield_now();
+                            }
+                            continue;
+                        }
+                        Err(_) => return Ok(DirectTake::Empty),
+                    };
+                    let mut plain = vec![0u8; size];
+                    let (start, len) = match pubsub.receive_peek_resolved(actual_seq, &mut plain) {
+                        Ok(value) => value,
+                        Err(_) => return Ok(DirectTake::Empty),
+                    };
+                    let next_seq = pubsub.next_seq_for_read(start, len);
+                    if !self.source_qos_matches(topic_hash, &pubsub, start, reader_token) {
+                        pubsub.commit_view(start, len);
+                        if reader_token != 0 {
+                            pubsub.update_reader_token(reader_token, next_seq);
+                        }
+                        return Ok(DirectTake::Skipped { next_seq });
+                    }
+                    let accepted = deserialize(&plain[..len])?;
+                    pubsub.commit_view(start, len);
+                    if reader_token != 0 {
+                        pubsub.update_reader_token(reader_token, next_seq);
+                    }
+                    if let Some(ref em) = self.event_monitor {
+                        let gid = pubsub
+                            .publisher_gids
+                            .lock()
+                            .unwrap()
+                            .get(&start)
+                            .copied()
+                            .unwrap_or([0u8; 16]);
+                        let gid_u64 = u64::from_le_bytes(gid[..8].try_into().unwrap_or([0; 8]));
+                        em.update_deadline_publish_time(topic_hash, gid_u64);
+                    }
+                    return Ok(if accepted {
+                        DirectTake::Taken {
+                            actual_seq: start,
+                            next_seq,
+                            size: len,
+                        }
+                    } else {
+                        DirectTake::Skipped { next_seq }
+                    });
+                }
                 Ok((start, size, ptr)) => {
                     let next_seq = pubsub.next_seq_for_read(start, size);
-                    if !self.source_qos_matches(topic_hash, &pubsub, start) {
+                    if !self.source_qos_matches(topic_hash, &pubsub, start, reader_token) {
                         pubsub.commit_view(start, size);
                         if reader_token != 0 {
                             pubsub.update_reader_token(reader_token, next_seq);

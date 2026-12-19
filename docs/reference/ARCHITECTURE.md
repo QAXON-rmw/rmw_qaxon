@@ -44,8 +44,8 @@ flowchart TB
 
     subgraph HOST_A["Host A - qaxon_core (Rust)"]
         SESSION["Session layer<br/>publishers, subscriptions, services<br/>QoS, graph cache, wait sets"]
-        SHM["POSIX SHM topic/service rings<br/>same-host data plane"]
-        SECURITY_A["Security layer<br/>classic: hybrid X25519+ML-KEM-768<br/>qkd: external PSK + messages10 envelope"]
+        SHM["POSIX SHM topic/service rings<br/>same-host data plane<br/>AEAD-protected payloads"]
+        SECURITY_A["Security layer<br/>mTLS + SROS2 enclave permissions<br/>classic: hybrid X25519+ML-KEM-768<br/>qkd: external PSK + messages10 envelope"]
         REGISTRY["Local SHM state<br/>discovery registry, host records,<br/>broker wake word"]
         DAEMON["qaxon_daemon<br/>discovery, graph sync, XML-RPC,<br/>QKD bootstrap, broker supervisor"]
         BROKER["qaxon_broker<br/>relay planner, ring bridge,<br/>outbound queues, host links"]
@@ -123,6 +123,7 @@ graph synchronization.
 | `benchmarks/`                        | Two-container Qaxon vs CycloneDDS harness                                            |
 | `.github/workflows/`                 | CI: Rust suite plus one job per ROS 2 distro                                         |
 | `.github/scripts/functional_test.sh` | End-to-end functional test used by every CI job                                      |
+| `.github/scripts/security_test.sh`   | SROS2 keystore, permission, graph-filtering, SHM and mTLS validation               |
 | `docs/`                              | Documentation index, reference, security, development, and historical design records |
 
 ## The Rust core, file by file
@@ -135,7 +136,7 @@ one path.
 
 | File                  | Responsibility                                                                                                                                                                                            |
 | --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `local.rs`            | POSIX SHM ring buffers: `shm_open`/`mmap`, contiguous payload spans, publisher/subscriber cursors, `eventfd` signaling, non-wrapping multi-slot allocation, overwrite recovery. The same-host data plane. |
+| `local.rs`            | POSIX SHM ring buffers: `shm_open`/`mmap`, contiguous payload spans, publisher/subscriber cursors, `eventfd` signaling, non-wrapping multi-slot allocation, overwrite recovery, creator-enclave metadata, and per-slot AEAD payload sealing (ChaCha20-Poly1305/AES-256-GCM) with key-id/mode fail-closed checks. The same-host data plane. |
 | `subscriber_queue.rs` | Bounded per-subscriber receive queues for the legacy per-process QUIC path, with depth policies for large sensor types.                                                                                   |
 | `resource.rs`         | Leaky-bucket rate limiter for optional per-topic bandwidth caps.                                                                                                                                          |
 | `scm.rs`              | `SCM_RIGHTS` file-descriptor passing over Unix sockets, used to hand eventfds between processes.                                                                                                          |
@@ -157,7 +158,7 @@ one path.
 | `events.rs`            | Deadline and liveliness monitoring, QoS event bookkeeping.                                                                                                                                                                                                                                                                                                                                                         |
 | `filter.rs`            | Content filtering for subscriptions.                                                                                                                                                                                                                                                                                                                                                                               |
 | `graph_cache.rs`       | Thin cache facade over daemon-provided graph data.                                                                                                                                                                                                                                                                                                                                                                 |
-| `types.rs`             | Core types: `NodeId`, `TopicHash`, `QosProfile`, entity metadata, `fxhash`.                                                                                                                                                                                                                                                                                                                                        |
+| `types.rs`             | Core types: `NodeId`, `TopicHash`, `QosProfile`, entity metadata, `fxhash`; `RingBufferHeader`/`SlotMeta` (layout v6) carry creator enclave, encryption key id, source QoS/GID, and per-slot nonce/tag.                                                                                                                                           |
 | `serialize.rs`         | CDR serialization helpers via the `cdr-encoding` crate.                                                                                                                                                                                                                                                                                                                                                            |
 | `wait.rs`              | `epoll`-based wait set multiplexing subscription, service, and guard-condition eventfds, with optional timerfd polling.                                                                                                                                                                                                                                                                                            |
 
@@ -172,7 +173,7 @@ one path.
 | File                       | Responsibility                                                                                                                                                                           |
 | -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `bin/qaxon_daemon.rs`      | Daemon entry point: argument parsing, daemonization, socket binding, peer accept loop, graph sync scheduling, QKD negotiation driving, broker supervision, security-profile enforcement. |
-| `daemon/peer_sync.rs`      | Daemon-to-daemon graph sync protocol: request/response encoding, node merging, `handle_sync_payload`.                                                                                    |
+| `daemon/peer_sync.rs`      | Daemon-to-daemon graph sync: `QXSYNC02` versioned frames with sender identity and monotonic sequence/replay checks, origin binding, node merging, `handle_sync_payload_authenticated`.                                                                  |
 | `daemon/discovery_shm.rs`  | Shared-memory registry that local sessions and the daemon use to exchange graph and match information.                                                                                   |
 | `daemon/rpc.rs`            | XML-RPC server answering graph queries from local ROS CLI tools.                                                                                                                         |
 | `daemon/peer_discovery.rs` | UDP multicast/broadcast HELLO and QKD bootstrap control delivery, including advertised SAE ID, security mode, gateway version, and broker port.                                          |
@@ -220,7 +221,7 @@ at the newest sample to avoid echoing remote samples after a restart. Each
 inbound frame is written into the same-named ring and marked so the outbound
 reader does not forward it back to the originating host. Outbound frames use a
 persistent QUIC stream per `(domain, topic)`, with small best-effort samples
-sent as unreliable QUIC datagrams; `GATEWAY_VERSION` is 6. Cross-host payloads
+sent as unreliable QUIC datagrams; `GATEWAY_VERSION` is 7. Cross-host payloads
 may carry a compact `QXQOS001` v2 metadata header with the original publisher's
 offered QoS and endpoint GID; the receiver strips it after decompression and
 stores both in the destination ring slot so QoS filtering and publisher GIDs
@@ -258,7 +259,8 @@ restore it.
 
 | File                       | Responsibility                                                                                                           |
 | -------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| `security.rs`              | ACL engine, audit logging, pass-through classic helpers, the `AXQKD001` message envelope, and strict runtime validation. |
+| `security_config.rs`       | mTLS credential loading/verifiers, pinned identity, certificate fingerprint/validity helpers, SROS2 keystore + CMS-signed governance/permissions verification and enforcement, SHM key derivation, peer identity checks, audit events. |
+| `security.rs`              | ACL engine, audit logging helpers, runtime validation, the `AXQKD001` message envelope, and QKD crypto helpers.         |
 | `qkd.rs`                   | ETSI GS QKD 014 KME client, daemon-pair key negotiation messages, and the user-only SHM key store.                       |
 | `security_mode.rs`         | Strict `classic` / `qkd` mode parsing and ChaCha20/AES-256 traffic cipher selection.                                     |
 | `third_party/qaxon-rustls` | Pinned vendored fork: rustls 0.23.40 plus the narrow TLS 1.3 external-PSK API used by QKD mode.                          |
@@ -326,15 +328,17 @@ adds broker relay diagnostics on stderr.
    carries service request/response envelopes directly between the client and
    server sessions (`QAXON_DIRECT_SERVICE`, default follows
    `QAXON_DIRECT_SESSION`) and injects them into the existing service ring. A
-   request goes to the lowest matching remote host, matching the broker's
-   one-host policy; a response goes to one direct session per matching client
-   host because sessions on a host share the response ring. If any required
-   host is not direct-capable, the whole call falls back to the normal relay
-   path. QUIC uses the session's advertised UDP port and keeps one
-   unidirectional stream per peer and direction, so successive service calls
-   do not pay for a new stream.
-4. **Same-host subscribers** read the ring directly. No encryption and no copy
-   through the kernel network stack.
+   request is round-robin balanced across matching remote hosts while going to
+   exactly one (the same one-server-execution policy as the broker); a response
+   goes to one direct session per matching client host because sessions on a
+   host share the response ring. If any required host is not direct-capable,
+   the whole call falls back to the normal relay path. QUIC uses the session's
+   advertised UDP port and keeps one unidirectional stream per peer and
+   direction, so successive service calls do not pay for a new stream.
+4. **Same-host subscribers** read the ring directly. Payload slots are
+   AEAD-encrypted in place (unless `QAXON_SHM_ENCRYPTION=0`), so reads copy and
+   authenticate the span instead of mapping a plaintext buffer through the
+   kernel network stack.
 5. **Gateway mode (cross-host).** The daemon's graph tells the broker which
    local topics have QoS-compatible remote subscribers, or local subscriptions
    that may need inbound injection
@@ -372,8 +376,9 @@ Same-host SHM delivery honors the ring depth instead. The legacy per-process
 QUIC path keeps its own per-`(peer, topic)` depth policy.
 
 For services, the request and response topics are ordinary topic rings. A
-service request is relayed to exactly one remote host (the lowest matching
-daemon id), while responses fan out to every matching host and each client
+service request is relayed to exactly one remote host, round-robin across
+matching hosts, and multiple servers in one session claim a request atomically
+so it executes once; responses fan out to every matching host and each client
 filters by its GID. Actions build on services and topics and need no separate
 transport.
 
@@ -506,12 +511,19 @@ create a topic ring owns its slot size and depth; later endpoints attach to
 that existing header instead of unlinking and splitting the topic. A configured
 `max_message_size` below the 64 KiB default keeps the requested QoS depth for
 explicitly small rings. Slot metadata lives in a separate array, so payload
-slots are one contiguous region. Multi-slot records are allocated so they
+slots are one contiguous region. Ring layout v6 adds creator-enclave/direction,
+a 32-byte encryption key id in the header, and a nonce/tag in each `SlotMeta`.
+When `QAXON_SHM_ENCRYPTION` is enabled (default), each payload span is sealed
+in place with ChaCha20-Poly1305 or AES-256-GCM before publication and opened
+after copying out; AAD binds the start sequence, total length, and key id.
+Rings from the other encryption mode or with a mismatched key id are rejected
+rather than unlinked. Multi-slot records are allocated so they
 never cross the physical end; an allocation that would wrap jumps to the next
 boundary and leaves a sequence gap. This keeps every record contiguous without
 a scatter copy. The direct CDR path serializes into that reserved span and the
 subscriber deserializes directly from it, including multi-slot messages up to
-the ring capacity. Slots larger than `QAXON_SHM_MAX_SLOT_MB` (default
+the ring capacity; encrypted rings fall back to the authenticated copying path
+and decrypted take-loans are returned from per-take buffers. Slots larger than `QAXON_SHM_MAX_SLOT_MB` (default
 8 MiB), and rings larger than `QAXON_SHM_MAX_RING_MB` (default 32 MiB total),
 are placed in the file-backed fallback immediately, so large image/point-cloud
 rings and deep history topics cannot starve the small service and control rings
@@ -599,31 +611,33 @@ wait set.
   reads). The broker also refuses to drain a reliable non-stream sample into a
   full outbound queue, leaving it in the ring so the publisher sees the
   pressure. The wait is bounded so a dead consumer cannot wedge the publisher.
-- A service request is relayed to exactly one remote host, the lowest matching
-  daemon id. Multiple remote servers for the same service are not load-balanced
-  or broadcast.
-- Gateway relay interest is decided per remote host and topic. Every local
+- A service request is relayed to exactly one remote server. Session and broker
+  delivery round-robin across matching remote hosts, and multiple servers in
+  one session claim each request atomically so it executes once.
+- Gateway relay interest is decided per remote host and topic and, with a
+  keystore, requires both local and remote enclave permissions. Every local
   subscription on that host reads the same SHM ring; incompatible subscriptions
-  are filtered per session using the source QoS metadata stored in each ring
-  slot and carried across the wire. Several subscriptions with different QoS on
-  the same topic in one session share one per-topic QoS cache, so that
-  same-session multi-QoS corner case can still observe samples from the other
-  subscription's offered QoS.
+  are filtered per session using source QoS metadata stored in each ring slot
+  and per-subscription reader tokens/QoS caches, so multiple subscriptions with
+  different QoS on one topic in one session keep independent filtering state.
 - The broker reaps its outbound link and queued samples when the daemon removes
   a peer host record, and prunes closed inbound-only links on each reconnect
   tick. A link with an in-flight retry worker is kept until the registry says
-  the host is gone.
-- A slow or stalled peer can delay the broker's serial per-host flush for up to
-  the 10 s frame write timeout. Other hosts are not blocked, but topics on the
-  same host share that flush turn.
+  the host is gone. Each host is flushed by an independent task with a short
+  retry backoff when its link is down, so one slow peer does not block other
+  hosts or topics on the relay loop.
 - The SHM ring has an advisory read watermark, a consumer watermark that only
   real reads advance, and a 32-entry per-reader cursor table. Reliable
   backpressure waits for the slowest live registered reader, so separate
   processes, the broker, and multiple ROS subscriptions to one topic in the
   same process cannot overwrite each other's unread samples.
-- Classic mode does not authenticate peer identity. QKD `psk_ke` has no
-  independent Diffie-Hellman forward secrecy. Local SHM payloads are not
-  encrypted. See [`CRYPTOGRAPHY.md`](../security/CRYPTOGRAPHY.md).
+- Classic zero-config mode does not authenticate peer identity; configured
+  mutual TLS or pinned identities authenticate transport and graph-sync peers.
+  UDP discovery HELLO announcements remain unauthenticated. QKD `psk_ke` has no
+  independent Diffie-Hellman forward secrecy. Local SHM payload slots are
+  encrypted by default, but ring metadata is plaintext and same-UID processes
+  can read keystore keys. Certificate/CA revocation is not implemented. See
+  [`CRYPTOGRAPHY.md`](../security/CRYPTOGRAPHY.md).
 - A daemon crash is recovered without restarting ROS nodes, but deleting the
   discovery segment (`/dev/shm/qaxon_*`) while nodes are live still leaves
   those sessions mapped to the old object; restart them to re-register.
@@ -631,22 +645,26 @@ wait set.
   Jazzy and newer; Humble has no such RMW API. On-new message/request/response
   and QoS event callbacks are supported. Typed publisher and subscription
   loans are supported through message introspection.
-- Content filters support scalar top-level fields using either C or C++
-  introspection type supports and apply to typed, serialized, and dynamic take
-  paths. Array/sequence fields, nested message traversal, and expression
-  parameters (`%0` placeholders) are not evaluated; a message type with no
-  introspection handle still accepts the filter API without filtering.
+- Content filters support scalar fields at top-level or nested message paths,
+  array/sequence indexes (`data[0]`, `pose.position.x`), quoted strings, and
+  `%N` expression parameters using either C or C++ introspection type supports
+  on typed, serialized, and dynamic take paths. Malformed expressions, unknown
+  paths, unsupported field types, and missing introspection fail the filter
+  install instead of silently passing data.
 - Publisher and subscription GIDs are unique per endpoint and carried in SHM
   slot metadata and cross-host/direct payload metadata. Legacy pre-v6 peers can
   still deliver untagged samples with fallback topic-scoped GIDs or zero GID.
 - Enclave identity from `rmw_init_options_t` is carried through local discovery
-  and peer graph sync and returned by `rmw_get_node_names_with_enclaves`; it is
-  informational only and is not enforced as an authorization boundary.
-- Two service servers with the same name in one session share the request
-  ring, so both can observe and execute the same request.
-- A process with several nodes uses one discovery slot. Local graph queries
-  report all live nodes and endpoint ownership; a remote peer syncing a node
-  with no endpoints only sees the session's latest node identity.
+  and peer graph sync, returned by `rmw_get_node_names_with_enclaves`, and
+  enforced with a keystore at endpoint creation, graph queries, broker relay
+  planning, service paths, and SHM ring creator/attacher checks. Signed keystore
+  artifacts are verified with OpenSSL CMS; revocation is not implemented.
+- Multiple service servers with the same name in one session share the request
+  ring but claim each request through unique server tokens, so each request is
+  handled by exactly one server.
+- A process with several nodes publishes additional discovery identity slots;
+  local and remote graph queries see all live node names. Endpointless nodes are
+  included in remote sync using these slots.
 
 ## Where the tests are
 
@@ -670,6 +688,8 @@ In `qaxon_core/tests/`, run with
 | `cross_process_shm.rs`                     | SHM ring across real process boundaries, including multi-slot spans                            |
 | `daemon_integration.rs`                    | Daemon startup, XML-RPC graph queries, SHM registration                                        |
 | `remote_integration.rs`                    | Session APIs, compression, content filtering, counters                                         |
+| `security_env.rs`                          | SHM encryption opt-out and key mismatch, key-file hardening, audit log                          |
+| `security_tls.rs`                          | Real QUIC and TCP/TLS handshakes: mTLS positive/negative, CA/name/expiry/client-cert, pinned-only |
 | `quic_integration.rs`                      | Legacy per-process QUIC connect, streams, service calls, shutdown                              |
 | `topic_stall_recovery.rs`                  | A stalled QUIC stream times out and the pipeline reconnects                                    |
 | `qkd_quic_psk.rs`                          | Real QUIC external-PSK round trips with both traffic ciphers and fail-closed behavior          |
@@ -704,9 +724,16 @@ sourcing the workspace.
 [`.github/scripts/stress_test.sh`](../../.github/scripts/stress_test.sh)
 covers the longer-running ROS 2 scenarios: publisher/subscriber, service, and
 action kill+respawn; daemon SIGKILL recovery; graceful ghost-node removal;
-overflow topic registration; large multi-slot payloads; parameters; and QoS
-incompatibility filtering. Per-distro CI workflows run it after the functional
-script.
+overflow topic registration; large multi-slot payloads; parameters; QoS
+incompatibility filtering; per-subscription QoS in one process; nested/array/
+`%N` content filters and invalid-filter rejection; multi-node discovery slots;
+and single-execution duplicate service servers.
+
+[`.github/scripts/security_test.sh`](../../.github/scripts/security_test.sh)
+generates a real signed SROS2 keystore and validates permitted cross-enclave
+pub/sub and services, denied endpoint creation, graph filtering, tampered
+keystore rejection, and malformed mTLS startup failure. Per-distro CI workflows
+run it alongside the functional and stress scripts.
 
 Setting `QAXON_TWO_HOST_FUNCTIONAL=1` adds a cross-host pass that creates two
 isolated IPC/mount/network namespaces joined by a veth pair, runs a daemon, its

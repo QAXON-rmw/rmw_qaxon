@@ -200,6 +200,23 @@ impl Session {
         service_type: &str,
         qos: &QosProfile,
     ) -> Result<(), String> {
+        self.create_named_service_with_token(service_id, service_name, service_type, qos, None)
+            .map(|_| ())
+    }
+
+    /// Create a named service server and return `(server_token, initial_seq)`.
+    ///
+    /// Multiple servers with the same name in one session share the request
+    /// ring but claim each request through their unique server token, so a
+    /// request is executed by exactly one of them.
+    pub fn create_named_service_with_token(
+        &self,
+        service_id: ServiceId,
+        service_name: &str,
+        service_type: &str,
+        qos: &QosProfile,
+        requested_token: Option<u64>,
+    ) -> Result<(u64, u64), String> {
         let depth = service_ring_depth(qos, service_type);
         let req_topic = service_request_topic(service_id);
         let res_topic = service_response_topic(service_id);
@@ -222,16 +239,31 @@ impl Session {
             .unwrap()
             .get(&service_id)
             .cloned();
+        let req_label = format!("{}{}", super::SERVICE_REQUEST_PREFIX, service_name);
+        let res_label = format!("{}{}", super::SERVICE_RESPONSE_PREFIX, service_name);
+        let req_creator = self.ring_creator_for(AclDirection::Subscribe);
         let req_sub_arc = match existing_request_pub {
             Some(pubsub) => pubsub,
             None => Arc::new(
-                LocalPubSub::create_or_open(&req_name, depth, slot_size, false).map_err(|e| {
+                LocalPubSub::create_or_open_with_creator(
+                    &req_name,
+                    depth,
+                    slot_size,
+                    false,
+                    req_creator
+                        .as_ref()
+                        .map(|(enclave, direction)| (enclave.as_str(), *direction)),
+                )
+                .map_err(|e| {
                     service_ring_error("request sub", service_name, service_type, e.to_string())
                 })?,
             ),
         };
+        self.validate_ring_security(&req_sub_arc, &req_label, AclDirection::Subscribe)?;
         // Capture before the service is advertised. Requests that arrive
-        // between ring creation and registration must still be readable.
+        // between ring creation and registration must still be readable for
+        // this server endpoint; a later server starts at the current cursor
+        // and only claims newer requests.
         let initial_request_seq = req_sub_arc.current_seq();
         req_sub_arc.register_reader(initial_request_seq);
 
@@ -241,17 +273,34 @@ impl Session {
             .unwrap()
             .get(&service_id)
             .cloned();
+        let res_creator = self.ring_creator_for(AclDirection::Publish);
         let res_pub = match existing_response_sub {
             Some(pubsub) => pubsub,
             None => Arc::new(
-                LocalPubSub::create_or_open(&res_name, depth, slot_size, false).map_err(|e| {
+                LocalPubSub::create_or_open_with_creator(
+                    &res_name,
+                    depth,
+                    slot_size,
+                    false,
+                    res_creator
+                        .as_ref()
+                        .map(|(enclave, direction)| (enclave.as_str(), *direction)),
+                )
+                .map_err(|e| {
                     service_ring_error("response pub", service_name, service_type, e.to_string())
                 })?,
             ),
         };
+        self.validate_ring_security(&res_pub, &res_label, AclDirection::Publish)?;
 
         // Only mutate shared state once both channels exist, so a failed
         // creation cannot leave a half-registered service behind.
+        let server_token = requested_token
+            .filter(|token| *token != 0)
+            .unwrap_or_else(|| {
+                self.next_service_server_token
+                    .fetch_add(1, Ordering::Relaxed)
+            });
         self.service_request_subs
             .lock()
             .unwrap()
@@ -266,6 +315,12 @@ impl Session {
             .unwrap()
             .entry(service_id)
             .or_default() += 1;
+        self.service_server_tokens
+            .lock()
+            .unwrap()
+            .entry(service_id)
+            .or_default()
+            .push((server_token, initial_request_seq));
         self.service_initial_seqs
             .lock()
             .unwrap()
@@ -386,7 +441,7 @@ impl Session {
             });
         }
 
-        Ok(())
+        Ok((server_token, initial_request_seq))
     }
 
     /// Create a service client endpoint.
@@ -437,14 +492,27 @@ impl Session {
             .unwrap()
             .get(&service_id)
             .cloned();
+        let req_label = format!("{}{}", super::SERVICE_REQUEST_PREFIX, service_name);
+        let res_label = format!("{}{}", super::SERVICE_RESPONSE_PREFIX, service_name);
+        let req_creator = self.ring_creator_for(AclDirection::Publish);
         let req_pub = match existing_request_sub {
             Some(pubsub) => pubsub,
             None => Arc::new(
-                LocalPubSub::create_or_open(&req_name, depth, slot_size, false).map_err(|e| {
+                LocalPubSub::create_or_open_with_creator(
+                    &req_name,
+                    depth,
+                    slot_size,
+                    false,
+                    req_creator
+                        .as_ref()
+                        .map(|(enclave, direction)| (enclave.as_str(), *direction)),
+                )
+                .map_err(|e| {
                     service_ring_error("request pub", service_name, service_type, e.to_string())
                 })?,
             ),
         };
+        self.validate_ring_security(&req_pub, &req_label, AclDirection::Publish)?;
 
         let existing_response_pub = self
             .service_response_pubs
@@ -452,14 +520,25 @@ impl Session {
             .unwrap()
             .get(&service_id)
             .cloned();
+        let res_creator = self.ring_creator_for(AclDirection::Subscribe);
         let res_sub_arc = match existing_response_pub {
             Some(pubsub) => pubsub,
             None => Arc::new(
-                LocalPubSub::create_or_open(&res_name, depth, slot_size, false).map_err(|e| {
+                LocalPubSub::create_or_open_with_creator(
+                    &res_name,
+                    depth,
+                    slot_size,
+                    false,
+                    res_creator
+                        .as_ref()
+                        .map(|(enclave, direction)| (enclave.as_str(), *direction)),
+                )
+                .map_err(|e| {
                     service_ring_error("response sub", service_name, service_type, e.to_string())
                 })?,
             ),
         };
+        self.validate_ring_security(&res_sub_arc, &res_label, AclDirection::Subscribe)?;
         res_sub_arc.register_reader(res_sub_arc.current_seq());
 
         // Only mutate shared state once both channels exist, so a failed
@@ -627,17 +706,27 @@ impl Session {
             // topic has neither a local subscriber nor a resolved remote peer,
             // the request is genuinely undeliverable and is logged rather than
             // dropped without a trace.
-            let peers = self.resolve_service_request_peers(req_topic);
+            let mut peers = self.resolve_service_request_peers(req_topic);
+            peers.sort_by_key(|(peer_id, _, _)| *peer_id);
             if peers.is_empty() && !self.has_local_service_subscriber(req_topic) {
                 tracing::error!(
                     "no route and no local server for service request topic {req_topic:016x}; request {request_sequence} was not delivered"
                 );
             }
-            // Send the request to exactly ONE remote server. Fanning out to
-            // every matched peer executes the request on each server
-            // (duplicate side effects); the client deduplicates only the
-            // responses, never the execution.
-            if let Some((peer_id, _daemon_id, addresses)) = peers.into_iter().next() {
+            // Load-balance requests across matching remote servers while
+            // sending each request to exactly one server (fan-out would execute
+            // the request on every server). The cursor is per service topic so
+            // concurrent services do not perturb each other's round robin.
+            let selected = if peers.is_empty() {
+                None
+            } else {
+                let mut cursors = self.service_peer_cursor.lock().unwrap();
+                let cursor = cursors.entry(req_topic).or_insert(0);
+                let index = *cursor % peers.len();
+                *cursor = cursor.wrapping_add(1);
+                Some(peers.swap_remove(index))
+            };
+            if let Some((peer_id, _daemon_id, addresses)) = selected {
                 let addr = addresses.first().copied();
                 let res_sub = self
                     .service_response_subs
@@ -838,8 +927,34 @@ impl Session {
         seq: u64,
         out: &mut [u8],
     ) -> Result<ServiceRequestTake, String> {
+        self.take_request_for_server_token(service_id, seq, out, 0)
+    }
+
+    /// Take a request for a specific service-server endpoint.
+    ///
+    /// Several servers for one service name can share a request ring in one
+    /// process. The server token claims each request atomically so exactly one
+    /// server executes it; a server skips requests already claimed by another.
+    pub fn take_request_for_server_token(
+        &self,
+        service_id: ServiceId,
+        seq: u64,
+        out: &mut [u8],
+        server_token: u64,
+    ) -> Result<ServiceRequestTake, String> {
         if !self.acl_allows(AclDirection::Subscribe, service_request_topic(service_id)) {
             return Err("access denied".into());
+        }
+        if server_token != 0 {
+            let registered = self
+                .service_server_tokens
+                .lock()
+                .unwrap()
+                .get(&service_id)
+                .is_some_and(|tokens| tokens.iter().any(|(token, _)| *token == server_token));
+            if !registered {
+                return Err("service server not found".into());
+            }
         }
         self.ensure_request_sub(service_id);
         let pubsub = {
@@ -856,7 +971,12 @@ impl Session {
         let oldest = pubsub.oldest_available_seq();
         let mut actual_seq = if seq >= oldest { seq } else { oldest };
 
-        for _ in 0..2 {
+        for _ in 0..4096 {
+            if actual_seq >= write_idx {
+                return Ok(ServiceRequestTake::NoData {
+                    next_seq: actual_seq,
+                });
+            }
             let mut header = [0u8; SERVICE_ENVELOPE_HEADER_LEN];
             let (start, total) = match pubsub.peek_prefix(actual_seq, &mut header) {
                 Ok(value) => value,
@@ -872,6 +992,19 @@ impl Session {
                 Err(error) => return Err(error.to_string()),
             };
             actual_seq = start;
+            if server_token != 0 {
+                let mut claims_map = self.service_request_claims.lock().unwrap();
+                let claims = claims_map.entry(service_id).or_default();
+                claims.retain(|&sequence, _| sequence >= oldest);
+                if let Some(&owner) = claims.get(&start) {
+                    if owner != server_token {
+                        actual_seq = pubsub.next_seq_for_read(start, total);
+                        continue;
+                    }
+                } else {
+                    claims.insert(start, server_token);
+                }
+            }
             let legacy = total < SERVICE_ENVELOPE_HEADER_LEN
                 || &header[..SERVICE_ENVELOPE_MAGIC.len()] != SERVICE_ENVELOPE_MAGIC;
             let header_len = if legacy {
@@ -906,6 +1039,16 @@ impl Session {
                     });
                 }
                 Err("slot overwritten") => {
+                    if server_token != 0 {
+                        if let Some(claims) = self
+                            .service_request_claims
+                            .lock()
+                            .unwrap()
+                            .get_mut(&service_id)
+                        {
+                            claims.remove(&actual_seq);
+                        }
+                    }
                     actual_seq = pubsub.oldest_available_seq();
                     continue;
                 }
@@ -943,7 +1086,17 @@ impl Session {
         seq: u64,
         out: &mut [u8],
     ) -> Result<(usize, [u8; 16], i64), String> {
-        match self.take_request_for_server(service_id, seq, out)? {
+        self.take_request_with_info_token(service_id, seq, out, 0)
+    }
+
+    pub fn take_request_with_info_token(
+        &self,
+        service_id: ServiceId,
+        seq: u64,
+        out: &mut [u8],
+        server_token: u64,
+    ) -> Result<(usize, [u8; 16], i64), String> {
+        match self.take_request_for_server_token(service_id, seq, out, server_token)? {
             ServiceRequestTake::Taken {
                 size,
                 client_gid,
@@ -975,9 +1128,32 @@ impl Session {
         request_sequence: i64,
         data: &[u8],
     ) -> Result<u64, String> {
+        self.send_response_with_info_token(service_id, client_gid, request_sequence, data, 0)
+    }
+
+    /// Send a service response from a specific server endpoint.
+    pub fn send_response_with_info_token(
+        &self,
+        service_id: ServiceId,
+        client_gid: [u8; 16],
+        request_sequence: i64,
+        data: &[u8],
+        server_token: u64,
+    ) -> Result<u64, String> {
         let res_topic = service_response_topic(service_id);
         if !self.acl_allows(AclDirection::Publish, res_topic) {
             return Err("access denied".into());
+        }
+        if server_token != 0 {
+            let registered = self
+                .service_server_tokens
+                .lock()
+                .unwrap()
+                .get(&service_id)
+                .is_some_and(|tokens| tokens.iter().any(|(token, _)| *token == server_token));
+            if !registered {
+                return Err("service server not found".into());
+            }
         }
         if client_gid.iter().any(|byte| *byte != 0) {
             let envelope = encode_service_envelope(2, client_gid, request_sequence, data);
@@ -1022,18 +1198,63 @@ impl Session {
     /// # Returns
     /// `Ok(())` on success.
     pub fn destroy_service(&self, service_id: ServiceId) -> Result<(), String> {
+        self.destroy_service_with_token(service_id, 0)
+    }
+
+    /// Destroy one service-server endpoint identified by its registration token.
+    pub fn destroy_service_with_token(
+        &self,
+        service_id: ServiceId,
+        server_token: u64,
+    ) -> Result<(), String> {
         let req_topic = service_request_topic(service_id);
         let res_topic = service_response_topic(service_id);
         let mut counts = self.service_server_counts.lock().unwrap();
         let count = counts
             .get_mut(&service_id)
             .ok_or("service server not found")?;
-        *count -= 1;
+        // Remove this server's token. A zero token is the legacy single-server
+        // path and removes the oldest registered token.
+        {
+            let mut tokens = self.service_server_tokens.lock().unwrap();
+            let list = tokens
+                .get_mut(&service_id)
+                .ok_or("service server not found")?;
+            let position = if server_token == 0 {
+                (!list.is_empty()).then_some(0)
+            } else {
+                list.iter().position(|(token, _)| *token == server_token)
+            };
+            let Some(position) = position else {
+                return Err("service server not found".into());
+            };
+            let (removed_token, _) = list.remove(position);
+            if let Some(claims) = self
+                .service_request_claims
+                .lock()
+                .unwrap()
+                .get_mut(&service_id)
+            {
+                claims.retain(|_, owner| *owner != removed_token);
+            }
+            if list.is_empty() {
+                tokens.remove(&service_id);
+            }
+        }
+        *count = count.saturating_sub(1);
         if *count > 0 {
             return Ok(());
         }
         counts.remove(&service_id);
         self.service_initial_seqs
+            .lock()
+            .unwrap()
+            .remove(&service_id);
+        self.service_server_tokens
+            .lock()
+            .unwrap()
+            .remove(&service_id);
+        self.service_request_claims
             .lock()
             .unwrap()
             .remove(&service_id);

@@ -178,15 +178,21 @@ pub extern "C" fn qaxon_session_create(domain_id: i32) -> i64 {
     let node_id = new_node_id();
     let session = match create_session_with_quic_candidates(node_id, domain_id as u32) {
         Ok(session) => session,
-        Err(error)
-            if crate::security_mode::SecurityMode::from_env()
-                .map(|mode| mode == crate::security_mode::SecurityMode::Qkd)
-                .unwrap_or(true) =>
-        {
-            eprintln!("rmw_qaxon: QKD session creation failed closed: {}", error);
-            return -1;
-        }
         Err(error) => {
+            let tls_configured = crate::security_config::TlsCredentials::from_env(None)
+                .map(|credentials| credentials.is_some())
+                .unwrap_or(true);
+            let keystore_configured = std::env::var("ROS_SECURITY_KEYSTORE")
+                .map(|value| !value.trim().is_empty())
+                .unwrap_or(false);
+            let qkd_mode = crate::security_mode::SecurityMode::from_env()
+                .map(|mode| mode == crate::security_mode::SecurityMode::Qkd)
+                .unwrap_or(true);
+            let invalid_security = crate::security::validate_pre_daemon_runtime().is_err();
+            if tls_configured || keystore_configured || qkd_mode || invalid_security {
+                eprintln!("rmw_qaxon: session creation failed closed: {}", error);
+                return -1;
+            }
             eprintln!(
                 "rmw_qaxon: daemon-based session unavailable ({}), falling back",
                 error
@@ -814,6 +820,45 @@ pub extern "C" fn qaxon_session_publish_timestamp(
     }
 }
 #[no_mangle]
+pub extern "C" fn qaxon_session_create_subscription_with_qos_reader(
+    session_id: u64,
+    topic_name: *const c_char,
+    topic_type: *const c_char,
+    reliability: i32,
+    durability: i32,
+    history_kind: i32,
+    depth: i32,
+    deadline_s: u64,
+    deadline_ns: u32,
+    lifespan_s: u64,
+    lifespan_ns: u32,
+    liveliness: i32,
+    liveliness_lease_s: u64,
+    liveliness_lease_ns: u32,
+    initial_seq_out: *mut u64,
+    reader_token_out: *mut u64,
+) -> i64 {
+    create_subscription_ffi(
+        session_id,
+        topic_name,
+        topic_type,
+        reliability,
+        durability,
+        history_kind,
+        depth,
+        deadline_s,
+        deadline_ns,
+        lifespan_s,
+        lifespan_ns,
+        liveliness,
+        liveliness_lease_s,
+        liveliness_lease_ns,
+        initial_seq_out,
+        Some(reader_token_out),
+    )
+}
+
+#[no_mangle]
 pub extern "C" fn qaxon_session_create_subscription_with_qos(
     session_id: u64,
     topic_name: *const c_char,
@@ -830,6 +875,45 @@ pub extern "C" fn qaxon_session_create_subscription_with_qos(
     liveliness_lease_s: u64,
     liveliness_lease_ns: u32,
     initial_seq_out: *mut u64,
+) -> i64 {
+    create_subscription_ffi(
+        session_id,
+        topic_name,
+        topic_type,
+        reliability,
+        durability,
+        history_kind,
+        depth,
+        deadline_s,
+        deadline_ns,
+        lifespan_s,
+        lifespan_ns,
+        liveliness,
+        liveliness_lease_s,
+        liveliness_lease_ns,
+        initial_seq_out,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_subscription_ffi(
+    session_id: u64,
+    topic_name: *const c_char,
+    topic_type: *const c_char,
+    reliability: i32,
+    durability: i32,
+    history_kind: i32,
+    depth: i32,
+    deadline_s: u64,
+    deadline_ns: u32,
+    lifespan_s: u64,
+    lifespan_ns: u32,
+    liveliness: i32,
+    liveliness_lease_s: u64,
+    liveliness_lease_ns: u32,
+    initial_seq_out: *mut u64,
+    reader_token_out: Option<*mut u64>,
 ) -> i64 {
     if topic_name.is_null() || topic_type.is_null() {
         return -1;
@@ -871,11 +955,26 @@ pub extern "C" fn qaxon_session_create_subscription_with_qos(
         liveliness,
         liveliness_lease_duration,
     };
-    match with_session(session_id, |s| s.create_subscription(name, typ, hash, &qos)) {
-        Ok(handle) => {
+    let result = with_session(session_id, |s| {
+        if reader_token_out.is_some() {
+            s.create_subscription_with_reader(name, typ, hash, &qos)
+        } else {
+            s.create_subscription(name, typ, hash, &qos)
+                .map(|handle| (handle, 0))
+        }
+    });
+    match result {
+        Ok((handle, reader_token)) => {
             if !initial_seq_out.is_null() {
                 unsafe {
                     *initial_seq_out = handle.initial_seq;
+                }
+            }
+            if let Some(out) = reader_token_out {
+                if !out.is_null() {
+                    unsafe {
+                        *out = reader_token;
+                    }
                 }
             }
             handle.eventfd as i64
@@ -1051,7 +1150,7 @@ fn take_next_impl(
     let out_slice = unsafe { std::slice::from_raw_parts_mut(out, capacity) };
     match with_session(session_id, |s| {
         let result = s
-            .receive_next(hash, requested_seq, out_slice)
+            .receive_next_for_reader(hash, requested_seq, out_slice, reader_token)
             .map_err(|e| format!("receive_next: {}", e))?;
         // Advance the per-subscription cursor in the same session lock. A
         // second with_session call here added a global SESSIONS lock and an
@@ -1380,10 +1479,13 @@ pub extern "C" fn qaxon_session_set_enclave(session_id: u64, enclave: *const c_c
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     match sessions.get(&session_id) {
-        Some(session) => {
-            session.set_enclave(value);
-            0
-        }
+        Some(session) => match session.set_enclave_checked(value) {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("[rmw_qaxon] enclave '{}' rejected: {}", value, error);
+                -1
+            }
+        },
         None => -1,
     }
 }

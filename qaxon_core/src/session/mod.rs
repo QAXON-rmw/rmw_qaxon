@@ -14,8 +14,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-const SERVICE_REQUEST_PREFIX: &str = "__qaxon_service_request:";
-const SERVICE_RESPONSE_PREFIX: &str = "__qaxon_service_response:";
+pub(crate) const SERVICE_REQUEST_PREFIX: &str = "__qaxon_service_request:";
+pub(crate) const SERVICE_RESPONSE_PREFIX: &str = "__qaxon_service_response:";
 const DAEMON_PID_FILE: &str = "/tmp/qaxon_daemon.pid";
 
 fn daemon_pid_file_path() -> String {
@@ -969,6 +969,16 @@ pub struct Session {
     service_client_counts: Mutex<HashMap<ServiceId, usize>>,
     /// Service response subscriptions keyed by service ID.
     service_response_subs: Mutex<HashMap<ServiceId, Arc<LocalPubSub>>>,
+    /// Registered service-server endpoints: `service_id -> [(server_token, initial_seq)]`.
+    service_server_tokens: Mutex<HashMap<ServiceId, Vec<(u64, u64)>>>,
+    /// Request sequence -> owning server token per service. Used to make
+    /// several same-session servers sharing one request ring execute each
+    /// request exactly once.
+    service_request_claims: Mutex<HashMap<ServiceId, HashMap<u64, u64>>>,
+    /// Monotonic token for service-server endpoints.
+    next_service_server_token: AtomicU64,
+    /// Round-robin cursor across matching remote servers per service topic.
+    service_peer_cursor: Mutex<HashMap<TopicHash, usize>>,
     /// Monotonic per-session service request id returned to rcl/rclcpp.
     service_request_sequence: AtomicU64,
     /// Per-topic bandwidth rate limiters.
@@ -978,15 +988,24 @@ pub struct Session {
     /// True while the ACL engine has at least one rule. The default no-ACL
     /// deployment can then skip the per-publish name lookup and engine lock.
     acl_active: AtomicBool,
+    /// SROS2 keystore permission policy for this session's enclave.
+    security_policy: RwLock<Option<Arc<crate::security_config::EnclavePolicy>>>,
+    /// Fast path flag matching `security_policy.is_some()`.
+    security_active: AtomicBool,
     /// Cached graph state.
     graph_cache: GraphCache,
     /// Shared node name readable by the discovery background thread.
     node_name_shared: Arc<RwLock<String>>,
     /// Live ROS nodes registered on this context, in creation order. The
-    /// session has one discovery slot, but tracking the node names lets
-    /// `rmw_destroy_node` clear the graph entry once the last node is gone
-    /// instead of leaving a ghost node until the process exits.
+    /// session has one primary discovery slot plus one extra identity slot per
+    /// additional node so remote peers see every node, including nodes with no
+    /// endpoints. `node_identity_slots` tracks those extra slots.
     live_node_names: Mutex<Vec<(String, String)>>,
+    /// Additional discovery slots for live nodes other than the primary slot's
+    /// advertised identity: `(name, namespace, slot_index)`.
+    node_identity_slots: Mutex<Vec<(String, String, usize)>>,
+    /// Monotonic sequence for synthetic node ids assigned to identity slots.
+    next_node_identity_seq: AtomicU64,
     /// Monotonic endpoint sequence used to derive distinct GIDs for multiple
     /// publishers/subscriptions of the same topic in one session.
     next_endpoint_gid: AtomicU64,
@@ -1007,6 +1026,10 @@ pub struct Session {
     pub(crate) publisher_qos_cache: Arc<RwLock<HashMap<(u64, TopicHash), RemoteQos>>>,
     /// Cache of (node_id, topic_hash) → subscription RemoteQos.
     pub(crate) subscription_qos_cache: Arc<RwLock<HashMap<(u64, TopicHash), RemoteQos>>>,
+    /// Per-subscription QoS keyed by `(topic_hash, reader_token)` so several
+    /// subscriptions to one topic in the same session keep independent QoS
+    /// compatibility, lifespan, and backlog decisions.
+    pub(crate) subscription_reader_qos: Mutex<HashMap<(TopicHash, u64), RemoteQos>>,
     /// Duplicated graph guard condition eventfds to trigger on topology changes.
     pub(crate) graph_event_fds: Arc<RwLock<Vec<GraphEventFd>>>,
     /// Event monitor for deadline/liveliness.
@@ -1109,13 +1132,21 @@ impl Session {
             service_request_pubs: Mutex::new(HashMap::new()),
             service_client_counts: Mutex::new(HashMap::new()),
             service_response_subs: Mutex::new(HashMap::new()),
+            service_server_tokens: Mutex::new(HashMap::new()),
+            service_request_claims: Mutex::new(HashMap::new()),
+            next_service_server_token: AtomicU64::new(1),
+            service_peer_cursor: Mutex::new(HashMap::new()),
             service_request_sequence: AtomicU64::new(1),
             publishers_budget: Mutex::new(HashMap::new()),
             acl_engine: Mutex::new(acl_engine),
             acl_active,
+            security_policy: RwLock::new(None),
+            security_active: AtomicBool::new(false),
             graph_cache: GraphCache::new(&node_name),
             node_name_shared,
             live_node_names: Mutex::new(Vec::new()),
+            node_identity_slots: Mutex::new(Vec::new()),
+            next_node_identity_seq: AtomicU64::new(1),
             next_endpoint_gid: AtomicU64::new(1),
             known_addrs: Arc::new(RwLock::new(HashMap::new())),
             published_topics: Arc::new(RwLock::new(Vec::new())),
@@ -1124,6 +1155,7 @@ impl Session {
             topic_type_cache: Arc::new(RwLock::new(HashMap::new())),
             publisher_qos_cache: Arc::new(RwLock::new(HashMap::new())),
             subscription_qos_cache: Arc::new(RwLock::new(HashMap::new())),
+            subscription_reader_qos: Mutex::new(HashMap::new()),
             graph_event_fds: Arc::new(RwLock::new(Vec::new())),
             event_monitor,
             event_monitor_thread: Mutex::new(event_monitor_thread),
@@ -3163,9 +3195,12 @@ mod tests {
         session
             .create_publisher(allowed, "t", fxhash(allowed), &qos)
             .unwrap();
-        session
-            .create_publisher(denied, "t", fxhash(denied), &qos)
-            .unwrap();
+        assert!(
+            session
+                .create_publisher(denied, "t", fxhash(denied), &qos)
+                .is_err(),
+            "endpoint creation must enforce publish ACLs"
+        );
         assert!(
             session.publish(fxhash(allowed), b"ok").is_ok(),
             "name-glob ACL must allow matching topic"
@@ -3625,7 +3660,10 @@ mod tests {
         let handle = session
             .publisher_event_handle(0xdead, EventKind::DeadlineMissed)
             .expect("deadline event handle");
-        std::thread::sleep(Duration::from_millis(120));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while session.event_count(handle) == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert!(session.event_count(handle) > 0);
         cleanup_topic_shm(0xdead);
     }
@@ -3779,5 +3817,109 @@ mod tests {
         drop(session);
         drop(compatible);
         cleanup_topic_shm(hash);
+    }
+
+    #[test]
+    fn same_session_subscriptions_keep_independent_qos() {
+        let topic = "/qaxon_dual_subscription_qos";
+        let hash = fxhash(topic);
+        cleanup_topic_shm(hash);
+        let session = Session::new(0x9003, 0);
+        let publisher_qos = QosProfile::default_sensor(); // best effort
+        let reliable_qos = QosProfile::default_command(); // reliable
+        session
+            .create_publisher(topic, "std_msgs/msg/String", hash, &publisher_qos)
+            .unwrap();
+        let (_reliable_handle, reliable_token) = session
+            .create_subscription_with_reader(topic, "std_msgs/msg/String", hash, &reliable_qos)
+            .unwrap();
+        let (best_effort_handle, best_effort_token) = session
+            .create_subscription_with_reader(topic, "std_msgs/msg/String", hash, &publisher_qos)
+            .unwrap();
+        assert_ne!(reliable_token, best_effort_token);
+        session.publish(hash, b"dual").unwrap();
+        let mut out = [0u8; 64];
+        let err = session
+            .receive_next_for_reader(hash, 0, &mut out, reliable_token)
+            .unwrap_err();
+        assert!(err.contains("qos incompatible"), "unexpected error: {err}");
+        let (size, _start, _next) = session
+            .receive_next_for_reader(hash, 0, &mut out, best_effort_token)
+            .unwrap();
+        assert_eq!(&out[..size], b"dual");
+        session.unregister_subscription_reader(hash, reliable_token);
+        session.unregister_subscription_reader(hash, best_effort_token);
+        let _ = best_effort_handle;
+        drop(session);
+        cleanup_topic_shm(hash);
+    }
+
+    #[test]
+    fn same_session_service_servers_claim_requests_once() {
+        use crate::session::service::ServiceRequestTake;
+        let service_id = 0x5e55_0001u64;
+        let session = Session::new(0x9004, 0);
+        let qos = QosProfile::default_command();
+        let (token_a, initial_a) = session
+            .create_named_service_with_token(
+                service_id,
+                "/qaxon_dual_service",
+                "example_interfaces/srv/AddTwoInts",
+                &qos,
+                None,
+            )
+            .unwrap();
+        let (token_b, initial_b) = session
+            .create_named_service_with_token(
+                service_id,
+                "/qaxon_dual_service",
+                "example_interfaces/srv/AddTwoInts",
+                &qos,
+                None,
+            )
+            .unwrap();
+        assert_ne!(token_a, token_b);
+        let client_topic = crate::session::local_channel_name(0, service_request_topic(service_id));
+        session
+            .create_named_client(
+                service_id,
+                "/qaxon_dual_service",
+                "example_interfaces/srv/AddTwoInts",
+                &qos,
+            )
+            .unwrap();
+        session.send_request(service_id, b"first").unwrap();
+        session.send_request(service_id, b"second").unwrap();
+        let mut out = [0u8; 64];
+        let first = session
+            .take_request_for_server_token(service_id, initial_a, &mut out, token_a)
+            .unwrap();
+        let first_seq = match first {
+            ServiceRequestTake::Taken { size, next_seq, .. } => {
+                assert_eq!(&out[..size], b"first");
+                next_seq
+            }
+            other => panic!("expected first request, got {other:?}"),
+        };
+        let second = session
+            .take_request_for_server_token(service_id, initial_b, &mut out, token_b)
+            .unwrap();
+        match second {
+            ServiceRequestTake::Taken { size, .. } => assert_eq!(&out[..size], b"second"),
+            other => panic!("second server must receive only the unclaimed request: {other:?}"),
+        }
+        let exhausted = session
+            .take_request_for_server_token(service_id, first_seq, &mut out, token_a)
+            .unwrap();
+        assert!(
+            matches!(exhausted, ServiceRequestTake::NoData { .. }),
+            "first server must not re-execute the request claimed by the second"
+        );
+        drop(session);
+        crate::local::remove_ring_storage(&client_topic);
+        crate::local::remove_ring_storage(&crate::session::local_channel_name(
+            0,
+            service_response_topic(service_id),
+        ));
     }
 }

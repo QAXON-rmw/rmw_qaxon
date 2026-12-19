@@ -104,7 +104,7 @@ wait_for_pid_exit() {
 echo "== rmw_qaxon stress scenarios (${ROS_DISTRO}, RMW=${RMW_IMPLEMENTATION}) =="
 
 # 1) Publisher/subscriber kill and respawn.
-echo "-- 1/10 pub/sub kill-respawn"
+echo "-- 1/13 pub/sub kill-respawn"
 reset_state
 sub1_log="$log_dir/sub1.log"
 python3 "$helper" sub --topic /qaxon_stress/kill --count 1000 --timeout 25 --print \
@@ -141,7 +141,7 @@ grep -q "SUB_COUNT 5" "$sub2_log" || fail "respawned subscriber count mismatch"
 echo "  [ok] pub/sub kill-respawn"
 
 # 2) Service server kill and respawn.
-echo "-- 2/10 service kill-respawn"
+echo "-- 2/13 service kill-respawn"
 reset_state
 srv1_log="$log_dir/service1.log"
 python3 "$helper" service-server --service /qaxon_stress/add_two_ints >"$srv1_log" 2>&1 &
@@ -165,7 +165,7 @@ result="$(python3 "$helper" service-client --service /qaxon_stress/add_two_ints 
 echo "  [ok] service kill-respawn"
 
 # 3) Action server kill and respawn (when action_tutorials_interfaces is installed).
-echo "-- 3/10 action kill-respawn"
+echo "-- 3/13 action kill-respawn"
 if ! python3 -c "import action_tutorials_interfaces" >/dev/null 2>&1; then
   echo "  [skip] action_tutorials_interfaces not installed"
 else
@@ -195,7 +195,7 @@ else
 fi
 
 # 4) Daemon SIGKILL recovery while pub/sub is active.
-echo "-- 4/10 daemon SIGKILL recovery"
+echo "-- 4/13 daemon SIGKILL recovery"
 reset_state
 daemon_sub_log="$log_dir/daemon_sub.log"
 python3 "$helper" sub --topic /qaxon_stress/daemon --count 1000 --timeout 30 --print \
@@ -226,7 +226,7 @@ wait_for_log "$daemon_sub_log" "GOT id=40" 15 ||
 echo "  [ok] daemon SIGKILL recovery (pid ${old_daemon_pid} -> ${new_daemon_pid})"
 
 # 5) Graceful node removal clears node and topic ghosts.
-echo "-- 5/10 ghost node removal"
+echo "-- 5/13 ghost node removal"
 reset_state
 ghost_log="$log_dir/ghost.log"
 python3 "$helper" param-node --name qaxon_stress_ghost --value 9 >"$ghost_log" 2>&1 &
@@ -251,7 +251,7 @@ fi
 echo "  [ok] ghost node removal"
 
 # 6) Overflow topic registration beyond the inline per-node table.
-echo "-- 6/10 overflow topics"
+echo "-- 6/13 overflow topics"
 reset_state
 export QAXON_MAX_MESSAGE_SIZE=1024
 overflow_log="$log_dir/overflow.log"
@@ -269,7 +269,7 @@ unset QAXON_MAX_MESSAGE_SIZE
 echo "  [ok] overflow topics"
 
 # 7) Large multi-slot payload across processes.
-echo "-- 7/10 large multi-slot payload"
+echo "-- 7/13 large multi-slot payload"
 reset_state
 export QAXON_TOPIC_RING_MB=1
 large_size=614400
@@ -291,7 +291,7 @@ unset QAXON_TOPIC_RING_MB
 echo "  [ok] large multi-slot payload"
 
 # 8) Parameter get/set round trip.
-echo "-- 8/10 parameters"
+echo "-- 8/13 parameters"
 reset_state
 param_log="$log_dir/param.log"
 python3 "$helper" param-node --name qaxon_stress_params --value 7 >"$param_log" 2>&1 &
@@ -310,7 +310,7 @@ get_out="$(timeout 10 ros2 param get /qaxon_stress_params stress_int 2>&1)" ||
 echo "  [ok] parameters"
 
 # 9) QoS incompatibility filtering (same host).
-echo "-- 9/10 QoS incompatibility"
+echo "-- 9/13 QoS incompatibility"
 reset_state
 qos_best_log="$log_dir/qos_best.log"
 qos_rel_log="$log_dir/qos_rel.log"
@@ -334,7 +334,7 @@ grep -q "SUB_COUNT 0" "$qos_rel_log" ||
 echo "  [ok] QoS incompatibility"
 
 # 10) Content filter evaluation (C-introspection typed take path).
-echo "-- 10/10 content filter"
+echo "-- 10/13 content filter"
 reset_state
 filter_log="$log_dir/filter.log"
 python3 "$helper" sub-int --topic /qaxon_stress/filter --filter "data > 5"   --count 4 --min-value 6 --require-count --timeout 10 >"$filter_log" 2>&1 &
@@ -345,5 +345,109 @@ wait "$filter_pid" || fail "content filter subscriber failed: $(cat "$filter_log
 grep -qE "FILTER_VALUES \[6, 7, 8, 9\]" "$filter_log" ||
   fail "content filter delivered unexpected values: $(cat "$filter_log")"
 echo "  [ok] content filter"
+
+# 11) Per-subscription QoS in one process.
+echo "-- 11/13 per-subscription QoS"
+reset_state
+two_log="$log_dir/two_subs.log"
+python3 "$helper" sub-two --topic /qaxon_stress/two_qos --count 5 --timeout 10 \
+  --require-count >"$two_log" 2>&1 &
+two_pid=$!
+pids+=("$two_pid")
+sleep 1
+python3 "$helper" pub --topic /qaxon_stress/two_qos --qos best_effort --count 5 \
+  --rate 20 --wait-subscribers 1 --timeout 10 >"$log_dir/two_pub.log" 2>&1 ||
+  fail "per-subscription QoS publisher failed"
+wait "$two_pid" || fail "per-subscription QoS subscribers failed: $(cat "$two_log")"
+grep -q "TWO_SUB reliable=0 best_effort=5" "$two_log" ||
+  fail "per-subscription QoS leaked best-effort samples to reliable subscriber: $(cat "$two_log")"
+echo "  [ok] per-subscription QoS"
+
+# 12) Nested/array fields, %N parameters, and fail-closed invalid filters.
+echo "-- 12/13 content filter paths and parameters"
+reset_state
+pose_sub_log="$log_dir/pose_sub.log"
+python3 "$helper" sub-pose --topic /qaxon_stress/pose --count 4 --timeout 10 \
+  --require-count \
+  --filter "pose.position.x >= %0 AND header.frame_id = 'a OR b'" \
+  --filter-param 6 >"$pose_sub_log" 2>&1 &
+pose_sub_pid=$!
+pids+=("$pose_sub_pid")
+sleep 1
+python3 "$helper" pub-pose --topic /qaxon_stress/pose --count 10 --rate 20 \
+  --wait-subscribers 1 --timeout 10 >"$log_dir/pose_pub.log" 2>&1 ||
+  fail "nested content filter publisher failed"
+wait "$pose_sub_pid" || fail "nested content filter subscriber failed: $(cat "$pose_sub_log")"
+grep -q "FILTER_POSES \[6.0, 7.0, 8.0, 9.0\]" "$pose_sub_log" ||
+  fail "nested content filter delivered unexpected poses: $(cat "$pose_sub_log")"
+
+array_sub_log="$log_dir/array_sub.log"
+python3 "$helper" sub-array --topic /qaxon_stress/array --count 4 --timeout 10 \
+  --require-count --filter "data[0] >= %0" --filter-param 6 \
+  >"$array_sub_log" 2>&1 &
+array_sub_pid=$!
+pids+=("$array_sub_pid")
+sleep 1
+python3 "$helper" pub-array --topic /qaxon_stress/array --count 10 --rate 20 \
+  --wait-subscribers 1 --timeout 10 >"$log_dir/array_pub.log" 2>&1 ||
+  fail "array content filter publisher failed"
+wait "$array_sub_pid" || fail "array content filter subscriber failed: $(cat "$array_sub_log")"
+grep -q "FILTER_ARRAYS \[\[6, 1006\], \[7, 1007\], \[8, 1008\], \[9, 1009\]\]" "$array_sub_log" ||
+  fail "array content filter delivered unexpected values: $(cat "$array_sub_log")"
+
+invalid_log="$log_dir/filter_invalid.log"
+python3 "$helper" sub-int --topic /qaxon_stress/invalid_filter --count 1 --timeout 3 \
+  --filter "unknown_field > 1" --expect-reject >"$invalid_log" 2>&1 ||
+  fail "unknown content filter path was not rejected: $(cat "$invalid_log")"
+grep -q "FILTER_REJECTED" "$invalid_log" ||
+  fail "unknown content filter path did not report rejection: $(cat "$invalid_log")"
+echo "  [ok] content filter paths and parameters"
+
+# 13) Multiple ROS nodes and duplicate service servers in one process.
+echo "-- 13/13 multi-node discovery and single-execution services"
+reset_state
+multi_node_log="$log_dir/multi_node.log"
+python3 "$helper" multi-node --names qaxon_multi_a,qaxon_multi_b \
+  --prefix /qaxon_multi --duration 14 >"$multi_node_log" 2>&1 &
+multi_node_pid=$!
+pids+=("$multi_node_pid")
+wait_for_log "$multi_node_log" "MULTI_NODE_READY" 10 ||
+  fail "multi-node helper did not start: $(cat "$multi_node_log")"
+sleep 2
+ros2 node list --no-daemon >"$log_dir/multi_nodes.log" 2>&1 || true
+grep -q "/qaxon_multi_a" "$log_dir/multi_nodes.log" ||
+  fail "first node missing from discovery: $(cat "$log_dir/multi_nodes.log")"
+grep -q "/qaxon_multi_b" "$log_dir/multi_nodes.log" ||
+  fail "second node missing from discovery: $(cat "$log_dir/multi_nodes.log")"
+topic_list="$(ros2 topic list --no-daemon 2>&1 || true)"
+[[ "$topic_list" == *"/qaxon_multi/node1"* ]] ||
+  fail "second node's topic missing from discovery: $topic_list"
+kill -TERM "$multi_node_pid" 2>/dev/null || true
+wait "$multi_node_pid" 2>/dev/null || true
+
+multi_srv_log="$log_dir/multi_srv.log"
+python3 "$helper" multi-service-server --service /qaxon_stress/multi_add \
+  --calls 4 --timeout 15 >"$multi_srv_log" 2>&1 &
+multi_srv_pid=$!
+pids+=("$multi_srv_pid")
+wait_for_log "$multi_srv_log" "MULTI_SERVICE_READY" 10 ||
+  fail "multi-service server did not start: $(cat "$multi_srv_log")"
+result="$(python3 "$helper" multi-service-client --service /qaxon_stress/multi_add \
+  --calls 4 --timeout 15)" || fail "multi-service client failed: $result"
+[[ "$result" == *"MULTI_SERVICE_CLIENT completed=4"* ]] ||
+  fail "unexpected multi-service client result: $result"
+wait "$multi_srv_pid" || fail "multi-service server failed: $(cat "$multi_srv_log")"
+grep -q "MULTI_SERVICE counts=" "$multi_srv_log" ||
+  fail "multi-service server missing counts: $(cat "$multi_srv_log")"
+counts_line="$(grep -o 'MULTI_SERVICE counts=\[[0-9]*, [0-9]*\]' "$multi_srv_log" | tail -n 1)"
+python3 - "$counts_line" <<'PYEOF' || fail "service request executed more or fewer than once: $multi_srv_log"
+import re, sys
+match = re.search(r"counts=\[(\d+), (\d+)\]", sys.argv[1] or "")
+if not match:
+    raise SystemExit(1)
+if int(match.group(1)) + int(match.group(2)) != 4:
+    raise SystemExit(1)
+PYEOF
+echo "  [ok] multi-node discovery and single-execution services"
 
 echo "== all rmw_qaxon stress scenarios passed =="

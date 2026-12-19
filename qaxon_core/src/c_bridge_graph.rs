@@ -1720,9 +1720,9 @@ pub extern "C" fn qaxon_session_set_content_filter(
     topic: *const c_char,
     name: *const c_char,
     expression: *const c_char,
-    _params_keys: *const *const c_char,
-    _params_values: *const *const c_char,
-    _params_count: usize,
+    params_keys: *const *const c_char,
+    params_values: *const *const c_char,
+    params_count: usize,
 ) -> i32 {
     if topic.is_null() || name.is_null() || expression.is_null() {
         return -1;
@@ -1736,8 +1736,28 @@ pub extern "C" fn qaxon_session_set_content_filter(
     let Ok(expr_str) = (unsafe { CStr::from_ptr(expression) }).to_str() else {
         return -1;
     };
+    let mut parameters = HashMap::new();
+    if params_count > 0 {
+        if params_keys.is_null() || params_values.is_null() || params_count > 1024 {
+            return -1;
+        }
+        for index in 0..params_count {
+            let key = unsafe { *params_keys.add(index) };
+            let value = unsafe { *params_values.add(index) };
+            if key.is_null() || value.is_null() {
+                return -1;
+            }
+            let Ok(key) = (unsafe { CStr::from_ptr(key) }).to_str() else {
+                return -1;
+            };
+            let Ok(value) = (unsafe { CStr::from_ptr(value) }).to_str() else {
+                return -1;
+            };
+            parameters.insert(key.to_string(), value.to_string());
+        }
+    }
     match with_session(session_id, |s| {
-        s.set_content_filter(topic_str, name_str, expr_str, HashMap::new());
+        s.set_content_filter(topic_str, name_str, expr_str, parameters);
         Ok(())
     }) {
         Ok(_) => 0,

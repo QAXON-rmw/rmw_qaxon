@@ -1,6 +1,7 @@
 //! Ring bridge: relays topic samples between SHM rings and peer hosts.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,17 +24,22 @@ pub enum TopicKind {
 impl TopicKind {
     /// Which of the candidate hosts should receive a sample.
     pub fn select_hosts(self, candidates: &[u64]) -> Vec<u64> {
+        self.select_hosts_for_seq(candidates, 0)
+    }
+
+    /// Pick the target hosts for one sample. Service requests rotate through
+    /// matching remote hosts (load balancing) while still executing on exactly
+    /// one server; pub/sub and responses fan out.
+    pub fn select_hosts_for_seq(self, candidates: &[u64], seq: u64) -> Vec<u64> {
         match self {
-            // A service request must execute on exactly one remote server; the
-            // current implementation also picks one remote peer.
-            TopicKind::ServiceRequest => candidates
-                .iter()
-                .copied()
-                .min()
-                .map(|host| vec![host])
-                .unwrap_or_default(),
-            // Pub/sub and responses are filtered by the subscriber (responses
-            // by client GID), so relaying to every matching host is safe.
+            TopicKind::ServiceRequest => {
+                if candidates.is_empty() {
+                    Vec::new()
+                } else {
+                    let index = (seq as usize) % candidates.len();
+                    vec![candidates[index]]
+                }
+            }
             TopicKind::PubSub | TopicKind::ServiceResponse => candidates.to_vec(),
         }
     }
@@ -151,6 +157,8 @@ pub struct TopicBridge {
     hosts: Vec<u64>,
     policy: RelayPolicy,
     state: Arc<Mutex<TopicState>>,
+    /// Round-robin index for service-request host selection.
+    service_rr: AtomicUsize,
 }
 
 impl TopicBridge {
@@ -170,7 +178,17 @@ impl TopicBridge {
                 skip: InjectedSkip::new(),
                 pending: 0,
             })),
+            service_rr: AtomicUsize::new(0),
         }
+    }
+
+    /// Pick one target host for the next service request sample.
+    pub fn next_service_targets(&self) -> Vec<u64> {
+        if self.hosts.is_empty() {
+            return Vec::new();
+        }
+        let index = self.service_rr.fetch_add(1, Ordering::Relaxed) % self.hosts.len();
+        vec![self.hosts[index]]
     }
 
     /// Remote daemon ids the outbound sink should forward this topic to.
@@ -985,9 +1003,9 @@ impl RingBridge {
         // this method shared avoids a second lock around the whole bridge.
         let mut total = 0usize;
         for ((domain, topic), bridge) in &self.topics {
-            // Apply the per-kind host policy once per topic: a service request
-            // must reach exactly one host, while pub/sub and responses fan out.
-            let targets = bridge.kind().select_hosts(bridge.hosts());
+            // Service requests rotate one target host per sample; pub/sub and
+            // responses fan out to all matching hosts.
+            let fixed_targets = bridge.kind().select_hosts(bridge.hosts());
             let policy = bridge.policy;
             if matches!(
                 bridge.kind(),
@@ -999,13 +1017,18 @@ impl RingBridge {
                     topic,
                     bridge.kind(),
                     bridge.hosts(),
-                    targets
+                    fixed_targets
                 );
             }
             let mut batches = 0;
             loop {
                 let forwarded =
                     bridge.drain_admitted_with_meta(&mut |data, source_qos, source_gid| {
+                        let targets = if bridge.kind() == TopicKind::ServiceRequest {
+                            bridge.next_service_targets()
+                        } else {
+                            fixed_targets.clone()
+                        };
                         if !(self.admit)(*domain, *topic, &targets, policy, &data) {
                             return false;
                         }
@@ -1970,8 +1993,17 @@ mod ring_bridge_tests {
         let got = seen.lock().unwrap().clone();
         assert_eq!(
             got,
-            vec![(0x2006u32, 0xaau64, vec![3u64])],
-            "a service request must only target the selected host"
+            vec![(0x2006u32, 0xaau64, vec![9u64])],
+            "a service request must target exactly one host"
+        );
+        ring.publish(b"req2").unwrap();
+        bridge.pump();
+        let got = seen.lock().unwrap().clone();
+        assert_eq!(got.len(), 2);
+        assert_eq!(
+            got[1].2,
+            vec![3u64],
+            "the next request rotates to another host"
         );
     }
 }
@@ -1981,11 +2013,23 @@ mod topic_kind_tests {
     use super::TopicKind;
 
     #[test]
-    fn service_request_targets_one_host() {
+    fn service_request_targets_one_host_and_rotates() {
         assert_eq!(
-            TopicKind::ServiceRequest.select_hosts(&[9, 3, 7]),
-            vec![3],
-            "lowest daemon id only, to avoid multi-execution"
+            TopicKind::ServiceRequest.select_hosts_for_seq(&[9, 3, 7], 0),
+            vec![9]
+        );
+        assert_eq!(
+            TopicKind::ServiceRequest.select_hosts_for_seq(&[9, 3, 7], 1),
+            vec![3]
+        );
+        assert_eq!(
+            TopicKind::ServiceRequest.select_hosts_for_seq(&[9, 3, 7], 2),
+            vec![7]
+        );
+        assert_eq!(
+            TopicKind::ServiceRequest.select_hosts_for_seq(&[9, 3, 7], 3),
+            vec![9],
+            "requests must rotate across all matching servers without fan-out"
         );
     }
 
@@ -1999,11 +2043,16 @@ mod topic_kind_tests {
     }
 
     #[test]
-    fn service_request_selection_is_order_independent() {
-        assert_eq!(
-            TopicKind::ServiceRequest.select_hosts(&[7, 3, 9]),
-            TopicKind::ServiceRequest.select_hosts(&[9, 3, 7])
-        );
+    fn service_request_selection_is_balanced() {
+        let mut counts = std::collections::HashMap::new();
+        for seq in 0..30u64 {
+            let selected = TopicKind::ServiceRequest.select_hosts_for_seq(&[9, 3, 7], seq);
+            assert_eq!(selected.len(), 1);
+            *counts.entry(selected[0]).or_insert(0) += 1;
+        }
+        assert_eq!(counts.get(&9), Some(&10));
+        assert_eq!(counts.get(&3), Some(&10));
+        assert_eq!(counts.get(&7), Some(&10));
     }
 
     #[test]

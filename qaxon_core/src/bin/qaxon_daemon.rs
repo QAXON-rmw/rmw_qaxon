@@ -2053,7 +2053,14 @@ fn main() {
         r.store(false, Ordering::SeqCst);
     });
 
-    let mut node_id = daemon_node_id();
+    let mut node_id = match qaxon_core::security_config::local_daemon_id_from_tls(None) {
+        Ok(Some(id)) => id,
+        Ok(None) => daemon_node_id(),
+        Err(error) => {
+            eprintln!("qaxon_daemon: invalid TLS configuration: {error}");
+            process::exit(1);
+        }
+    };
     qaxon_core::trace::init();
     let security_mode = match SecurityMode::from_env() {
         Ok(mode) => mode,
@@ -2102,6 +2109,7 @@ fn main() {
         process::exit(1);
     }
     eprintln!("qaxon_daemon: security mode {}", security_mode.name());
+    qaxon_core::security_config::warn_if_unauthenticated();
     let local_gateway_version = if qaxon_core::session::gateway_enabled() {
         qaxon_core::broker::GATEWAY_VERSION
     } else {
@@ -2129,7 +2137,19 @@ fn main() {
             if old_id != 0 {
                 // Keep the host identity across a crash. Peers and brokers
                 // can then update the endpoint for the same host instead of
-                // waiting for a fresh daemon id to propagate.
+                // waiting for a fresh daemon id to propagate. With mTLS the
+                // identity is certificate-derived, so a different certificate
+                // must not inherit the previous host id.
+                if qaxon_core::security_config::local_daemon_id_from_tls(None)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|tls_id| tls_id != old_id)
+                {
+                    eprintln!(
+                        "qaxon_daemon: existing discovery segment belongs to a different TLS identity; remove it before starting"
+                    );
+                    std::process::exit(1);
+                }
                 node_id = old_id;
             }
             let mut kept = 0usize;
@@ -2268,6 +2288,9 @@ fn main() {
     let shm_quic = shm.clone();
     let qkd_accept = qkd_manager.clone();
     let security_mode_accept = security_mode;
+    let tls_auth_accept =
+        qaxon_core::security_config::tls_configured() && security_mode != SecurityMode::Qkd;
+    let local_daemon_id_accept = shm.header().daemon_id;
     // Bound the number of concurrently served peer connections so a flood of
     // QUIC connections cannot pin unbounded tasks/streams in the daemon.
     let active_connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2289,6 +2312,8 @@ fn main() {
                         let shm = shm_quic.clone();
                         let qkd = qkd_accept.clone();
                         let mode = security_mode_accept;
+                        let tls_auth = tls_auth_accept;
+                        let local_daemon_id = local_daemon_id_accept;
                         let active = active_connections.clone();
                         tokio::spawn(async move {
                             let prev = active.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2300,23 +2325,51 @@ fn main() {
                             match incoming.await {
                                 Ok(connection) => {
                                     eprintln!("qaxon_daemon: peer QUIC connection accepted");
+                                    let peer_identity = qaxon_core::security_config::peer_identity_from_connection(&connection);
+                                    let authenticated_peer = if tls_auth {
+                                        match peer_identity.as_ref() {
+                                            Some(identity) => Some(identity.daemon_id),
+                                            None => {
+                                                qaxon_core::security_config::audit_event(
+                                                    "peer_rejected",
+                                                    "daemon sync connection has no client certificate",
+                                                );
+                                                eprintln!("qaxon_daemon: rejected graph sync connection without an authenticated peer certificate");
+                                                connection.close((0u32).into(), b"missing client certificate");
+                                                return;
+                                            }
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    let mut last_sync_sequence = 0u64;
                                     while let Ok(stream) = connection.accept_bi().await {
                                         let (mut send, mut recv) = stream;
                                         match recv.read_to_end(1048576).await {
                                             Ok(data) => {
-                                                let sync_allowed = if mode == SecurityMode::Qkd {
-                                                    match
-                                                        (
-                                                            qkd.as_ref(),
-                                                            qaxon_core::daemon::peer_sync::sync_request_daemon_id(
-                                                                &data
-                                                            ),
-                                                        )
-                                                    {
-                                                        (
-                                                            Some(manager),
-                                                            Ok(Some(remote_daemon_id)),
-                                                        ) =>
+                                                let is_ping = data.first() == Some(&0x04);
+                                                let sender_daemon_id = if is_ping {
+                                                    None
+                                                } else {
+                                                    qaxon_core::daemon::peer_sync::decode_sync_request_frame(&data)
+                                                        .ok()
+                                                        .map(|frame| frame.sender_daemon_id)
+                                                };
+                                                if let Some(expected) = authenticated_peer {
+                                                    if !is_ping && sender_daemon_id != Some(expected) {
+                                                        qaxon_core::security_config::audit_event(
+                                                            "graph_sync_rejected",
+                                                            "sync frame sender does not match authenticated peer identity",
+                                                        );
+                                                        eprintln!("qaxon_daemon: rejected graph sync whose sender does not match the authenticated certificate identity");
+                                                        continue;
+                                                    }
+                                                }
+                                                let sync_allowed = if is_ping {
+                                                    true
+                                                } else if mode == SecurityMode::Qkd {
+                                                    match (qkd.as_ref(), sender_daemon_id) {
+                                                        (Some(manager), Some(remote_daemon_id)) =>
                                                             manager.has_active_session(
                                                                 remote_daemon_id
                                                             ),
@@ -2328,16 +2381,22 @@ fn main() {
                                                 if sync_allowed {
                                                     if
                                                         let Err(error) =
-                                                            qaxon_core::daemon::peer_sync::handle_sync_message(
+                                                            qaxon_core::daemon::peer_sync::handle_sync_message_authenticated(
                                                                 &shm,
-                                                                0,
+                                                                local_daemon_id,
                                                                 &data,
-                                                                &mut send
+                                                                &mut send,
+                                                                authenticated_peer,
+                                                                &mut last_sync_sequence,
                                                             ).await
                                                     {
                                                         eprintln!("qaxon_daemon: sync handler error: {}", error);
                                                     }
                                                 } else {
+                                                    qaxon_core::security_config::audit_event(
+                                                        "graph_sync_rejected",
+                                                        "rejected graph sync without an active QKD TLS session",
+                                                    );
                                                     eprintln!(
                                                         "qaxon_daemon: rejected graph sync without an active QKD TLS session"
                                                     );
@@ -2545,6 +2604,7 @@ fn main() {
             std::collections::HashMap::new();
         let mut peer_resync: std::collections::HashMap<u64, Instant> =
             std::collections::HashMap::new();
+        let sync_frame_seq = std::sync::atomic::AtomicU64::new(1);
 
         while r3.load(Ordering::SeqCst) {
             while let Ok(control) = qkd_control_rx.try_recv() {
@@ -2750,6 +2810,8 @@ fn main() {
                     .qkd_sae_id
                     .clone()
                     .or_else(|| fallback_peer_sae.clone());
+                let tls_auth = tls_auth_accept;
+                let sync_frame_seq_ref = &sync_frame_seq;
                 let sync_succeeded = rt.block_on(async move {
                     if let Some(manager) = qkd.as_ref() {
                         if !manager.has_active_session(daemon_id_val) {
@@ -2791,7 +2853,7 @@ fn main() {
                     }
 
                     let connecting = match configure_client_for_daemon(Some(daemon_id_val)) {
-                        Ok(config) => daemon_clone.connect_with(config, peer_addr, "qaxon"),
+                        Ok(config) => daemon_clone.connect_with(config, peer_addr, &qaxon_core::security_config::tls_server_name()),
                         Err(error) => {
                             eprintln!(
                                 "qaxon_daemon: client security config for daemon {} failed: {}",
@@ -2805,6 +2867,34 @@ fn main() {
                         Ok(connecting) => {
                             match tokio::time::timeout(Duration::from_secs(5), connecting).await {
                                 Ok(Ok(connection)) => {
+                                    let peer_identity = qaxon_core::security_config::peer_identity_from_connection(&connection);
+                                    match (tls_auth, peer_identity) {
+                                        (true, Some(identity)) if identity.daemon_id != daemon_id_val => {
+                                            qaxon_core::security_config::audit_event(
+                                                "peer_rejected",
+                                                &format!(
+                                                    "certificate identity daemon {} does not match discovered daemon {}",
+                                                    identity.daemon_id, daemon_id_val
+                                                ),
+                                            );
+                                            eprintln!(
+                                                "qaxon_daemon: certificate identity daemon {} does not match peer daemon {}",
+                                                identity.daemon_id, daemon_id_val
+                                            );
+                                            connection.close((0u32).into(), b"peer identity mismatch");
+                                            return false;
+                                        }
+                                        (true, None) => {
+                                            qaxon_core::security_config::audit_event(
+                                                "peer_rejected",
+                                                "peer did not present a client certificate",
+                                            );
+                                            eprintln!("qaxon_daemon: peer daemon {} did not present a certificate", daemon_id_val);
+                                            connection.close((0u32).into(), b"missing peer certificate");
+                                            return false;
+                                        }
+                                        _ => {}
+                                    }
                                     let mut synced_all = true;
                                     eprintln!("qaxon_daemon: QUIC connected to peer daemon {}", daemon_id_val);
                                     for domain_id in &intersection_domains {
@@ -2813,10 +2903,12 @@ fn main() {
                                                 &shm,
                                                 *domain_id
                                             );
+                                        let sequence = sync_frame_seq_ref.fetch_add(1, Ordering::Relaxed);
                                         let req =
-                                            qaxon_core::daemon::peer_sync::encode_sync_request_with_nodes(
+                                            qaxon_core::daemon::peer_sync::encode_sync_request_frame(
                                                 *domain_id,
                                                 local_daemon_id,
+                                                sequence,
                                                 &local_nodes
                                             );
                                         match connection.open_bi().await {
@@ -2830,11 +2922,31 @@ fn main() {
                                                 match recv.read_to_end(1048576).await {
                                                     Ok(resp_data) => {
                                                         match
-                                                            qaxon_core::daemon::peer_sync::decode_sync_response(
+                                                            qaxon_core::daemon::peer_sync::decode_sync_response_frame(
                                                                 &resp_data
                                                             )
                                                         {
-                                                            Ok((dom, nodes)) => {
+                                                            Ok(frame) if frame.sender_daemon_id != daemon_id_val || frame.sequence != sequence || frame.domain_id != *domain_id => {
+                                                                synced_all = false;
+                                                                qaxon_core::security_config::audit_event(
+                                                                    "graph_sync_rejected",
+                                                                    &format!(
+                                                                        "response identity/sequence mismatch from daemon {} (sender={}, seq={}, expected_seq={}, domain={})",
+                                                                        daemon_id_val,
+                                                                        frame.sender_daemon_id,
+                                                                        frame.sequence,
+                                                                        sequence,
+                                                                        frame.domain_id
+                                                                    ),
+                                                                );
+                                                                eprintln!(
+                                                                    "qaxon_daemon: rejected sync response from daemon {} (identity/sequence/domain mismatch)",
+                                                                    daemon_id_val
+                                                                );
+                                                            }
+                                                            Ok(frame) => {
+                                                                let dom = frame.domain_id;
+                                                                let nodes = frame.nodes;
                                                                 // Serialize this domain's node-table
                                                                 // mutation with the monitor and the
                                                                 // QUIC acceptor. No await occurs inside

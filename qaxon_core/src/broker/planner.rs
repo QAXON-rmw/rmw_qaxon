@@ -102,15 +102,65 @@ pub fn derive_compatible_remote_hosts(
 /// inbound-only case. Ring parameters are taken from the local entry, matching
 /// how sessions size the ring.
 pub fn derive_interests(shm: &ShmDiscovery, domain_id: u32) -> Vec<TopicInterest> {
-    // Local publish/subscribe topics with their type/qos for ring derivation.
-    // Keep every publisher entry: multiple local publishers may have different
-    // QoS, and one compatible publisher is enough to relay the topic.
-    let mut local_pub: HashMap<u64, Vec<&TopicEntry>> = HashMap::new();
-    let mut local_sub: HashMap<u64, &TopicEntry> = HashMap::new();
-    // Remote subscribers indexed by topic in the same node-table pass. The old
-    // code rescanned every node for every local publisher on every reconcile,
-    // which is the largest broker-side graph cost on a full robot.
-    let mut remote_sub: HashMap<u64, Vec<(u64, &TopicEntry)>> = HashMap::new();
+    derive_interests_authorized(shm, domain_id, None)
+}
+
+fn entry_label(entry: &TopicEntry) -> String {
+    let end = entry
+        .topic_name
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(entry.topic_name.len());
+    String::from_utf8_lossy(&entry.topic_name[..end]).into_owned()
+}
+
+fn node_enclave(entry: &crate::daemon::discovery_shm::NodeTableEntry) -> String {
+    let end = entry
+        .node_enclave
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(entry.node_enclave.len());
+    let value = std::str::from_utf8(&entry.node_enclave[..end]).unwrap_or("");
+    if value.is_empty() {
+        "/".to_string()
+    } else {
+        value.to_string()
+    }
+}
+
+/// Derive broker relay interests while enforcing SROS2 enclave permissions.
+///
+/// When `keystore` is present, both the local endpoint's enclave and the
+/// remote endpoint's enclave must permit their direction of the topic. Unknown
+/// enclaves and malformed/missing grants fail closed (no relay).
+pub fn derive_interests_authorized(
+    shm: &ShmDiscovery,
+    domain_id: u32,
+    keystore: Option<&crate::security_config::Keystore>,
+) -> Vec<TopicInterest> {
+    use crate::types::AclDirection;
+
+    let allowed = |enclave: &str, label: &str, direction: AclDirection| -> bool {
+        match keystore {
+            None => true,
+            Some(keystore) => keystore.allows(
+                enclave,
+                domain_id,
+                &crate::security_config::dds_topic_for_label(label),
+                direction,
+            ),
+        }
+    };
+
+    // Local publish/subscribe topics with their label, type/qos and enclave.
+    let mut local_pub: HashMap<u64, Vec<(String, &TopicEntry, String)>> = HashMap::new();
+    let mut local_sub: HashMap<u64, (String, &TopicEntry, String)> = HashMap::new();
+    // Remote subscribers indexed by topic: (host, label, entry, enclave).
+    let mut remote_sub: HashMap<u64, Vec<(u64, String, &TopicEntry, String)>> = HashMap::new();
+    // Remote publishers seen for a topic; a present publisher whose enclave
+    // lacks publish permission blocks the inbound attachment for that topic.
+    let mut remote_pub_known: BTreeSet<u64> = BTreeSet::new();
+    let mut remote_pub_allowed: BTreeSet<u64> = BTreeSet::new();
     let mut has_remote_nodes = false;
     let table = shm.node_table();
     for (node_idx, node) in table.iter().enumerate() {
@@ -120,35 +170,62 @@ pub fn derive_interests(shm: &ShmDiscovery, domain_id: u32) -> Vec<TopicInterest
         {
             continue;
         }
+        let enclave = node_enclave(node);
         if node.daemon_origin == 0 {
             for entry in node_published_topics(table, node_idx) {
-                local_pub.entry(entry.hash).or_default().push(entry);
+                let label = entry_label(entry);
+                if allowed(&enclave, &label, AclDirection::Publish) {
+                    local_pub
+                        .entry(entry.hash)
+                        .or_default()
+                        .push((label, entry, enclave.clone()));
+                }
             }
             for entry in node_subscribed_topics(table, node_idx) {
-                local_sub.entry(entry.hash).or_insert(entry);
+                let label = entry_label(entry);
+                if allowed(&enclave, &label, AclDirection::Subscribe) {
+                    local_sub
+                        .entry(entry.hash)
+                        .or_insert((label, entry, enclave.clone()));
+                }
             }
         } else {
             has_remote_nodes = true;
             for entry in node_subscribed_topics(table, node_idx) {
-                remote_sub
-                    .entry(entry.hash)
-                    .or_default()
-                    .push((node.daemon_origin, entry));
+                let label = entry_label(entry);
+                if allowed(&enclave, &label, AclDirection::Subscribe) {
+                    remote_sub.entry(entry.hash).or_default().push((
+                        node.daemon_origin,
+                        label,
+                        entry,
+                        enclave.clone(),
+                    ));
+                }
+            }
+            for entry in node_published_topics(table, node_idx) {
+                let label = entry_label(entry);
+                remote_pub_known.insert(entry.hash);
+                if allowed(&enclave, &label, AclDirection::Publish) {
+                    remote_pub_allowed.insert(entry.hash);
+                }
             }
         }
     }
 
-    // One interest per topic even when it is both published and subscribed.
     let topics: BTreeSet<u64> = local_pub.keys().chain(local_sub.keys()).copied().collect();
-
     let mut interests = Vec::new();
     for topic_hash in topics {
         let hosts = match (local_pub.get(&topic_hash), remote_sub.get(&topic_hash)) {
             (Some(publishers), Some(subscribers)) => {
                 let mut hosts = BTreeSet::new();
-                for publisher in publishers {
-                    for (host, subscription) in subscribers {
-                        if topic_entry_qos_compatible(publisher, subscription) {
+                for (pub_label, publisher, pub_enclave) in publishers {
+                    if !allowed(pub_enclave, pub_label, AclDirection::Publish) {
+                        continue;
+                    }
+                    for (host, sub_label, subscription, sub_enclave) in subscribers {
+                        if topic_entry_qos_compatible(publisher, subscription)
+                            && allowed(sub_enclave, sub_label, AclDirection::Subscribe)
+                        {
                             hosts.insert(*host);
                         }
                     }
@@ -158,20 +235,24 @@ pub fn derive_interests(shm: &ShmDiscovery, domain_id: u32) -> Vec<TopicInterest
             _ => Vec::new(),
         };
         let outbound = local_pub.contains_key(&topic_hash) && !hosts.is_empty();
-        // A local subscription needs its ring attached so inbound frames can be
-        // injected, even before the peer's publisher entry has synced. Gate on a
-        // peer being present so a peerless broker stays out of local rings.
-        let inbound = has_remote_nodes && local_sub.contains_key(&topic_hash);
+        let remote_publish_permitted =
+            !remote_pub_known.contains(&topic_hash) || remote_pub_allowed.contains(&topic_hash);
+        let inbound =
+            has_remote_nodes && local_sub.contains_key(&topic_hash) && remote_publish_permitted;
         if !outbound && !inbound {
             continue;
         }
-        // Prefer the published entry when the topic has both local endpoints.
         let entry = local_pub
             .get(&topic_hash)
-            .and_then(|publishers| publishers.first().copied())
-            .or_else(|| local_sub.get(&topic_hash).copied())
+            .and_then(|publishers| publishers.first().map(|(_, entry, _)| *entry))
+            .or_else(|| local_sub.get(&topic_hash).map(|(_, entry, _)| *entry))
             .expect("topic came from one of the local maps");
-        let name = cstr(&entry.topic_name);
+        let label = entry_label(entry);
+        let name = if label.is_empty() {
+            cstr(&entry.topic_name)
+        } else {
+            label
+        };
         let qos = crate::session::Session::entry_fields_to_qos(
             entry.qos_reliability,
             entry.qos_durability,

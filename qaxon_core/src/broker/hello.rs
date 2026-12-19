@@ -11,8 +11,9 @@ use crate::security_mode::{QuicCipher, SecurityMode};
 /// version 4 adds striped bulk chunks for large best-effort QUIC frames on
 /// top of version 3's persistent streams/datagrams. Version 5 adds the
 /// separate bulk connection role. Version 6 carries source QoS and endpoint
-/// GID metadata inside relayed topic payloads.
-pub const GATEWAY_VERSION: u8 = 6;
+/// GID metadata inside relayed topic payloads. Version 7 requires
+/// authenticated graph sync and certificate-identity checks.
+pub const GATEWAY_VERSION: u8 = 7;
 pub const BROKER_HELLO_MAGIC: u8 = 0xb7;
 /// Encoder and decoder must agree, or the trailing fields shift.
 const MAX_DOMAINS: usize = 64;
@@ -246,7 +247,7 @@ mod tests {
     }
 
     #[test]
-    fn gateway_version_is_five() {
-        assert_eq!(GATEWAY_VERSION, 6);
+    fn gateway_version_is_seven() {
+        assert_eq!(GATEWAY_VERSION, 7);
     }
 }

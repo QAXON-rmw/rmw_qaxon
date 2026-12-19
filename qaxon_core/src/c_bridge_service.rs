@@ -170,6 +170,76 @@ pub extern "C" fn qaxon_session_create_service_with_qos(
         }
     }
 }
+/// Create a service server endpoint and return its registration token and
+/// initial request cursor.
+#[no_mangle]
+pub extern "C" fn qaxon_session_create_service_with_qos_token(
+    session_id: u64,
+    service_name: *const c_char,
+    service_type: *const c_char,
+    reliability: i32,
+    durability: i32,
+    history_kind: i32,
+    depth: i32,
+    deadline_s: u64,
+    deadline_ns: u32,
+    lifespan_s: u64,
+    lifespan_ns: u32,
+    liveliness: i32,
+    liveliness_lease_s: u64,
+    liveliness_lease_ns: u32,
+    server_token_out: *mut u64,
+    initial_seq_out: *mut u64,
+) -> i32 {
+    if service_name.is_null() || service_type.is_null() {
+        return -1;
+    }
+    let Ok(name) = (unsafe { CStr::from_ptr(service_name) }).to_str() else {
+        return -1;
+    };
+    let Ok(typ) = (unsafe { CStr::from_ptr(service_type) }).to_str() else {
+        return -1;
+    };
+    let sid = fxhash(name);
+    let qos = qos_from_ffi(
+        typ,
+        reliability,
+        durability,
+        history_kind,
+        depth,
+        deadline_s,
+        deadline_ns,
+        lifespan_s,
+        lifespan_ns,
+        liveliness,
+        liveliness_lease_s,
+        liveliness_lease_ns,
+    );
+    match with_session(session_id, |s| {
+        s.create_named_service_with_token(sid, name, typ, &qos, None)
+    }) {
+        Ok((token, initial_seq)) => {
+            if !server_token_out.is_null() {
+                unsafe {
+                    *server_token_out = token;
+                }
+            }
+            if !initial_seq_out.is_null() {
+                unsafe {
+                    *initial_seq_out = initial_seq;
+                }
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!(
+                "[rmw_qaxon] qaxon_session_create_service('{}', '{}'): {}",
+                name, typ, e
+            );
+            -1
+        }
+    }
+}
 ///
 /// # Safety
 /// `service_name` and `service_type` must be valid null-terminated C strings.
@@ -224,13 +294,25 @@ pub extern "C" fn qaxon_session_destroy_service(
     session_id: u64,
     service_name: *const c_char,
 ) -> i32 {
+    qaxon_session_destroy_service_token(session_id, service_name, 0)
+}
+
+#[no_mangle]
+pub extern "C" fn qaxon_session_destroy_service_token(
+    session_id: u64,
+    service_name: *const c_char,
+    server_token: u64,
+) -> i32 {
     if service_name.is_null() {
         return -1;
     }
     let Ok(name) = (unsafe { CStr::from_ptr(service_name) }).to_str() else {
         return -1;
     };
-    with_session(session_id, |s| s.destroy_service(fxhash(name))).map_or(-1, |_| 0)
+    with_session(session_id, |s| {
+        s.destroy_service_with_token(fxhash(name), server_token)
+    })
+    .map_or(-1, |_| 0)
 }
 /// Take a service request from the server side.
 ///
@@ -403,6 +485,72 @@ pub extern "C" fn qaxon_session_service_initial_seq_at_create(
     })
     .unwrap_or(-1)
 }
+
+/// Take a service request for a specific server endpoint token.
+#[no_mangle]
+pub extern "C" fn qaxon_session_take_request_with_info_token(
+    session_id: u64,
+    service_name: *const c_char,
+    next_seq_inout: *mut u64,
+    out: *mut u8,
+    out_len: *mut u32,
+    client_gid_out: *mut u8,
+    request_sequence_out: *mut i64,
+    server_token: u64,
+) -> i32 {
+    if service_name.is_null()
+        || next_seq_inout.is_null()
+        || out.is_null()
+        || out_len.is_null()
+        || client_gid_out.is_null()
+        || request_sequence_out.is_null()
+    {
+        return -1;
+    }
+    let Ok(name) = (unsafe { CStr::from_ptr(service_name) }).to_str() else {
+        return -1;
+    };
+    let sid = fxhash(name);
+    let seq = unsafe { *next_seq_inout };
+    let max_len = (unsafe { *out_len }) as usize;
+    let scratch = service_ffi_scratch();
+    scratch.resize(max_len, 0);
+    let buf = scratch.as_mut_slice();
+
+    match with_session(session_id, |s| {
+        s.take_request_for_server_token(sid, seq, buf, server_token)
+    }) {
+        Ok(ServiceRequestTake::Taken {
+            size,
+            next_seq,
+            client_gid,
+            request_sequence,
+        }) => {
+            unsafe {
+                std::ptr::copy_nonoverlapping(buf.as_ptr(), out, size);
+                std::ptr::copy_nonoverlapping(client_gid.as_ptr(), client_gid_out, 16);
+                *request_sequence_out = request_sequence;
+                *next_seq_inout = next_seq;
+                *out_len = size as u32;
+            }
+            0
+        }
+        Ok(ServiceRequestTake::BufferTooSmall { required }) => {
+            unsafe {
+                *out_len = required as u32;
+            }
+            -2
+        }
+        Ok(ServiceRequestTake::NoData { next_seq }) => {
+            unsafe {
+                *next_seq_inout = next_seq;
+            }
+            -3
+        }
+        Err(e) if e == "slot not yet written" => -3,
+        Err(_) => -1,
+    }
+}
 /// Send a service response from the server side.
 ///
 /// # Safety
@@ -469,7 +617,41 @@ pub extern "C" fn qaxon_session_send_response_with_info(
     }
     let data_slice = unsafe { std::slice::from_raw_parts(data, len as usize) };
     match with_session(session_id, |s| {
-        s.send_response_with_info(sid, gid, request_sequence, data_slice)
+        s.send_response_with_info_token(sid, gid, request_sequence, data_slice, 0)
+    }) {
+        Ok(seq) => seq as i64,
+        Err(e) => {
+            eprintln!("[rmw_qaxon] qaxon_session_send_response('{}'): {}", name, e);
+            -1
+        }
+    }
+}
+
+/// Send a service response from a specific server endpoint token.
+#[no_mangle]
+pub extern "C" fn qaxon_session_send_response_with_info_token(
+    session_id: u64,
+    service_name: *const c_char,
+    client_gid: *const u8,
+    request_sequence: i64,
+    data: *const u8,
+    len: u32,
+    server_token: u64,
+) -> i64 {
+    if service_name.is_null() || client_gid.is_null() || data.is_null() {
+        return -1;
+    }
+    let Ok(name) = (unsafe { CStr::from_ptr(service_name) }).to_str() else {
+        return -1;
+    };
+    let sid = fxhash(name);
+    let mut gid = [0u8; 16];
+    unsafe {
+        std::ptr::copy_nonoverlapping(client_gid, gid.as_mut_ptr(), 16);
+    }
+    let data_slice = unsafe { std::slice::from_raw_parts(data, len as usize) };
+    match with_session(session_id, |s| {
+        s.send_response_with_info_token(sid, gid, request_sequence, data_slice, server_token)
     }) {
         Ok(seq) => seq as i64,
         Err(e) => {

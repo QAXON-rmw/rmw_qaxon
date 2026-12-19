@@ -2,81 +2,174 @@
 
 ## Security model
 
-QAXON protects remote ROS 2 traffic inside QUIC. In the default gateway mode,
-`qaxon_broker` owns the data connection to each remote host; in legacy
-`QAXON_GATEWAY=0` mode each ROS process owns its own connection. QKD supports
-either one KME bootstrap key per daemon pair or an additional application
-envelope whose KME key rotates every 10 outgoing messages. Local shared-memory
-traffic does not enter QUIC and is protected by the local Unix account and SHM
-permissions. When a ring or the discovery registry overflows to the file-backed
-fallback, the backing files are mode `0600` inside a mode `0700` per-user
-directory, but the contents are not encrypted at rest.
+QAXON protects remote ROS 2 traffic inside QUIC or TLS 1.3 over TCP and protects
+local shared-memory payload slots with an authenticated cipher. In the default
+gateway mode, `qaxon_broker` owns the data connection to each remote host; in
+legacy `QAXON_GATEWAY=0` mode each ROS process owns its own connection.
 
-QAXON supports exactly two key-establishment modes:
+Key establishment, traffic encryption, and peer authentication are separate
+properties. The supported deployments are:
 
-| Mode | TLS 1.3 key establishment | Fallback |
-| --- | --- | --- |
-| `classic` | Hybrid X25519 + ML-KEM-768 | None |
-| `qkd` | ETSI QKD 014 key imported as an external PSK using `psk_ke` | None |
-
-Both modes use normal QUIC 1-RTT packet protection. Select the traffic cipher
-with `QAXON_QUIC_CIPHER=chacha20|aes256`. ChaCha20-Poly1305 is the default.
-The same setting selects the AEAD used by the QKD `messages10` application
-envelope. AES-128-GCM is not offered as a TLS traffic suite.
-
-The per-message QKD envelope applies only to remote QUIC traffic. Nodes on the
-same host use the shared-memory ring, so no QKD key is needed for that local
-path. A single-host test therefore validates QKD startup/profile handling but
-not the remote KME message-key exchange unless two isolated daemons are used.
-
-In gateway mode the broker, not the ROS process, applies the per-message
-envelope. This makes `messages10` protection host-level for cross-host traffic:
-one envelope covers a topic frame sent to all matching processes on the peer
-host, and the receiver's broker opens it once before injecting the payload into
-the local ring. In legacy per-process mode each session applies its own
-envelope. Both variants reuse the same daemon-pair bootstrap key and the same
-`/qaxon_qkd_keys` store.
-
-Key establishment, traffic encryption, and peer authentication are different
-properties:
-
-| Mode | Key establishment | Traffic protection | Peer identity |
+| Deployment | Key establishment | Traffic protection | Peer identity |
 | --- | --- | --- | --- |
-| `classic` | Hybrid X25519+ML-KEM-768 | QUIC AEAD | Not authenticated: the ephemeral self-signed certificate is accepted without a configured trust root |
+| `classic` with no trust material | Hybrid X25519 + ML-KEM-768 | QUIC AEAD | Not authenticated: ephemeral self-signed certificate accepted without a trust anchor; a startup warning is printed |
+| `classic` + `QAXON_TLS_CA_FILE` | Hybrid X25519 + ML-KEM-768 | QUIC or TCP/TLS AEAD | Mutual TLS: CA-verified certificate chain and server name; optional SHA-256 leaf pin |
+| `classic` pinned-only (`QAXON_TLS_PINNED_SHA256` + cert/key, no CA) | Hybrid X25519 + ML-KEM-768 | QUIC or TCP/TLS AEAD | Mutual TLS with exact SHA-256 leaf-certificate pin on both sides and certificate validity check |
+| `classic` + `ROS_SECURITY_KEYSTORE` | Hybrid X25519 + ML-KEM-768 | QUIC or TCP/TLS AEAD | Mutual TLS with the enclave certificate and identity CA, plus SROS2 permissions |
 | `qkd` | External PSK obtained through the KME flow | QUIC AEAD | TLS binder authenticates possession of the same QKD-derived PSK |
 
-Consequently, `classic` supports a post-quantum confidentiality claim against
-passive capture under the ML-KEM assumptions, but not an authenticated-channel
-claim against an active man-in-the-middle. Correct peer authentication requires
-a future certificate, pinned-key, or equivalent identity mechanism.
+Zero-config classic mode supports a post-quantum confidentiality claim against
+passive capture under ML-KEM assumptions, but **not** an authenticated-channel
+claim against an active man-in-the-middle. Configure mutual TLS or pinned
+identities for peer authentication. UDP discovery HELLO announcements are not
+authenticated in any mode; graph sync and broker connections authenticate the
+claimed daemon identity against the peer certificate fingerprint when TLS is
+enabled.
 
-QUIC v1 requires AES-128-GCM to derive Initial packet keys. Those keys protect
-public, temporary handshake Initial packets and are independent from the
-negotiated 1-RTT suite that protects ROS data. This protocol requirement cannot
-be replaced by AES-256 or ChaCha20.
+Select the traffic cipher with `QAXON_QUIC_CIPHER=chacha20|aes256`. ChaCha20-Poly1305 is
+the default. The same setting selects the AEAD used by local SHM payload slots
+and by the QKD `messages10` application envelope. AES-128-GCM is not offered as
+a TLS traffic suite.
 
-## Classic mode
+## Mutual TLS and pinned identity
 
-```bash
-export QAXON_SECURITY_MODE=classic
-export QAXON_QUIC_CIPHER=chacha20
+Explicit configuration:
+
+| Variable | Purpose |
+| --- | --- |
+| `QAXON_TLS_CA_FILE` | PEM CA bundle used to verify peers. |
+| `QAXON_TLS_CERT_FILE` | PEM certificate chain for this host/process. |
+| `QAXON_TLS_KEY_FILE` | PEM private key for this host/process. |
+| `QAXON_TLS_SERVER_NAME` | Expected DNS SAN/name used by clients (default `qaxon`). |
+| `QAXON_TLS_PINNED_SHA256` | One or more `sha256:<64 hex>` leaf-certificate fingerprint pins. |
+
+Behavior:
+
+- `QAXON_TLS_CA_FILE` requires certificate and key. Missing or malformed
+  material fails at startup, not at first use.
+- QUIC and TCP/TLS servers require a client certificate verified against the CA
+  (or matched against the configured pins in pinned-only mode).
+- QUIC and TCP/TLS clients verify the server chain and `QAXON_TLS_SERVER_NAME`
+  (or the pinned leaf in pinned-only mode). No path falls back to
+  `SkipServerVerification` when TLS material or a keystore is configured.
+- With a CA, pins narrow the trusted leaf certificates to the listed
+  fingerprints. Without a CA, `QAXON_TLS_PINNED_SHA256` plus cert/key enables
+  pinned-only mutual TLS; certificate validity dates are still checked.
+- SROS2 enclave certificates carry the enclave path in CN and normally have no
+  DNS SAN. When using a keystore, a CA-verified chain whose CN starts with `/`
+  is accepted after chain and validity verification without requiring a DNS
+  SAN.
+- Broker, daemon, bulk, direct-session, and per-process legacy paths all use the
+  same credential loader. In keystore deployments `rmw_init` selects the
+  enclave certificate from `ROS_SECURITY_KEYSTORE`/`QAXON_TLS_ENCLAVE` unless
+  explicit `QAXON_TLS_*` credentials are configured.
+- Daemon identities are derived from the SHA-256 fingerprint of the leaf
+  certificate when TLS is enabled. Broker HELLO and graph sync verify that the
+  peer certificate-derived identity matches the claimed daemon id. A mismatch
+  closes the connection and emits a `peer_rejected` audit event.
+
+## SROS2 keystore, governance, and permissions
+
+A standard `ros2 security` keystore is accepted:
+
+```text
+keystore/
+  public/permissions_ca.cert.pem   # or public/ca.cert.pem
+  public/identity_ca.cert.pem
+  enclaves/governance.xml
+  enclaves/governance.p7s
+  enclaves/<enclave>/permissions.xml
+  enclaves/<enclave>/permissions.p7s
+  enclaves/<enclave>/cert.pem
+  enclaves/<enclave>/key.pem
 ```
 
-The rustls provider contains one key-exchange group:
-`X25519MLKEM768`. A peer that cannot negotiate the hybrid group is rejected.
-There is no X25519-only, P-256, or P-384 fallback.
+Validation is fail-closed:
 
-`X25519MLKEM768` combines a classical X25519 secret and an ML-KEM-768 secret in
-the TLS key schedule. This protects against a failure in either individual
-component while providing post-quantum key-establishment security under the
-assumptions of ML-KEM.
+- `governance.xml` and each `permissions.xml` must exist, be valid XML, and be
+  accompanied by a nonempty S/MIME `governance.p7s` / `permissions.p7s`. A
+  signed-only `governance.p7s` without the unsigned XML is rejected.
+- The `.p7s` signature is cryptographically verified with OpenSSL CMS. The
+  signer certificate must be exactly one of the certificates in the keystore
+  permissions CA file and must be currently valid. The verified content must
+  match the unsigned XML file after S/MIME CRLF normalization. Tampering with
+  either file or with the signature fails closed.
+- Governance must explicitly require authenticated join access control and
+  forbid unauthenticated participants for the active ROS domain. Missing or
+  contradictory rules fail closed.
+- The enclave certificate must be currently valid, its CN must match the
+  enclave path, and its private key must match the certificate. The permission
+  grant must cover the current time; `deny_rule` overrides `allow_rule`, and
+  `<default>DENY</default>` is the safe default. Domain IDs/ranges, publish,
+  and subscribe globs are enforced.
+- ROS topics map to DDS `rt<topic>`; services map to `rq<service>Request` and
+  `rr<service>Reply`. Actions use their standard ROS action topics and work
+  through the same topic policy. Unsupported or malformed permission elements
+  fail loading instead of being silently ignored.
 
-The server certificate is generated at runtime and the client currently uses a
-custom verifier that accepts it without checking a trust anchor or pinned
-identity. The TLS transcript and records are internally integrity-protected, but
-they are not bound to an independently authenticated QAXON peer. An active
-attacker able to intercept discovery and transport traffic can therefore
-establish separate encrypted sessions with each side.
+Enforcement points:
+
+- Endpoint creation returns an access error (mapped to the RMW failure path) when
+  the enclave may not publish or subscribe that topic/service.
+- Publish, take, and service send/receive paths re-check permissions and layer
+  the legacy `QAXON_ACL_PUBLISH`/`QAXON_ACL_SUBSCRIBE` globs on top.
+- Graph queries (`topic/node/service` lists, endpoint info, counts) hide
+  endpoints and topics the enclave may not use.
+- `qaxon_broker` computes relay interests with both local and remote enclave
+  permissions. A relay is not created if either side is unauthorized; a known
+  remote publisher without publish permission suppresses inbound attachment.
+- Local SHM rings record the creator enclave and direction. With a keystore
+  active, legacy untagged rings are rejected, the creator enclave must be
+  permitted for its direction, and every attaching endpoint must be permitted for
+  its direction. Guessing a ring name is therefore not enough to share it.
+- Permission denials emit `permission_denied` events; `QAXON_AUDIT_LOG` appends
+  them to a file in addition to tracing output.
+
+## Local SHM encryption
+
+Local payload slots are sealed by default with ChaCha20-Poly1305 or
+AES-256-GCM. Each message span uses a random 96-bit nonce, and its 128-bit tag
+and nonce are stored in `SlotMeta`; payload slot sizes are unchanged. The
+associated data binds `start_sequence`, total length, and the 32-byte key
+identifier recorded in the ring header, so moving ciphertext between slots or
+rings fails authentication.
+
+Key derivation:
+
+- In keystore mode the key is derived with HKDF-SHA256 from the enclave
+  `key.pem`, salted with `QAXON-SHM-v1-salt` and bound to the enclave path and
+  cipher. Late attaching endpoints read the creator enclave from the ring
+  header and derive that key; the keystore policy check still authorizes the
+  attach.
+- Without a keystore, the key comes from a per-user 32-byte seed file
+  (`QAXON_SHM_KEY_FILE` or `/tmp/qaxon_shm_key-<uid>`, created atomically with
+  mode `0600`, owner checks, and `O_NOFOLLOW`).
+
+Properties and limits:
+
+- Ring headers, creator metadata, slot metadata, timestamps, and topic names are
+  not encrypted. File-backed fallback payloads are encrypted at rest.
+- Encrypted and unencrypted rings are mutually rejected when their mode differs.
+  Legacy untagged rings are rejected while encryption is enabled.
+- Direct zero-copy views reject encrypted slots and fall back to an
+  authenticated copying path; loaned subscription messages are decrypted into
+  per-take buffers.
+- Same-UID processes can read the keystore's enclave key files, so enclave
+  isolation on local SHM is a software policy boundary plus OS-UID protection,
+  not a cryptographic boundary between mutually hostile processes running as the
+  same Unix user. Use separate Unix accounts or OS sandboxes for that threat.
+- `QAXON_SHM_ENCRYPTION=0` disables payload encryption for diagnostics and
+  benchmarks; it is incompatible with rings created while encryption was on.
+
+## Authenticated graph sync and broker identities
+
+Graph sync uses versioned `QXSYNC02` frames carrying frame kind, domain id,
+sender daemon id, monotonic sequence number, and the node payload. On each
+connection the receiver requires a strictly increasing nonzero sequence,
+rejects legacy unversioned sync requests, and verifies the sender daemon id
+against the authenticated peer certificate identity. Replays, out-of-order
+frames, and origin mismatches are rejected and audited. Broker connections use
+the same certificate-identity check on QUIC and TCP/TLS; `GATEWAY_VERSION` is 7.
 
 ## QKD mode
 
@@ -101,7 +194,9 @@ The QKD TLS provider has an empty key-exchange group list. The client sends
 `psk_ke`, no `supported_groups`, and no `key_share`. The server selects the
 external PSK only after resolving its identity and verifying the TLS binder.
 The handshake cannot fall back to X25519, ML-KEM, a certificate-only exchange,
-or plaintext.
+or plaintext. QKD `psk_ke` does not exchange certificates, so PSK authenticates
+the peer; keystore permissions and SHM key selection still apply when
+`ROS_SECURITY_KEYSTORE` is configured.
 
 The bootstrap key identifier is not secret and is announced before QUIC starts.
 Per-message envelopes likewise carry only a key identifier and SAE metadata;
@@ -113,8 +208,7 @@ Diffie-Hellman forward secrecy. Gateway mode does not change this: the broker
 uses the same daemon-pair key as the daemon control connection. Its security
 depends on the QKD session key remaining secret and being erased after the
 daemon session. Compromise of that key can expose captured traffic from the
-same session. Classic mode retains hybrid ephemeral key establishment through
-X25519+ML-KEM-768, but currently lacks peer-identity authentication.
+same session.
 
 The bundled QuKayDee credentials favor rapid simulator deployment. Because
 they are distributed as test fixtures, they do not provide production-grade
@@ -142,45 +236,74 @@ Startup rejects:
 - any `QAXON_QUIC_CIPHER` other than `chacha20` or `aes256`;
 - obsolete `QAXON_SECURITY_PROFILE`, `QAXON_ENCRYPTION_MODE`, or
   `QAXON_ENCRYPTION_KEY` variables;
-- QKD mode without a complete KME/SAE configuration.
+- QKD mode without a complete KME/SAE configuration;
+- TLS material without the required CA/cert/key combination, malformed pins,
+  or malformed server names;
+- missing, unsigned, malformed, expired, or signature-mismatched keystore
+  governance/permissions artifacts in keystore mode.
 
 Connection setup rejects:
 
-- peers advertising a different security mode;
+- peers advertising a different security mode or gateway version;
 - classic peers that do not negotiate X25519+ML-KEM-768;
 - QKD peers without a locally available daemon-pair key;
-- unknown external-PSK identities or incorrect binders.
+- unknown external-PSK identities or incorrect binders;
+- CA-invalid, wrong-name, expired, missing, or pin-mismatched certificates;
+- peer certificates whose fingerprint-derived daemon id does not match the
+  claimed daemon id.
 
-Fail-closed mode and cipher negotiation prevents silent fallback. It does not
-fix classic mode's missing identity validation and should not be described as
-protection against an active man-in-the-middle.
+## Residual limitations and claims not supported
 
-## rustls patch
-
-rustls 0.23.40 does not expose TLS 1.3 external PSKs through its public API.
-QAXON therefore vendors the `qaxon-rustls` fork, based on the official
-`v/0.23.40` tag and pinned to an immutable upstream commit. The fork adds a
-narrow API:
-
-- `ExternalPsk`, which stores a public identity and zeroized secret;
-- `ResolvesExternalPsk`, used by the server;
-- external-binder derivation with the RFC 8446 `ext binder` label;
-- PSK-only client/server handshake paths without a key share.
-
-The rest of TLS record and QUIC packet protection remains rustls/quinn code.
-The fork must be rebased and audited whenever the pinned rustls version changes.
-Its source is included under `third_party/qaxon-rustls`, so build and CI
-machines do not need access to a second repository.
+- Certificate and CA revocation (CRL/OCSP) is not implemented; rotate trust
+  anchors by updating the configured CA bundle/keystore and restarting peers.
+- UDP discovery HELLO announcements are unauthenticated; identity is verified at
+  the authenticated broker/graph-sync connection.
+- SROS2 permissions support topics, services, and standard ROS action topics.
+  DDS partition selectors and metadata-only policy extensions outside the parsed
+  governance/permissions fields are not implemented.
+- Static permission grants are checked against their validity window; runtime
+  permission-file hot reload is not implemented.
+- Local SHM metadata is plaintext and same-UID processes can read enclave key
+  files as described above.
+- `classic` zero-config mode remains vulnerable to active MITM attacks.
+- QKD `psk_ke` has no independent Diffie-Hellman forward secrecy, and bundled
+  simulator credentials are test fixtures.
+- Optional `QAXON_DIRECT_SESSION`/`QAXON_DIRECT_SERVICE`/legacy direct-bulk
+  paths validate peer certificate chains and server names when TLS is
+  configured, but bind direct session endpoints to their advertised session
+  node ids rather than the certificate fingerprint-derived host daemon id. They
+  are off by default; keep them disabled for deployments requiring per-host
+  identity pinning.
+- Daemon and broker share a process-host identity derived from the certificate
+  selected by `QAXON_TLS_ENCLAVE`/`ROS_SECURITY_ENCLAVE_OVERRIDE` (or explicit
+  `QAXON_TLS_*`). If a host runs multiple enclave processes, start or inherit
+  the daemon with a stable host certificate/enclave so watchdogs and broker
+  restarts keep the same fingerprint-derived daemon id; otherwise remove the
+  stale discovery segment before restarting with a new host identity.
+- The system OpenSSL library (`libssl-dev`/`libcrypto`) is used to verify
+  SROS2 CMS signatures and validity dates; it must be provided at build time.
 
 ## Test coverage
 
-- `security_mode` unit tests reject invalid modes and AES-128 selection.
-- `quic_transport` unit tests pin the exact classic group, QKD's empty group
-  list, both allowed 256-bit traffic suites, and shutdown behavior.
-- `qkd_quic_psk` performs real QUIC round trips with an external QKD PSK using
-  both traffic ciphers, and rejects missing or mismatched key material.
-- Broker HELLO/link tests reject mismatched security modes, ciphers, gateway
-  versions, and domains before relaying a sample; the broker
-  gateway/integration suites cover the ring-to-ring path.
-- Existing QUIC, service, daemon, SHM, graph, and ROS end-to-end suites validate
-  the surrounding transport behavior.
+- `security_config` unit tests cover signed governance/permissions parsing,
+  tamper and wrong-CA rejection, malformed XML, expired grants, deny/default and
+  domain rules, service request/reply topic mapping, certificate validity/CN,
+  pins, enclave endpoint/ring enforcement, graph filtering, service permission
+  behavior, and broker relay authorization.
+- `local` unit tests verify SHM ciphertext layout, AEAD tamper detection,
+  multi-slot/peek/service-buffer decryption, loans and borrowed buffers, and
+  key-id/mode mismatch rejection.
+- `security_env` integration tests cover `QAXON_SHM_ENCRYPTION=0`, key-file
+  hardening/symlink rejection, and audit logging.
+- `security_tls` integration tests perform real QUIC and TCP/TLS handshakes for
+  valid mTLS, wrong CA, wrong server name, expired certificates, missing client
+  certificates, pinned-only success, pin mismatch, and expired pins, plus
+  broker-link QUIC HELLO certificate identity matching/mismatch.
+- `peer_sync` tests cover `QXSYNC02` origin binding, sequence replay rejection,
+  legacy frame rejection, and state isolation.
+- `.github/scripts/security_test.sh` generates a real `ros2 security` keystore,
+  verifies permitted cross-enclave pub/sub and service calls, denied endpoint
+  creation, graph filtering, tampered keystore rejection, and malformed mTLS
+  startup failure.
+- Existing QUIC, QKD, broker, SHM, graph, and ROS functional/stress suites remain
+  covered.

@@ -87,25 +87,27 @@ rmw_service_t *rmw_create_service(
 
   std::string type_name = get_service_type_name(type_support);
   qaxon_session_set_node_name(sid, node->name, node->namespace_);
-  if (qaxon_session_create_service_with_qos(
+  uint64_t server_token = 0;
+  uint64_t initial_seq = 0;
+  if (qaxon_session_create_service_with_qos_token(
           sid, service_name, type_name.c_str(), reliability, durability,
           history_kind, depth, deadline.sec, deadline.nsec, lifespan.sec,
           lifespan.nsec, liveliness, liveliness_lease.sec,
-          liveliness_lease.nsec) != 0) {
+          liveliness_lease.nsec, &server_token, &initial_seq) != 0) {
     RMW_SET_ERROR_MSG("qaxon_session_create_service failed");
     return NULL;
   }
 
   rmw_service_t *svc = rmw_service_allocate();
   if (!svc) {
-    qaxon_session_destroy_service(sid, service_name);
+    qaxon_session_destroy_service_token(sid, service_name, server_token);
     RMW_SET_ERROR_MSG("failed to allocate service");
     return NULL;
   }
 
   void *service_data_memory = rmw_allocate(sizeof(qaxon_service_data_t));
   if (!service_data_memory) {
-    qaxon_session_destroy_service(sid, service_name);
+    qaxon_session_destroy_service_token(sid, service_name, server_token);
     rmw_service_free(svc);
     RMW_SET_ERROR_MSG("failed to allocate service data");
     return NULL;
@@ -117,12 +119,12 @@ rmw_service_t *rmw_create_service(
     data->~qaxon_service_data_t();
     rmw_free(data);
     rmw_service_free(svc);
-    qaxon_session_destroy_service(sid, service_name);
+    qaxon_session_destroy_service_token(sid, service_name, server_token);
     RMW_SET_ERROR_MSG("failed to allocate service name");
     return NULL;
   }
-  data->next_seq = static_cast<uint64_t>(
-      qaxon_session_service_initial_seq_at_create(sid, service_name));
+  data->next_seq = initial_seq;
+  data->server_token = server_token;
   data->type_support = type_support;
   data->request_callbacks = get_service_msg_callbacks(type_support, true);
   data->response_callbacks = get_service_msg_callbacks(type_support, false);
@@ -135,7 +137,7 @@ rmw_service_t *rmw_create_service(
     data->~qaxon_service_data_t();
     rmw_free(data);
     rmw_service_free(svc);
-    qaxon_session_destroy_service(sid, service_name);
+    qaxon_session_destroy_service_token(sid, service_name, server_token);
     return NULL;
   }
   data->request_eventfd = (int)req_efd;
@@ -158,7 +160,9 @@ rmw_ret_t rmw_destroy_service(rmw_node_t *node, rmw_service_t *service) {
       (void)unregister_ret;
       qaxon_trace_fd_event("destroy", "service", data->request_eventfd,
                            data->service_name);
-      qaxon_session_destroy_service(data->session_id, data->service_name);
+      qaxon_session_destroy_service_token(data->session_id,
+                                          data->service_name,
+                                          data->server_token);
       if (data->service_name)
         free(data->service_name);
       data->~qaxon_service_data_t();
@@ -196,9 +200,9 @@ rmw_ret_t rmw_take_request(const rmw_service_t *service,
     uint32_t out_len = buf_capacity;
     uint8_t client_gid[16] = {0};
     int64_t request_sequence = 0;
-    int ret = qaxon_session_take_request_with_info(
+    int ret = qaxon_session_take_request_with_info_token(
         data->session_id, data->service_name, &data->next_seq, buf, &out_len,
-        client_gid, &request_sequence);
+        client_gid, &request_sequence, data->server_token);
 
     if (ret == 0) {
       memset(request_header, 0, sizeof(*request_header));
@@ -297,10 +301,10 @@ rmw_ret_t rmw_send_response(const rmw_service_t *service,
     return RMW_RET_ERROR;
   }
 
-  int64_t seq = qaxon_session_send_response_with_info(
+  int64_t seq = qaxon_session_send_response_with_info_token(
       data->session_id, data->service_name,
       reinterpret_cast<const uint8_t *>(request_id->writer_guid),
-      request_id->sequence_number, buffer, buffer_length);
+      request_id->sequence_number, buffer, buffer_length, data->server_token);
 
   if (seq < 0) {
     RMW_SET_ERROR_MSG("qaxon_session_send_response failed");

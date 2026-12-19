@@ -89,12 +89,23 @@ pub fn configure_server(
 ) -> Result<ServerConfig, String> {
     let mode = SecurityMode::from_env().expect("invalid QAXON_SECURITY_MODE");
     let provider = transport_provider(mode).expect("invalid QAXON_QUIC_CIPHER");
-    let mut crypto = rustls::ServerConfig::builder_with_provider(provider)
+    let credentials = crate::security_config::TlsCredentials::from_env(None)?;
+    let (cert_chain, key) = match credentials.as_ref() {
+        Some(credentials) => (credentials.cert_chain.clone(), credentials.key.clone_key()),
+        None => (vec![cert], key),
+    };
+    let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
-        .expect("TLS 1.3 is unavailable")
-        .with_no_client_auth()
-        .with_single_cert(vec![cert], key)
-        .expect("bad server cert");
+        .expect("TLS 1.3 is unavailable");
+    let builder = match credentials.as_ref() {
+        Some(credentials) => {
+            builder.with_client_cert_verifier(credentials.client_verifier(provider.clone())?)
+        }
+        None => builder.with_no_client_auth(),
+    };
+    let mut crypto = builder
+        .with_single_cert(cert_chain, key)
+        .map_err(|error| format!("bad server cert: {error}"))?;
     if mode == SecurityMode::Qkd {
         // Propagate a missing QKD key store as a normal error instead of
         // panicking through the FFI when a ROS process starts before the
@@ -129,11 +140,22 @@ pub fn configure_tcp_server(
         return Err("QAXON_SECURITY_MODE=qkd is not supported with TCP/TLS".to_string());
     }
     let provider = transport_provider(mode)?;
-    let config = rustls::ServerConfig::builder_with_provider(provider)
+    let credentials = crate::security_config::TlsCredentials::from_env(None)?;
+    let (cert_chain, key) = match credentials.as_ref() {
+        Some(credentials) => (credentials.cert_chain.clone(), credentials.key.clone_key()),
+        None => (vec![cert], key),
+    };
+    let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|error| format!("TLS 1.3 is unavailable: {error}"))?
-        .with_no_client_auth()
-        .with_single_cert(vec![cert], key)
+        .map_err(|error| format!("TLS 1.3 is unavailable: {error}"))?;
+    let builder = match credentials.as_ref() {
+        Some(credentials) => {
+            builder.with_client_cert_verifier(credentials.client_verifier(provider)?)
+        }
+        None => builder.with_no_client_auth(),
+    };
+    let config = builder
+        .with_single_cert(cert_chain, key)
         .map_err(|error| format!("bad TCP/TLS server cert: {error}"))?;
     Ok(Arc::new(config))
 }
@@ -147,24 +169,48 @@ pub fn configure_tcp_client_for_daemon(
         return Err("QAXON_SECURITY_MODE=qkd is not supported with TCP/TLS".to_string());
     }
     let provider = transport_provider(mode)?;
-    let config = rustls::ClientConfig::builder_with_provider(provider)
+    let credentials = crate::security_config::TlsCredentials::from_env(None)?;
+    let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|error| format!("TLS 1.3 is unavailable: {error}"))?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(SkipServerVerification::new()))
-        .with_no_client_auth();
+        .map_err(|error| format!("TLS 1.3 is unavailable: {error}"))?;
+    let config = match credentials {
+        Some(credentials) => {
+            let verifier = credentials.server_verifier(provider)?;
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
+                .with_client_auth_cert(credentials.cert_chain, credentials.key)
+                .map_err(|error| format!("bad TCP/TLS client cert: {error}"))?
+        }
+        None => builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(SkipServerVerification::new()))
+            .with_no_client_auth(),
+    };
     Ok(Arc::new(config))
 }
 
 pub fn configure_client_for_daemon(remote_daemon_id: Option<u64>) -> Result<ClientConfig, String> {
     let mode = SecurityMode::from_env()?;
     let provider = transport_provider(mode)?;
-    let mut crypto = rustls::ClientConfig::builder_with_provider(provider)
+    let credentials = crate::security_config::TlsCredentials::from_env(None)?;
+    let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|error| format!("TLS 1.3 is unavailable: {error}"))?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(SkipServerVerification::new()))
-        .with_no_client_auth();
+        .map_err(|error| format!("TLS 1.3 is unavailable: {error}"))?;
+    let mut crypto = match credentials {
+        Some(credentials) => {
+            let verifier = credentials.server_verifier(provider)?;
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
+                .with_client_auth_cert(credentials.cert_chain, credentials.key)
+                .map_err(|error| format!("bad QUIC client cert: {error}"))?
+        }
+        None => builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(SkipServerVerification::new()))
+            .with_no_client_auth(),
+    };
     if mode == SecurityMode::Qkd {
         let remote_daemon_id =
             remote_daemon_id.ok_or_else(|| "QKD connection has no remote daemon ID".to_string())?;
@@ -867,7 +913,8 @@ impl QuicTransport {
         let remote_daemon_id = peer_daemons.lock().unwrap().get(&peer_id).copied();
         let client_config = configure_client_for_daemon(remote_daemon_id)?;
         for addr in candidates {
-            match endpoint.connect_with(client_config.clone(), addr, "qaxon") {
+            let server_name = crate::security_config::tls_server_name();
+            match endpoint.connect_with(client_config.clone(), addr, &server_name) {
                 Ok(connecting) => match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
                     Ok(Ok(connection)) => {
                         // The healthy-connection check at the top and this

@@ -33,6 +33,14 @@ const MSG_SYNC_RESPONSE: u8 = 0x02;
 const MSG_PING: u8 = 0x04;
 const MSG_PONG: u8 = 0x05;
 
+/// Versioned graph-sync frame. Carries the sender daemon id and a monotonic
+/// sequence number so a record cannot be replayed or attributed to another
+/// connection identity.
+pub const SYNC_FRAME_MAGIC: &[u8; 8] = b"QXSYNC02";
+const SYNC_FRAME_REQUEST: u8 = 1;
+const SYNC_FRAME_RESPONSE: u8 = 2;
+const SYNC_FRAME_HEADER_LEN: usize = 8 + 1 + 4 + 8 + 8;
+
 #[derive(Debug, Clone)]
 pub struct PeerTopicInfo {
     pub hash: u64,
@@ -365,6 +373,116 @@ fn encode_topic(buf: &mut Vec<u8>, topic: &PeerTopicInfo) {
     buf.extend(&(ns.len() as u16).to_le_bytes());
     buf.extend(ns);
     buf.extend(topic.gid);
+}
+
+#[derive(Debug, Clone)]
+pub struct SyncRequestFrame {
+    pub domain_id: u32,
+    pub sender_daemon_id: u64,
+    pub sequence: u64,
+    pub nodes: Vec<PeerNodeInfo>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SyncResponseFrame {
+    pub domain_id: u32,
+    pub sender_daemon_id: u64,
+    pub sequence: u64,
+    pub nodes: Vec<PeerNodeInfo>,
+}
+
+fn encode_sync_frame(
+    kind: u8,
+    domain_id: u32,
+    sender_daemon_id: u64,
+    sequence: u64,
+    nodes: &[PeerNodeInfo],
+) -> Vec<u8> {
+    let body = encode_sync_response(domain_id, nodes);
+    if body.len() > SYNC_PAYLOAD_CAP {
+        return Vec::new();
+    }
+    let mut buf = Vec::with_capacity(SYNC_FRAME_HEADER_LEN + body.len());
+    buf.extend_from_slice(SYNC_FRAME_MAGIC);
+    buf.push(kind);
+    buf.extend_from_slice(&domain_id.to_le_bytes());
+    buf.extend_from_slice(&sender_daemon_id.to_le_bytes());
+    buf.extend_from_slice(&sequence.to_le_bytes());
+    buf.extend_from_slice(&body);
+    buf
+}
+
+pub fn encode_sync_request_frame(
+    domain_id: u32,
+    sender_daemon_id: u64,
+    sequence: u64,
+    nodes: &[PeerNodeInfo],
+) -> Vec<u8> {
+    encode_sync_frame(
+        SYNC_FRAME_REQUEST,
+        domain_id,
+        sender_daemon_id,
+        sequence,
+        nodes,
+    )
+}
+
+pub fn encode_sync_response_frame(
+    domain_id: u32,
+    sender_daemon_id: u64,
+    sequence: u64,
+    nodes: &[PeerNodeInfo],
+) -> Vec<u8> {
+    encode_sync_frame(
+        SYNC_FRAME_RESPONSE,
+        domain_id,
+        sender_daemon_id,
+        sequence,
+        nodes,
+    )
+}
+
+fn decode_sync_frame(
+    buf: &[u8],
+    expected_kind: u8,
+) -> Result<(u32, u64, u64, Vec<PeerNodeInfo>), &'static str> {
+    if buf.len() < SYNC_FRAME_HEADER_LEN || &buf[..8] != SYNC_FRAME_MAGIC {
+        return Err("bad sync frame magic");
+    }
+    let kind = buf[8];
+    if kind != expected_kind {
+        return Err("unexpected sync frame kind");
+    }
+    let header_domain = u32::from_le_bytes(buf[9..13].try_into().unwrap());
+    let sender = u64::from_le_bytes(buf[13..21].try_into().unwrap());
+    let sequence = u64::from_le_bytes(buf[21..29].try_into().unwrap());
+    let (body_domain, nodes) = decode_sync_response(&buf[SYNC_FRAME_HEADER_LEN..])?;
+    if body_domain != header_domain {
+        return Err("sync frame domain mismatch");
+    }
+    Ok((header_domain, sender, sequence, nodes))
+}
+
+pub fn decode_sync_request_frame(buf: &[u8]) -> Result<SyncRequestFrame, &'static str> {
+    let (domain_id, sender_daemon_id, sequence, nodes) =
+        decode_sync_frame(buf, SYNC_FRAME_REQUEST)?;
+    Ok(SyncRequestFrame {
+        domain_id,
+        sender_daemon_id,
+        sequence,
+        nodes,
+    })
+}
+
+pub fn decode_sync_response_frame(buf: &[u8]) -> Result<SyncResponseFrame, &'static str> {
+    let (domain_id, sender_daemon_id, sequence, nodes) =
+        decode_sync_frame(buf, SYNC_FRAME_RESPONSE)?;
+    Ok(SyncResponseFrame {
+        domain_id,
+        sender_daemon_id,
+        sequence,
+        nodes,
+    })
 }
 
 pub fn encode_sync_response(domain_id: u32, nodes: &[PeerNodeInfo]) -> Vec<u8> {
@@ -965,7 +1083,94 @@ pub fn handle_sync_payload(shm: &ShmDiscovery, data: &[u8]) -> Result<Vec<u8>, S
     }
 }
 
+/// Process a versioned, authenticated graph-sync request.
+///
+/// The caller supplies the daemon identity authenticated by the transport
+/// (certificate fingerprint -> daemon id, or a verified QKD session). The
+/// request sender must match it, and its sequence number must strictly increase
+/// within the connection, preventing replay or origin spoofing.
+pub fn handle_sync_payload_authenticated(
+    shm: &ShmDiscovery,
+    local_daemon_id: u64,
+    data: &[u8],
+    authenticated_peer_daemon_id: Option<u64>,
+    last_sequence: &mut u64,
+) -> Result<Vec<u8>, String> {
+    if data.is_empty() {
+        return Ok(Vec::new());
+    }
+    if data[0] == MSG_PING {
+        return Ok(encode_pong());
+    }
+    let frame = decode_sync_request_frame(data).map_err(|error| {
+        crate::security_config::audit_event(
+            "graph_sync_rejected",
+            &format!("malformed or legacy sync frame: {error}"),
+        );
+        format!("malformed sync request frame: {error}")
+    })?;
+    if frame.sequence == 0 || frame.sequence <= *last_sequence {
+        crate::security_config::audit_event(
+            "graph_sync_rejected",
+            &format!(
+                "replayed or out-of-order sync sequence {} (last {}) from daemon {}",
+                frame.sequence, *last_sequence, frame.sender_daemon_id
+            ),
+        );
+        return Err("replayed or out-of-order graph sync sequence".into());
+    }
+    if let Some(expected) = authenticated_peer_daemon_id {
+        if frame.sender_daemon_id != expected {
+            crate::security_config::audit_event(
+                "graph_sync_rejected",
+                &format!(
+                    "origin mismatch: transport identity daemon {expected}, frame claims {}",
+                    frame.sender_daemon_id
+                ),
+            );
+            return Err("graph sync origin identity does not match connection".into());
+        }
+    }
+    *last_sequence = frame.sequence;
+    merge_remote_nodes(shm, frame.sender_daemon_id, frame.domain_id, &frame.nodes);
+    let nodes = collect_domain_nodes(shm, frame.domain_id);
+    Ok(encode_sync_response_frame(
+        frame.domain_id,
+        local_daemon_id,
+        frame.sequence,
+        &nodes,
+    ))
+}
+
 /// Handle an incoming sync message (runs on acceptor thread)
+pub async fn handle_sync_message_authenticated(
+    shm: &ShmDiscovery,
+    local_daemon_id: u64,
+    data: &[u8],
+    send_stream: &mut SendStream,
+    authenticated_peer_daemon_id: Option<u64>,
+    last_sequence: &mut u64,
+) -> Result<(), String> {
+    let response = {
+        let _guard = crate::daemon::discovery_shm::lock_node_table();
+        handle_sync_payload_authenticated(
+            shm,
+            local_daemon_id,
+            data,
+            authenticated_peer_daemon_id,
+            last_sequence,
+        )?
+    };
+    if !response.is_empty() {
+        send_stream
+            .write_all(&response)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Handle an incoming legacy sync message (kept for unit compatibility/tests).
 pub async fn handle_sync_message(
     shm: &ShmDiscovery,
     _domain_id: u32,
@@ -1336,6 +1541,89 @@ mod tests {
             "domain-43 node must survive a domain-42 sync"
         );
 
+        drop(shm);
+        ShmDiscovery::destroy(&name).unwrap();
+    }
+
+    #[test]
+    fn authenticated_sync_frames_enforce_origin_sequence_and_legacy_rejection() {
+        use crate::daemon::discovery_shm::{ShmDiscovery, MAX_ENCLAVE_LEN};
+        let name = format!("/qaxon_peer_sync_auth_{}", std::process::id());
+        let _ = ShmDiscovery::destroy(&name);
+        let shm = ShmDiscovery::create(&name, 8, 8).unwrap();
+        let node = PeerNodeInfo {
+            node_id: 0x7777,
+            domain_id: 7,
+            published_topics: Vec::new(),
+            subscribed_topics: Vec::new(),
+            quic_port: 17400,
+            quic_addrs: vec![[192, 168, 1, 20]],
+            node_name: "remote_node".into(),
+            node_namespace: "/".into(),
+            node_enclave: "/talker".into(),
+        };
+        let frame = encode_sync_request_frame(7, 0x42, 1, std::slice::from_ref(&node));
+        let mut last = 0u64;
+        let response =
+            handle_sync_payload_authenticated(&shm, 0x99, &frame, Some(0x42), &mut last).unwrap();
+        let decoded = decode_sync_response_frame(&response).unwrap();
+        assert_eq!(decoded.sender_daemon_id, 0x99);
+        assert_eq!(decoded.sequence, 1);
+        assert_eq!(decoded.domain_id, 7);
+        assert_eq!(last, 1);
+        let slot = shm.find_slot_by_node_id(0x7777).unwrap();
+        assert_eq!(shm.node_table()[slot].daemon_origin, 0x42);
+        assert_eq!(shm.node_table()[slot].domain_id, 7);
+        let enclave = &shm.node_table()[slot].node_enclave;
+        let end = enclave
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(MAX_ENCLAVE_LEN);
+        assert_eq!(&enclave[..end], b"/talker");
+
+        // Replaying the same sequence is rejected.
+        let error = handle_sync_payload_authenticated(&shm, 0x99, &frame, Some(0x42), &mut last)
+            .unwrap_err();
+        assert!(error.contains("replayed"), "error: {error}");
+        assert_eq!(last, 1);
+
+        // Sequence zero and legacy unversioned frames are rejected.
+        let zero = encode_sync_request_frame(7, 0x42, 0, &[]);
+        assert!(
+            handle_sync_payload_authenticated(&shm, 0x99, &zero, Some(0x42), &mut last).is_err()
+        );
+        let legacy = encode_sync_request(7);
+        assert!(
+            handle_sync_payload_authenticated(&shm, 0x99, &legacy, Some(0x42), &mut last).is_err()
+        );
+
+        // A frame claiming another daemon identity is rejected before updating state.
+        let mismatch = encode_sync_request_frame(7, 0x43, 2, &[]);
+        let mut other_last = 0u64;
+        assert!(handle_sync_payload_authenticated(
+            &shm,
+            0x99,
+            &mismatch,
+            Some(0x42),
+            &mut other_last
+        )
+        .is_err());
+        assert_eq!(
+            other_last, 0,
+            "rejected frames must not advance replay state"
+        );
+
+        // Strictly increasing sequences are accepted and ping/pong remains available.
+        let next = encode_sync_request_frame(7, 0x42, 2, &[]);
+        assert!(
+            handle_sync_payload_authenticated(&shm, 0x99, &next, Some(0x42), &mut last).is_ok()
+        );
+        assert_eq!(last, 2);
+        assert_eq!(
+            handle_sync_payload_authenticated(&shm, 0x99, &encode_ping(), Some(0x42), &mut last)
+                .unwrap(),
+            encode_pong()
+        );
         drop(shm);
         ShmDiscovery::destroy(&name).unwrap();
     }

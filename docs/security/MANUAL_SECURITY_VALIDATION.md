@@ -9,6 +9,9 @@ visible in the terminal.
 For `classic`, a successful two-host run shows:
 
 - `qaxon_daemon: security mode classic`;
+- with `ROS_SECURITY_KEYSTORE` or `QAXON_TLS_*` configured, mutual-TLS peer
+  authentication and certificate-derived daemon identity (otherwise a startup
+  warning identifies unauthenticated zero-config classic mode);
 - discovery of the remote QAXON daemon;
 - a successful daemon-to-daemon QUIC connection;
 - the daemon spawning `qaxon_broker` (gateway mode is the default);
@@ -191,6 +194,57 @@ qaxon_broker: daemon <id> listening on 0.0.0.0:<port>
 
 The broker's UDP port is ephemeral unless `QAXON_BROKER_PORT` is set, so allow
 it through the firewall or set a fixed port on both hosts.
+
+## 5b. Local SROS2 keystore, permissions, and mTLS validation
+
+The automated single-host check generates a real `ros2 security` keystore and
+verifies the full local security path:
+
+```bash
+source /opt/ros/${ROS_DISTRO}/setup.bash
+source install/setup.bash
+./.github/scripts/security_test.sh
+```
+
+Expected final line:
+
+```text
+== all rmw_qaxon security tests passed ==
+```
+
+The script checks:
+
+- signed `governance.xml`/`permissions.p7s` loading for `/talker`, `/listener`,
+  and `/restricted` enclaves;
+- permitted cross-enclave publish/subscribe and service request/reply using
+  per-enclave certificates and HKDF-derived SHM keys;
+- denied endpoint creation for unauthorized topics and graph filtering that
+  hides unauthorized endpoints;
+- tampered `permissions.xml`, missing `permissions.p7s`, `QAXON_TLS_CA_FILE`
+  without cert/key, and malformed `QAXON_TLS_PINNED_SHA256` all fail closed.
+
+For an explicit-certificate deployment without a keystore, set the same
+variables on every host and enclave process:
+
+```bash
+export QAXON_TLS_CA_FILE=/path/to/ca.pem
+export QAXON_TLS_CERT_FILE=/path/to/host.crt
+export QAXON_TLS_KEY_FILE=/path/to/host.key
+export QAXON_TLS_SERVER_NAME=qaxon
+# Optional leaf pins, or pinned-only mode without QAXON_TLS_CA_FILE:
+# export QAXON_TLS_PINNED_SHA256=sha256:<64 hex chars>
+```
+
+A mismatched CA, wrong server name, expired certificate, missing client
+certificate, or mismatched pin must fail the QUIC/TCP connection and emit a
+`peer_rejected` audit event when `QAXON_AUDIT_LOG` is set. The Rust
+`security_tls` integration test exercises these handshakes in-process; the
+single-host script does not exercise cross-host broker connections because
+same-host traffic uses SHM. For a privileged two-host check, run the talker and
+listener in isolated network/mount/IPC namespaces with the same keystore or
+explicit TLS files mounted into both, set `QAXON_TLS_SERVER_NAME` identically,
+and confirm the broker log shows a successful authenticated peer connection and
+remote sample delivery.
 
 ## 6. End-to-end QKD test
 

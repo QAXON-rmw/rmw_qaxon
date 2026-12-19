@@ -234,18 +234,16 @@ help are recorded as rejected.
    ChaCha20 for portable hosts. The matrix now exposes
    `BENCH_COMM_LARGE_RATE`, `QAXON_TOPIC_RING_MB`, and
    `QAXON_SERVICE_MAX_MESSAGE_SIZE` for focused A/B runs.
-3. **SROS2 parity.** Authentication, access control, enclaves, and per-topic
-   authorization are still missing. QKD/PQC is not a substitute. A real
-   implementation needs keystore loading, mutual certificate auth, enclave
-   identity in the handshake, and permissions enforcement. The staged plan is
-   in [`SECURITY_ROADMAP.md`](../security/SECURITY_ROADMAP.md); the first
-   milestone is optional mutual TLS for deployments that already have a CA,
-   followed by
-   enclave propagation and SROS2 permissions. Do not ship a partial
-   permissions parser or an unauthenticated "SROS2" label.
+3. **SROS2 parity (implemented in this cycle).** Keep the signed-keystore,
+   mutual-TLS, enclave permission, graph-filtering, broker-planning, local SHM
+   creator/attacher, authenticated graph-sync, and SHM payload encryption work
+   aligned with [`CRYPTOGRAPHY.md`](../security/CRYPTOGRAPHY.md) and
+   [`SECURITY_ROADMAP.md`](../security/SECURITY_ROADMAP.md). Remaining gaps are
+   certificate revocation/runtime policy reload, DDS partition coverage,
+   post-quantum signatures, and hard same-UID isolation.
 4. **mDNS edge cases.** mDNS cannot cross AP client isolation or a network
-   that drops 5353; those need a seed service or relay. C++-typesupport
-   content filtering remains limited.
+   that drops 5353; those need a seed service or relay. Nested/array `%N`
+   content filters are now supported; unsupported fields fail closed.
 5. **Cold start.** Broker prewarm and late-attach replay cover the transport
    side; auto-start at package install/boot is still a deployment step.
 6. **Best-effort scheduler stalls.** A rare 0.4-0.5 s host stall still drops a

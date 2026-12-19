@@ -84,7 +84,8 @@ pub(crate) struct DirectConfig {
 
 impl DirectConfig {
     pub fn from_env() -> Option<Self> {
-        // QKD and mTLS profiles stay on the authenticated broker path.
+        // QKD stays on the broker path; classic mode can opt into direct paths
+        // and still uses mTLS credentials when configured.
         if SecurityMode::from_env().ok()? != SecurityMode::Classic {
             return None;
         }
@@ -461,10 +462,11 @@ impl DirectBulk {
             let _ = socket.set_send_buffer_size(4 * 1024 * 1024);
             let _ = socket.set_recv_buffer_size(4 * 1024 * 1024);
             if let Some(client) = self.tls_client.as_ref() {
-                let server_name = match rustls_pki_types::ServerName::try_from("qaxon") {
-                    Ok(name) => name,
-                    Err(_) => return Err("invalid TLS server name".to_string()),
-                };
+                let server_name = rustls_pki_types::ServerName::try_from(
+                    crate::security_config::tls_server_name(),
+                )
+                .map_err(|_| "invalid TLS server name".to_string())?
+                .to_owned();
                 let connection = match rustls::ClientConnection::new(client.clone(), server_name) {
                     Ok(connection) => connection,
                     Err(error) => return Err(format!("TLS client setup: {error}")),
@@ -611,8 +613,11 @@ impl TcpDirectSessionSender {
             let _ = socket.set_send_buffer_size(4 * 1024 * 1024);
             let _ = socket.set_recv_buffer_size(4 * 1024 * 1024);
             let mut stream: Box<dyn DirectStream> = if let Some(client) = self.tls_client.as_ref() {
-                let server_name = rustls_pki_types::ServerName::try_from("qaxon")
-                    .map_err(|_| "invalid TLS server name".to_string())?;
+                let server_name = rustls_pki_types::ServerName::try_from(
+                    crate::security_config::tls_server_name(),
+                )
+                .map_err(|_| "invalid TLS server name".to_string())?
+                .to_owned();
                 let connection = rustls::ClientConnection::new(client.clone(), server_name)
                     .map_err(|error| format!("TLS client setup: {error}"))?;
                 Box::new(StreamOwned::new(connection, stream))
@@ -899,7 +904,7 @@ impl QuicDirectSessionSender {
             let result = runtime.block_on(async {
                 let connecting = self
                     .endpoint
-                    .connect(addr, "qaxon")
+                    .connect(addr, &crate::security_config::tls_server_name())
                     .map_err(|error| format!("connect {addr}: {error}"))?;
                 let connection = tokio::time::timeout(CONNECT_TIMEOUT, connecting)
                     .await

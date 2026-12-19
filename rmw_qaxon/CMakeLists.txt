@@ -13,6 +13,7 @@ find_package(rosidl_typesupport_fastrtps_c REQUIRED)
 find_package(rosidl_typesupport_fastrtps_cpp REQUIRED)
 find_package(fastcdr REQUIRED)
 find_package(pluginlib REQUIRED)
+find_package(OpenSSL REQUIRED)
 
 # Build the Rust library via cargo
 set(CARGO_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/cargo")
@@ -50,6 +51,8 @@ add_library(rmw_qaxon SHARED
 add_dependencies(rmw_qaxon qaxon_core)
 target_link_libraries(rmw_qaxon
     "${QAXON_CORE_LIB}"
+    OpenSSL::SSL
+    OpenSSL::Crypto
     ${CMAKE_DL_LIBS}
     rmw::rmw
     fastcdr

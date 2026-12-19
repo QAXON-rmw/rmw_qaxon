@@ -17,26 +17,78 @@ impl Session {
     /// falling back to the hex topic-hash string for topics whose name has
     /// not been registered yet. With no rules configured both checks allow.
     pub(crate) fn acl_allows(&self, direction: AclDirection, topic_hash: TopicHash) -> bool {
-        if !self.acl_active.load(std::sync::atomic::Ordering::Relaxed) {
+        let policy = self.security_policy();
+        let acl_active = self.acl_active.load(std::sync::atomic::Ordering::Relaxed);
+        if policy.is_none() && !acl_active {
             return true;
         }
         // Borrow the cached name; do not clone it on every publish. The ACL
         // check only runs when rules exist, so the read lock and engine lock
         // are both off the default hot path.
         let names = self.topic_name_cache.read().unwrap();
-        let acl = self.acl_engine.lock().unwrap();
-        if let Some(name) = names.get(&topic_hash) {
-            // Service internal topics are cached with a marker prefix; match
-            // ACL rules against the bare service name.
-            let label = name
-                .strip_prefix(super::SERVICE_REQUEST_PREFIX)
-                .or_else(|| name.strip_prefix(super::SERVICE_RESPONSE_PREFIX))
-                .unwrap_or(name);
-            if acl.check(direction, label) {
-                return true;
+        let raw_label = names.get(&topic_hash).map(String::as_str);
+        if let Some(policy) = policy.as_ref() {
+            let denied = match raw_label {
+                Some(raw) if policy.allows_topic_or_service_internal(raw, direction) => None,
+                Some(raw) => Some(raw.to_string()),
+                None => Some(format!("topic hash {:x} (unregistered)", topic_hash)),
+            };
+            if let Some(target) = denied {
+                drop(names);
+                self.audit_permission_denied(direction, &target);
+                return false;
             }
         }
-        acl.check(direction, &format!("{:x}", topic_hash))
+        if !acl_active {
+            return true;
+        }
+        let acl = self.acl_engine.lock().unwrap();
+        // Service internal topics are cached with a marker prefix; match ACL
+        // rules against the bare service name as well as the topic hash.
+        let acl_label = raw_label.map(|name| {
+            name.strip_prefix(super::SERVICE_REQUEST_PREFIX)
+                .or_else(|| name.strip_prefix(super::SERVICE_RESPONSE_PREFIX))
+                .unwrap_or(name)
+        });
+        let allowed = acl_label.is_some_and(|label| acl.check(direction, label))
+            || acl.check(direction, &format!("{:x}", topic_hash));
+        if allowed {
+            return true;
+        }
+        let target = acl_label
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("topic hash {:x}", topic_hash));
+        drop(acl);
+        drop(names);
+        self.audit_permission_denied(direction, &target);
+        false
+    }
+
+    /// Check ACL and SROS2 permissions against an explicit topic name before
+    /// its internal topic name cache entry is populated (endpoint creation).
+    pub(crate) fn acl_allows_topic_name(
+        &self,
+        direction: AclDirection,
+        topic_name: &str,
+        topic_hash: TopicHash,
+    ) -> bool {
+        let policy = self.security_policy();
+        if let Some(policy) = policy.as_ref() {
+            if !policy.allows_topic(topic_name, direction) {
+                self.audit_permission_denied(direction, topic_name);
+                return false;
+            }
+        }
+        if !self.acl_active.load(std::sync::atomic::Ordering::Relaxed) {
+            return true;
+        }
+        let acl = self.acl_engine.lock().unwrap();
+        if acl.check(direction, topic_name) || acl.check(direction, &format!("{:x}", topic_hash)) {
+            return true;
+        }
+        drop(acl);
+        self.audit_permission_denied(direction, topic_name);
+        false
     }
 
     /// Check ACL for a service endpoint before its internal topic names have
@@ -48,11 +100,36 @@ impl Session {
         service_name: &str,
         topic_hash: TopicHash,
     ) -> bool {
-        if !self.acl_active.load(std::sync::atomic::Ordering::Relaxed) {
+        let policy = self.security_policy();
+        let acl_active = self.acl_active.load(std::sync::atomic::Ordering::Relaxed);
+        if policy.is_none() && !acl_active {
+            return true;
+        }
+        if let Some(policy) = policy.as_ref() {
+            let service_id = fxhash(service_name);
+            let allowed = if topic_hash == service_request_topic(service_id) {
+                policy.allows_service_request(service_name, direction)
+            } else if topic_hash == service_response_topic(service_id) {
+                policy.allows_service_reply(service_name, direction)
+            } else {
+                policy.allows_topic_or_service_internal(service_name, direction)
+            };
+            if !allowed {
+                self.audit_permission_denied(direction, service_name);
+                return false;
+            }
+        }
+        if !acl_active {
             return true;
         }
         let acl = self.acl_engine.lock().unwrap();
-        acl.check(direction, service_name) || acl.check(direction, &format!("{:x}", topic_hash))
+        if acl.check(direction, service_name) || acl.check(direction, &format!("{:x}", topic_hash))
+        {
+            return true;
+        }
+        drop(acl);
+        self.audit_permission_denied(direction, service_name);
+        false
     }
 
     /// Manually add a remote route for a topic.
@@ -173,6 +250,9 @@ impl Session {
         topic_hash: TopicHash,
         qos: &QosProfile,
     ) -> Result<[u8; 16], String> {
+        if !self.acl_allows_topic_name(AclDirection::Publish, topic_name, topic_hash) {
+            return Err("access denied".into());
+        }
         let (slot_size, effective_depth) = topic_ring_layout(qos, qos.max_message_size);
         let name = super::local_channel_name(self.domain_id, topic_hash);
         let slot_size = slot_size.min(u32::MAX as usize) as u32;
@@ -183,17 +263,21 @@ impl Session {
         // previous run's retained data to late TRANSIENT_LOCAL subscribers.
         let is_first_publisher = existing_publisher.is_none();
         let existing = existing_publisher.or(existing_subscription);
+        let creator = self.ring_creator_for(AclDirection::Publish);
         let pubsub = match existing {
             // The first endpoint on a topic owns its ring layout. A later
             // publisher must share it even when its QoS depth would derive a
             // different slot size.
             Some(pubsub) => pubsub,
             _ => Arc::new(
-                LocalPubSub::create_or_attach(
+                LocalPubSub::create_or_attach_with_creator(
                     &name,
                     effective_depth as u32,
                     slot_size,
                     matches!(qos.history, HistoryKind::KeepAll),
+                    creator
+                        .as_ref()
+                        .map(|(enclave, direction)| (enclave.as_str(), *direction)),
                 )
                 .map_err(|e| {
                     format!(
@@ -205,6 +289,7 @@ impl Session {
                 })?,
             ),
         };
+        self.validate_ring_security(&pubsub, topic_name, AclDirection::Publish)?;
         // Transient-local rings are shared by independent latched writers
         // (`/tf_static`, `/map`). Resetting the epoch when one of them attaches
         // hides every other writer's retained samples, which disconnects the
@@ -593,6 +678,9 @@ impl Session {
     where
         F: FnOnce(&mut [u8]) -> Result<usize, String>,
     {
+        if !self.acl_allows(AclDirection::Publish, topic_hash) {
+            return Err("access denied".into());
+        }
         if !super::direct_cdr_enabled() || self.quic_transport.is_some() {
             return Ok(None);
         }

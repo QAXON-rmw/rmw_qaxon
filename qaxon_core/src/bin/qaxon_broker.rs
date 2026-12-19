@@ -10,7 +10,7 @@ use qaxon_core::broker::link::{
 };
 use qaxon_core::broker::outbound::{RelayPolicy, RelayQueue};
 use qaxon_core::broker::planner::{
-    derive_interests, derive_remote_hosts, derive_remote_publishers,
+    derive_interests_authorized, derive_remote_hosts, derive_remote_publishers,
 };
 use qaxon_core::broker::registry::{broker_hosts_shm_name, HostRecord, ShmBrokerHosts};
 use qaxon_core::broker::tcp::TcpLinkManager;
@@ -34,6 +34,10 @@ const RECONCILE_INTERVAL: Duration = Duration::from_millis(100);
 /// this timeout only keeps reconcile/reconnect alive when traffic stops and
 /// covers the case where signalling is unavailable.
 const IDLE_FALLBACK: Duration = Duration::from_millis(100);
+/// Backoff before retrying a host flush that could not send its batch.
+const HOST_RETRY_BACKOFF: Duration = Duration::from_millis(25);
+
+type TopicLastSent = Arc<Mutex<HashMap<(u64, u32, u64), Instant>>>;
 
 /// Pending outbound payloads keyed by `(host, domain, topic)`.
 type Queues = Arc<Mutex<HashMap<(u64, u32, u64), RelayQueue>>>;
@@ -266,6 +270,7 @@ fn main() -> Result<(), String> {
         libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
     }
     qaxon_core::quic_transport::install_quic_crypto();
+    qaxon_core::security_config::warn_if_unauthenticated();
     if !qaxon_core::session::gateway_enabled() {
         eprintln!("qaxon_broker: QAXON_GATEWAY=0; broker disabled");
         return Ok(());
@@ -277,6 +282,13 @@ fn main() -> Result<(), String> {
         .map_err(|_| "QAXON_BROKER_DAEMON_ID is required".to_string())?
         .parse()
         .map_err(|_| "QAXON_BROKER_DAEMON_ID must be a u64".to_string())?;
+    if let Some(expected_id) = qaxon_core::security_config::local_daemon_id_from_tls(None)? {
+        if expected_id != local_daemon_id {
+            return Err(format!(
+                "broker daemon id {local_daemon_id} does not match TLS certificate identity {expected_id}"
+            ));
+        }
+    }
     let bind_port: u16 = std::env::var("QAXON_BROKER_PORT")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -289,6 +301,7 @@ fn main() -> Result<(), String> {
     let peers = parse_peers(&std::env::var("QAXON_BROKER_PEERS").unwrap_or_default())?;
     let transport = BrokerTransport::from_env()?;
     transport.ensure_allowed()?;
+    let keystore = qaxon_core::security_config::Keystore::from_env()?;
 
     // `local_domains` is borrowed for the manager's lifetime; leak the parsed
     // set so the config can hold a `&'static [u32]`.
@@ -511,6 +524,7 @@ fn main() -> Result<(), String> {
         let loop_bridge = bridge.clone();
         let loop_queues = queues.clone();
         let loop_registry = registry.clone();
+        let loop_keystore = keystore.clone();
         let debug = std::env::var("QAXON_BROKER_DEBUG").is_ok_and(|v| v == "1");
         let dbg_inject_ok = inject_ok.clone();
         let dbg_inject_fail = inject_fail.clone();
@@ -555,12 +569,24 @@ fn main() -> Result<(), String> {
             let mut last_debug = Instant::now()
                 .checked_sub(Duration::from_secs(1))
                 .unwrap_or_else(Instant::now);
-            let mut deferred: std::collections::HashSet<u64> = std::collections::HashSet::new();
-            let mut topic_last_sent: HashMap<(u64, u32, u64), Instant> = HashMap::new();
+            let topic_last_sent: TopicLastSent = Arc::new(Mutex::new(HashMap::new()));
             let mut sent_since_debug: u64 = 0;
             let mut last_reconcile_gen = u64::MAX;
-            let mut pending: PendingBatches = Vec::new();
+            let busy_hosts: Arc<Mutex<std::collections::HashSet<u64>>> =
+                Arc::new(Mutex::new(std::collections::HashSet::new()));
+            let mut retry_after: HashMap<u64, Instant> = HashMap::new();
+            let (done_tx, mut done_rx) =
+                tokio::sync::mpsc::unbounded_channel::<(u64, u64, bool)>();
             loop {
+                while let Ok((host, count, requeued)) = done_rx.try_recv() {
+                    busy_hosts.lock().unwrap().remove(&host);
+                    sent_since_debug += count;
+                    if requeued {
+                        retry_after.insert(host, Instant::now() + HOST_RETRY_BACKOFF);
+                    } else {
+                        retry_after.remove(&host);
+                    }
+                }
                 // Read the wake counter *before* draining. A publish that lands
                 // during this iteration either becomes visible to `pump` below
                 // or makes the futex wait return on a counter mismatch, so no
@@ -582,7 +608,11 @@ fn main() -> Result<(), String> {
                     last_reconcile_gen = topology_gen;
                     let mut active_topics = std::collections::HashSet::new();
                     for domain in domains {
-                        let interests = derive_interests(&shm, *domain);
+                        let interests = derive_interests_authorized(
+                            &shm,
+                            *domain,
+                            loop_keystore.as_deref(),
+                        );
                         for interest in &interests {
                             active_topics.insert((interest.domain_id, interest.topic_hash));
                         }
@@ -660,8 +690,14 @@ fn main() -> Result<(), String> {
                     }
                     // Keep the per-host send bookkeeping bounded as topics and
                     // hosts come and go.
-                    deferred.clear();
+                    {
+                        let busy = busy_hosts.lock().unwrap();
+                        retry_after
+                            .retain(|host, _| active.contains(host) || busy.contains(host));
+                    }
                     topic_last_sent
+                        .lock()
+                        .unwrap()
                         .retain(|_, last| last.elapsed() < Duration::from_secs(60));
                 }
 
@@ -685,13 +721,14 @@ fn main() -> Result<(), String> {
                         .collect();
                     match domains.first().copied() {
                         Some(domain) => {
-                            let with_hosts: Vec<String> = derive_interests(&shm, domain)
-                                .into_iter()
-                                .filter(|interest| !interest.hosts.is_empty())
-                                .map(|interest| {
-                                    format!("{:?}->{:?}", interest.topic_hash, interest.hosts)
-                                })
-                                .collect();
+                            let with_hosts: Vec<String> =
+                                derive_interests_authorized(&shm, domain, loop_keystore.as_deref())
+                                    .into_iter()
+                                    .filter(|interest| !interest.hosts.is_empty())
+                                    .map(|interest| {
+                                        format!("{:?}->{:?}", interest.topic_hash, interest.hosts)
+                                    })
+                                    .collect();
                             eprintln!(
                                 "qaxon_broker[dbg]: domain={domain} peers={peers:?} forwarding={with_hosts:?}"
                             );
@@ -741,10 +778,24 @@ fn main() -> Result<(), String> {
                         }
                     }
                 }
-                pending.clear();
+                // Drain ready queues for hosts that are not already flushing.
+                // Each host is then sent independently so a stalled peer cannot
+                // hold the relay loop or another host's traffic for its write
+                // timeout. Wanting only one in-flight task per host preserves
+                // per-topic ordering.
+                let mut pending: PendingBatches = Vec::new();
+                let now = Instant::now();
                 {
+                    let busy = busy_hosts.lock().unwrap();
                     let mut queues = loop_queues.lock().unwrap();
                     for (key, queue) in queues.iter_mut() {
+                        if busy.contains(&key.0)
+                            || retry_after
+                                .get(&key.0)
+                                .is_some_and(|retry_at| *retry_at > now)
+                        {
+                            continue;
+                        }
                         let best_effort = queue.is_best_effort();
                         let pubsub = queue.is_pubsub();
                         let batch = queue.take_batch(MAX_FLUSH_BATCH);
@@ -753,98 +804,139 @@ fn main() -> Result<(), String> {
                         }
                     }
                 }
-                // A large sensor stream must not starve small control/telemetry
-                // streams sharing this host link. Flush the smallest pending
-                // frame first; the large-topic batches still follow in the same
-                // pass, but a 200 Hz command topic is no longer stuck behind
-                // 16 multi-megabyte image frames.
-                pending.sort_by_key(|(_, _, _, batch)| {
-                    batch.first().map(|frame| frame.len()).unwrap_or(0)
-                });
-                let mut flushed = 0usize;
-                for ((host, domain, topic), best_effort, pubsub, batch) in pending.drain(..) {
-                    let key = (host, domain, topic);
-                    let mut iter = batch.into_iter();
-                    while let Some(data) = iter.next() {
-                        // Stop at the first failure and requeue the rest. The
-                        // link is likely down; retrying every sample would only
-                        // multiply timeouts before the reconnect.
-                        let frame = TopicFrame {
-                            domain_id: domain,
-                            topic_hash: topic,
-                            data,
-                        };
-                        let last_sent = topic_last_sent.get(&key).copied();
-                        let allow_bulk = last_sent
-                            .is_none_or(|last| last.elapsed() >= bulk_min_interval);
-                        let large = allow_bulk && frame.data.len() >= bulk_threshold;
-                        let control_slow = large && loop_manager.control_path_slow(host);
-                        // The probe compresses a 4 KiB sample. It is only
-                        // relevant to the large low-rate branch; skip it for
-                        // small frames and high-rate camera streams.
-                        let compressible =
-                            large && qaxon_core::compress::is_compressible(&frame.data);
-                        let use_bulk = qaxon_core::broker::transport::use_bulk_link(
-                            transport,
-                            pubsub,
-                            frame.data.len(),
-                            allow_bulk,
-                            compressible,
-                            control_slow,
-                            bulk_threshold,
-                            bulk_min_bytes,
-                        );
-                        let mut sent = false;
-                        if use_bulk {
-                            if let Some(bulk) = loop_bulk.as_ref() {
-                                if bulk.is_connected(host) {
-                                    // Best-effort stays on QUIC datagrams; the
-                                    // point of moving it off TCP is lower
-                                    // latency and no TCP head-of-line block,
-                                    // not a reliable retransmit queue.
-                                    let allow_datagram = best_effort;
-                                    sent = bulk
-                                        .send_topic_mode(host, &frame, allow_datagram)
-                                        .await
-                                        .is_ok();
+                let mut per_host: HashMap<u64, PendingBatches> = HashMap::new();
+                for item in pending.drain(..) {
+                    per_host.entry(item.0 .0).or_default().push(item);
+                }
+                for (host, mut batches) in per_host {
+                    {
+                        let mut busy = busy_hosts.lock().unwrap();
+                        if !busy.insert(host) {
+                            for item in batches {
+                                if let Some(queue) = loop_queues.lock().unwrap().get_mut(&item.0) {
+                                    queue.push_front_batch(item.3);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    // A large sensor stream must not starve small
+                    // control/telemetry streams sharing this host link.
+                    batches.sort_by_key(|(_, _, _, batch)| {
+                        batch.first().map(|frame| frame.len()).unwrap_or(0)
+                    });
+                    let manager = loop_manager.clone();
+                    let bulk = loop_bulk.clone();
+                    let queues = loop_queues.clone();
+                    let last_sent_map = topic_last_sent.clone();
+                    let done = done_tx.clone();
+                    tokio::spawn(async move {
+                        let mut sent_count = 0u64;
+                        let mut requeued = false;
+                        let mut iter_batches = batches.into_iter();
+                        'host_batches: for ((_, domain, topic), best_effort, pubsub, batch) in
+                            iter_batches.by_ref()
+                        {
+                            let key = (host, domain, topic);
+                            let mut iter = batch.into_iter();
+                            while let Some(data) = iter.next() {
+                                let frame = TopicFrame {
+                                    domain_id: domain,
+                                    topic_hash: topic,
+                                    data,
+                                };
+                                let last_sent = last_sent_map.lock().unwrap().get(&key).copied();
+                                let allow_bulk = last_sent
+                                    .is_none_or(|last| last.elapsed() >= bulk_min_interval);
+                                let large = allow_bulk && frame.data.len() >= bulk_threshold;
+                                let control_slow = large && manager.control_path_slow(host);
+                                let compressible =
+                                    large && qaxon_core::compress::is_compressible(&frame.data);
+                                let use_bulk = qaxon_core::broker::transport::use_bulk_link(
+                                    transport,
+                                    pubsub,
+                                    frame.data.len(),
+                                    allow_bulk,
+                                    compressible,
+                                    control_slow,
+                                    bulk_threshold,
+                                    bulk_min_bytes,
+                                );
+                                let mut sent = false;
+                                if use_bulk {
+                                    if let Some(bulk) = bulk.as_ref() {
+                                        if bulk.is_connected(host) {
+                                            let allow_datagram = best_effort;
+                                            sent = bulk
+                                                .send_topic_mode(host, &frame, allow_datagram)
+                                                .await
+                                                .is_ok();
+                                        }
+                                    }
+                                }
+                                if !sent {
+                                    sent = manager.is_connected(host)
+                                        && manager
+                                            .send_topic_mode(host, &frame, best_effort)
+                                            .await
+                                            .is_ok();
+                                }
+                                if sent {
+                                    last_sent_map.lock().unwrap().insert(key, Instant::now());
+                                    sent_count += 1;
+                                    continue;
+                                }
+                                if debug {
+                                    eprintln!(
+                                        "qaxon_broker[dbg]: deferring topic {topic} for host {host} (connected={})",
+                                        manager.is_connected(host)
+                                    );
+                                }
+                                let mut rest = vec![frame.data];
+                                rest.extend(iter);
+                                if let Some(queue) = queues.lock().unwrap().get_mut(&key) {
+                                    queue.push_front_batch(rest);
+                                }
+                                for ((_, domain, topic), _, _, batch) in iter_batches {
+                                    if let Some(queue) = queues.lock().unwrap().get_mut(&(host, domain, topic)) {
+                                        queue.push_front_batch(batch);
+                                    }
+                                }
+                                requeued = true;
+                                break 'host_batches;
+                            }
+                        }
+                        let _ = done.send((host, sent_count, requeued));
+                    });
+                }
+
+                // Idle until new work or a detached host flush completes. The
+                // timeout keeps reconcile/reconnect alive and retries a host
+                // whose previous flush failed after a short backoff instead of
+                // spinning on a disconnected link.
+                if forwarded == 0 && wake.counter() == expected {
+                    let now = Instant::now();
+                    let retry_wait = retry_after
+                        .values()
+                        .filter_map(|retry_at| retry_at.checked_duration_since(now))
+                        .min()
+                        .unwrap_or(IDLE_FALLBACK)
+                        .min(IDLE_FALLBACK);
+                    tokio::select! {
+                        _ = wake_rx.recv() => {}
+                        done = done_rx.recv() => {
+                            if let Some((host, count, requeued)) = done {
+                                busy_hosts.lock().unwrap().remove(&host);
+                                sent_since_debug += count;
+                                if requeued {
+                                    retry_after.insert(host, Instant::now() + HOST_RETRY_BACKOFF);
+                                } else {
+                                    retry_after.remove(&host);
                                 }
                             }
                         }
-                        if !sent {
-                            sent = loop_manager.is_connected(host)
-                                && loop_manager
-                                    .send_topic_mode(host, &frame, best_effort)
-                                    .await
-                                    .is_ok();
-                        }
-                        if sent {
-                            topic_last_sent.insert(key, Instant::now());
-                        }
-                        if sent {
-                            sent_since_debug += 1;
-                            flushed += 1;
-                            continue;
-                        }
-                        if debug && deferred.insert(host) {
-                            eprintln!(
-                                "qaxon_broker[dbg]: deferring topic {topic} for host {host} (connected={})",
-                                loop_manager.is_connected(host)
-                            );
-                        }
-                        let mut rest = vec![frame.data];
-                        rest.extend(iter);
-                        if let Some(queue) = loop_queues.lock().unwrap().get_mut(&key) {
-                            queue.push_front_batch(rest);
-                        }
-                        break;
+                        _ = tokio::time::sleep(retry_wait) => {}
                     }
-                }
-
-                // Idle only when nothing was drained, sent, or signalled. The
-                // wake thread also posts a timeout once per IDLE_FALLBACK, so
-                // reconcile/reconnect keep running when traffic stops.
-                if forwarded == 0 && flushed == 0 && wake.counter() == expected {
-                    let _ = tokio::time::timeout(IDLE_FALLBACK, wake_rx.recv()).await;
                 }
             }
         });

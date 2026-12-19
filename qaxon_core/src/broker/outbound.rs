@@ -2,9 +2,18 @@
 
 use std::collections::VecDeque;
 
-/// Per-queue byte budget. Sample-count depth alone can pin hundreds of MiB for
-/// a topic carrying large images or point clouds.
+/// Default per-queue byte budget. Sample-count depth alone can pin hundreds of
+/// MiB for a topic carrying large images or point clouds.
 const MAX_QUEUE_BYTES: usize = 64 * 1024 * 1024;
+
+fn configured_max_queue_bytes() -> usize {
+    std::env::var("QAXON_BROKER_QUEUE_MB")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|mb| *mb > 0)
+        .map(|mb| mb.clamp(1, 4096).saturating_mul(1024 * 1024))
+        .unwrap_or(MAX_QUEUE_BYTES)
+}
 
 /// Delivery policy for one topic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +55,7 @@ pub struct RelayQueue {
     pending: VecDeque<Vec<u8>>,
     capacity: usize,
     bytes: usize,
+    max_bytes: usize,
     best_effort: bool,
     pubsub: bool,
     stream: bool,
@@ -57,6 +67,7 @@ impl RelayQueue {
             pending: VecDeque::with_capacity(policy.capacity().min(32)),
             capacity: policy.capacity(),
             bytes: 0,
+            max_bytes: configured_max_queue_bytes(),
             best_effort: !policy.reliable,
             pubsub: policy.pubsub,
             stream: policy.stream,
@@ -94,7 +105,7 @@ impl RelayQueue {
         {
             return true;
         }
-        self.pending.len() < self.capacity && self.bytes + incoming <= MAX_QUEUE_BYTES
+        self.pending.len() < self.capacity && self.bytes + incoming <= self.max_bytes
     }
 
     pub fn is_best_effort(&self) -> bool {
@@ -108,7 +119,7 @@ impl RelayQueue {
     fn trim(&mut self, incoming: usize, drop_newest: bool) {
         let limit = self.limit_for(incoming);
         while !self.pending.is_empty()
-            && (self.pending.len() >= limit || self.bytes + incoming > MAX_QUEUE_BYTES)
+            && (self.pending.len() >= limit || self.bytes + incoming > self.max_bytes)
         {
             if drop_newest {
                 if let Some(dropped) = self.pending.pop_back() {

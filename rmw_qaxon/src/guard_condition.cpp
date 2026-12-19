@@ -230,43 +230,88 @@ rmw_ret_t rmw_subscription_set_content_filter(
   auto *sub_data = static_cast<qaxon_subscription_data_t *>(subscription->data);
   uint64_t sid = sub_data->session_id;
 
-  // Build the new expression first so a failure leaves the previous local
-  // and core filter state untouched and consistent.
+  const char *expr =
+      options->filter_expression ? options->filter_expression : "";
+  const size_t param_count = options->expression_parameters.size;
+  if (param_count > 100 ||
+      (param_count > 0 && !options->expression_parameters.data))
+    return RMW_RET_INVALID_ARGUMENT;
+  std::vector<std::string> new_params;
+  new_params.reserve(param_count);
+  for (size_t i = 0; i < param_count; ++i) {
+    const char *value = options->expression_parameters.data[i];
+    if (!value)
+      return RMW_RET_INVALID_ARGUMENT;
+    new_params.emplace_back(value);
+  }
+
   char *new_expression = nullptr;
-  if (options->filter_expression && options->filter_expression[0] != '\0') {
-    new_expression = strdup(options->filter_expression);
+  if (expr[0] != '\0') {
+    new_expression = strdup(expr);
     if (!new_expression)
       return RMW_RET_BAD_ALLOC;
   }
 
+  // Validate and compile the filter before touching the previous local/core
+  // state. A malformed expression, unknown field path, or type without
+  // introspection is rejected instead of silently delivering unfiltered data.
+  QaxonFilterCache *new_cache = nullptr;
+  if (new_expression && new_expression[0]) {
+    std::string expanded;
+    if (!qaxon_expand_filter_parameters(new_expression, new_params, expanded)) {
+      free(new_expression);
+      return RMW_RET_INVALID_ARGUMENT;
+    }
+    new_cache = new (std::nothrow) QaxonFilterCache();
+    if (!new_cache) {
+      free(new_expression);
+      return RMW_RET_BAD_ALLOC;
+    }
+    if (!qaxon_init_filter_cache(sub_data->type_support, *new_cache)) {
+      delete new_cache;
+      free(new_expression);
+      RMW_SET_ERROR_MSG(
+          "content filters require introspection type support");
+      return RMW_RET_UNSUPPORTED;
+    }
+    if (!parse_filter_expression(expanded, new_cache->clauses) ||
+        !qaxon_validate_filter_cache(*new_cache)) {
+      delete new_cache;
+      free(new_expression);
+      RMW_SET_ERROR_MSG("invalid content filter expression or field path");
+      return RMW_RET_INVALID_ARGUMENT;
+    }
+  }
+
+  std::vector<const char *> param_keys;
+  std::vector<const char *> param_values;
+  std::vector<std::string> key_storage;
+  param_keys.reserve(new_params.size());
+  param_values.reserve(new_params.size());
+  key_storage.reserve(new_params.size());
+  for (size_t i = 0; i < new_params.size(); ++i) {
+    key_storage.push_back(std::to_string(i));
+    param_keys.push_back(key_storage.back().c_str());
+    param_values.push_back(new_params[i].c_str());
+  }
+
   const char *name = "";
-  const char *expr =
-      options->filter_expression ? options->filter_expression : "";
-  if (qaxon_session_set_content_filter(sid, sub_data->topic_name, name, expr,
-                                       nullptr, nullptr, 0) != 0) {
+  if (qaxon_session_set_content_filter(
+          sid, sub_data->topic_name, name, expr,
+          param_keys.empty() ? nullptr : param_keys.data(),
+          param_values.empty() ? nullptr : param_values.data(),
+          new_params.size()) != 0) {
+    delete new_cache;
     free(new_expression);
     return RMW_RET_ERROR;
   }
 
-  // Cache the expression locally for fast access during rmw_take, and parse
-  // it once here instead of rebuilding the clause vectors on every take.
-  if (sub_data->content_filter_expression) {
+  if (sub_data->content_filter_expression)
     free(sub_data->content_filter_expression);
-  }
   sub_data->content_filter_expression = new_expression;
+  sub_data->content_filter_parameters = new_params;
   delete static_cast<QaxonFilterCache *>(sub_data->filter_cache);
-  sub_data->filter_cache = nullptr;
-  if (new_expression && new_expression[0]) {
-    auto *cache = new (std::nothrow) QaxonFilterCache();
-    if (cache) {
-      if (qaxon_init_filter_cache(sub_data->type_support, *cache) &&
-          parse_filter_expression(new_expression, cache->clauses)) {
-        sub_data->filter_cache = cache;
-      } else {
-        delete cache;
-      }
-    }
-  }
+  sub_data->filter_cache = new_cache;
   return RMW_RET_OK;
 }
 
@@ -277,21 +322,46 @@ rmw_ret_t rmw_subscription_get_content_filter(
     return RMW_RET_INVALID_ARGUMENT;
   auto *sub_data = static_cast<qaxon_subscription_data_t *>(subscription->data);
   uint64_t sid = sub_data->session_id;
-  uint8_t name_buf[256] = {0};
-  uint8_t expr_buf[1024] = {0};
-  if (qaxon_session_get_content_filter(sid, sub_data->topic_name, name_buf,
-                                       sizeof(name_buf), expr_buf,
-                                       sizeof(expr_buf)) != 0)
-    return RMW_RET_ERROR;
-  size_t expr_len = strlen(reinterpret_cast<const char *>(expr_buf));
-  options->filter_expression =
-      static_cast<char *>(allocator->allocate(expr_len + 1, allocator->state));
-  if (!options->filter_expression)
+  std::string expression;
+  if (sub_data->content_filter_expression) {
+    expression = sub_data->content_filter_expression;
+  } else {
+    uint8_t name_buf[256] = {0};
+    uint8_t expr_buf[1024] = {0};
+    if (qaxon_session_get_content_filter(sid, sub_data->topic_name, name_buf,
+                                         sizeof(name_buf), expr_buf,
+                                         sizeof(expr_buf)) != 0)
+      return RMW_RET_ERROR;
+    expression = reinterpret_cast<const char *>(expr_buf);
+  }
+  const size_t param_count = sub_data->content_filter_parameters.size();
+  if (rcutils_string_array_init(&options->expression_parameters, param_count,
+                                allocator) != RCUTILS_RET_OK)
     return RMW_RET_BAD_ALLOC;
-  strcpy(options->filter_expression, reinterpret_cast<const char *>(expr_buf));
-  rcutils_ret_t _rc =
-      rcutils_string_array_init(&options->expression_parameters, 0, allocator);
-  (void)_rc;
+  options->filter_expression = static_cast<char *>(
+      allocator->allocate(expression.size() + 1, allocator->state));
+  if (!options->filter_expression) {
+    rcutils_ret_t _rc1 =
+        rcutils_string_array_fini(&options->expression_parameters);
+    (void)_rc1;
+    return RMW_RET_BAD_ALLOC;
+  }
+  memcpy(options->filter_expression, expression.c_str(), expression.size() + 1);
+  for (size_t i = 0; i < param_count; ++i) {
+    const std::string &param = sub_data->content_filter_parameters[i];
+    char *copy = static_cast<char *>(
+        allocator->allocate(param.size() + 1, allocator->state));
+    if (!copy) {
+      rcutils_ret_t _rc1 =
+          rcutils_string_array_fini(&options->expression_parameters);
+      allocator->deallocate(options->filter_expression, allocator->state);
+      options->filter_expression = nullptr;
+      (void)_rc1;
+      return RMW_RET_BAD_ALLOC;
+    }
+    memcpy(copy, param.c_str(), param.size() + 1);
+    options->expression_parameters.data[i] = copy;
+  }
   return RMW_RET_OK;
 }
 

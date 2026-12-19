@@ -16,6 +16,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     iproute2 \
     iputils-ping \
     libfastcdr-dev \
+    libssl-dev \
     net-tools \
     pkg-config \
     procps \
@@ -23,9 +24,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ros-${ROS_DISTRO}-action-tutorials-cpp \
     ros-${ROS_DISTRO}-ament-cmake-ros \
     ros-${ROS_DISTRO}-demo-nodes-cpp \
+    ros-${ROS_DISTRO}-geometry-msgs \
     ros-${ROS_DISTRO}-image-tools \
     ros-${ROS_DISTRO}-lifecycle \
     ros-${ROS_DISTRO}-pluginlib \
+    ros-${ROS_DISTRO}-rclpy \
     ros-${ROS_DISTRO}-rcutils \
     ros-${ROS_DISTRO}-rmw \
     ros-${ROS_DISTRO}-rosidl-runtime-c \
@@ -35,6 +38,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ros-${ROS_DISTRO}-rosidl-typesupport-fastrtps-cpp \
     ros-${ROS_DISTRO}-rosidl-typesupport-introspection-c \
     ros-${ROS_DISTRO}-rosidl-typesupport-introspection-cpp \
+    ros-${ROS_DISTRO}-sros2 \
+    ros-${ROS_DISTRO}-std-msgs \
     && rm -rf /var/lib/apt/lists/*
 
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \

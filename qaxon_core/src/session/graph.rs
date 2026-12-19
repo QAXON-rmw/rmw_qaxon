@@ -369,7 +369,9 @@ impl Session {
         {
             let pubs = self.graph_cache.local_publishers.read().unwrap();
             for entity in pubs.values().flatten() {
-                if !self.is_internal_service_topic(entity.topic_hash) {
+                if !self.is_internal_service_topic(entity.topic_hash)
+                    && self.graph_topic_visible(&entity.topic_name)
+                {
                     names.insert(entity.topic_name.clone());
                 }
             }
@@ -377,7 +379,9 @@ impl Session {
         {
             let subs = self.graph_cache.local_subscriptions.read().unwrap();
             for entity in subs.values().flatten() {
-                if !self.is_internal_service_topic(entity.topic_hash) {
+                if !self.is_internal_service_topic(entity.topic_hash)
+                    && self.graph_topic_visible(&entity.topic_name)
+                {
                     names.insert(entity.topic_name.clone());
                 }
             }
@@ -385,7 +389,7 @@ impl Session {
         {
             let cache = self.topic_name_cache.read().unwrap();
             for name in cache.values() {
-                if !super::is_service_topic_metadata(name) {
+                if !super::is_service_topic_metadata(name) && self.graph_topic_visible(name) {
                     names.insert(name.clone());
                 }
             }
@@ -419,7 +423,10 @@ impl Session {
                         else {
                             continue;
                         };
-                        if !name.is_empty() && !super::is_service_topic_metadata(name) {
+                        if !name.is_empty()
+                            && !super::is_service_topic_metadata(name)
+                            && self.graph_topic_visible(name)
+                        {
                             names.insert(name.to_string());
                         }
                     }
@@ -441,13 +448,17 @@ impl Session {
             std::collections::HashMap::new();
         let pubs = self.graph_cache.local_publishers.read().unwrap();
         for p in pubs.values().flatten() {
-            if !self.is_internal_service_topic(p.topic_hash) {
+            if !self.is_internal_service_topic(p.topic_hash)
+                && self.graph_topic_visible(&p.topic_name)
+            {
                 result.insert(p.topic_name.clone(), p.topic_type.clone());
             }
         }
         let subs = self.graph_cache.local_subscriptions.read().unwrap();
         for s in subs.values().flatten() {
-            if !self.is_internal_service_topic(s.topic_hash) {
+            if !self.is_internal_service_topic(s.topic_hash)
+                && self.graph_topic_visible(&s.topic_name)
+            {
                 result
                     .entry(s.topic_name.clone())
                     .or_insert_with(|| s.topic_type.clone());
@@ -456,7 +467,7 @@ impl Session {
         let cache = self.topic_name_cache.read().unwrap();
         let type_cache = self.topic_type_cache.read().unwrap();
         for (hash, name) in cache.iter() {
-            if !super::is_service_topic_metadata(name) {
+            if !super::is_service_topic_metadata(name) && self.graph_topic_visible(name) {
                 let type_str = type_cache
                     .get(hash)
                     .cloned()
@@ -499,7 +510,10 @@ impl Session {
                         let typ = std::str::from_utf8(&topic_entry.topic_type[..type_end])
                             .unwrap_or("")
                             .to_string();
-                        if !name.is_empty() && !super::is_service_topic_metadata(&name) {
+                        if !name.is_empty()
+                            && !super::is_service_topic_metadata(&name)
+                            && self.graph_topic_visible(&name)
+                        {
                             insert_topic_type(&mut result, name, typ);
                         }
                     }
@@ -523,6 +537,7 @@ impl Session {
             .read()
             .unwrap()
             .values()
+            .filter(|e| self.graph_service_visible(&e.service_name))
             .map(|e| (e.service_name.clone(), e.service_type.clone()))
             .collect();
         {
@@ -547,6 +562,9 @@ impl Session {
                             Some(s) => s,
                             None => continue,
                         };
+                        if !self.graph_service_visible(service_name) {
+                            continue;
+                        }
                         if !result.contains_key(service_name) {
                             let type_end = te
                                 .topic_type
@@ -574,6 +592,9 @@ impl Session {
     /// # Returns
     /// Total number of publishers publishing to the topic.
     pub fn count_publishers(&self, topic_name: &str) -> usize {
+        if !self.graph_topic_visible(topic_name) {
+            return 0;
+        }
         let topic_hash = fxhash(topic_name);
         let local_count = self
             .publisher_counts
@@ -626,6 +647,9 @@ impl Session {
     /// # Returns
     /// Total number of subscribers to the topic.
     pub fn count_subscribers(&self, topic_name: &str) -> usize {
+        if !self.graph_topic_visible(topic_name) {
+            return 0;
+        }
         let topic_hash = fxhash(topic_name);
         let local_count = self
             .subscription_counts
@@ -678,6 +702,9 @@ impl Session {
     /// # Returns
     /// Total number of services with the given name.
     pub fn count_services(&self, service_name: &str) -> usize {
+        if !self.graph_service_visible(service_name) {
+            return 0;
+        }
         let svcs = self.graph_cache.local_services.read().unwrap();
         let local_count = svcs
             .values()
@@ -725,6 +752,9 @@ impl Session {
     /// # Returns
     /// Total number of clients for the given service name.
     pub fn count_clients(&self, service_name: &str) -> usize {
+        if !self.graph_service_visible(service_name) {
+            return 0;
+        }
         let clients = self.graph_cache.local_clients.read().unwrap();
         let local_count = clients
             .values()
@@ -794,6 +824,9 @@ impl Session {
     /// # Returns
     /// `true` if a service server exists for the given name.
     pub fn service_available(&self, service_name: &str) -> bool {
+        if !self.graph_service_visible(service_name) {
+            return false;
+        }
         let svcs = self.graph_cache.local_services.read().unwrap();
         if svcs.values().any(|e| e.service_name == service_name) {
             return true;
@@ -847,6 +880,7 @@ impl Session {
             for p in pubs.values().flatten() {
                 if Self::node_identity_matches(&p.node_name, &p.node_namespace, node_name, node_ns)
                     && !self.is_internal_service_topic(p.topic_hash)
+                    && self.graph_topic_visible(&p.topic_name)
                 {
                     result
                         .entry(p.topic_name.clone())
@@ -891,7 +925,10 @@ impl Session {
                         .position(|&b| b == 0)
                         .unwrap_or(MAX_TOPIC_NAME_LEN);
                     let name = std::str::from_utf8(&te.topic_name[..name_end]).unwrap_or("");
-                    if name.is_empty() || super::is_service_topic_metadata(name) {
+                    if name.is_empty()
+                        || super::is_service_topic_metadata(name)
+                        || !self.graph_topic_visible(name)
+                    {
                         continue;
                     }
                     let type_end = te
@@ -931,6 +968,7 @@ impl Session {
             for s in subs.values().flatten() {
                 if Self::node_identity_matches(&s.node_name, &s.node_namespace, node_name, node_ns)
                     && !self.is_internal_service_topic(s.topic_hash)
+                    && self.graph_topic_visible(&s.topic_name)
                 {
                     result
                         .entry(s.topic_name.clone())
@@ -975,7 +1013,10 @@ impl Session {
                         .position(|&b| b == 0)
                         .unwrap_or(MAX_TOPIC_NAME_LEN);
                     let name = std::str::from_utf8(&te.topic_name[..name_end]).unwrap_or("");
-                    if name.is_empty() || super::is_service_topic_metadata(name) {
+                    if name.is_empty()
+                        || super::is_service_topic_metadata(name)
+                        || !self.graph_topic_visible(name)
+                    {
                         continue;
                     }
                     let type_end = te
@@ -1014,6 +1055,7 @@ impl Session {
             let svcs = self.graph_cache.local_services.read().unwrap();
             for s in svcs.values() {
                 if Self::node_identity_matches(&s.node_name, &s.node_namespace, node_name, node_ns)
+                    && self.graph_service_visible(&s.service_name)
                 {
                     result
                         .entry(s.service_name.clone())
@@ -1062,6 +1104,9 @@ impl Session {
                         Some(s) => s,
                         None => continue,
                     };
+                    if !self.graph_service_visible(service_name) {
+                        continue;
+                    }
                     if !result.contains_key(service_name) {
                         let type_end = te
                             .topic_type
@@ -1098,6 +1143,7 @@ impl Session {
             let clients = self.graph_cache.local_clients.read().unwrap();
             for c in clients.values() {
                 if Self::node_identity_matches(&c.node_name, &c.node_namespace, node_name, node_ns)
+                    && self.graph_service_visible(&c.service_name)
                 {
                     result
                         .entry(c.service_name.clone())
@@ -1146,6 +1192,9 @@ impl Session {
                         Some(s) => s,
                         None => continue,
                     };
+                    if !self.graph_service_visible(service_name) {
+                        continue;
+                    }
                     if !result.contains_key(service_name) {
                         let type_end = te
                             .topic_type
@@ -1171,6 +1220,9 @@ impl Session {
     /// Vector of endpoint info for matching publishers.
     pub fn get_publishers_info(&self, topic_name: &str) -> Vec<TopicEndpointInfo> {
         self.wait_for_discovery();
+        if !self.graph_topic_visible(topic_name) {
+            return Vec::new();
+        }
         let topic_hash = fxhash(topic_name);
         let mut result: Vec<TopicEndpointInfo> = Vec::new();
         // Local publishers
@@ -1303,6 +1355,9 @@ impl Session {
     /// Vector of endpoint info for matching subscriptions.
     pub fn get_subscriptions_info(&self, topic_name: &str) -> Vec<TopicEndpointInfo> {
         self.wait_for_discovery();
+        if !self.graph_topic_visible(topic_name) {
+            return Vec::new();
+        }
         let topic_hash = fxhash(topic_name);
         let mut result: Vec<TopicEndpointInfo> = Vec::new();
         // Local subscriptions

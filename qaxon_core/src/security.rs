@@ -614,6 +614,9 @@ pub fn validate_runtime() -> Result<(SecurityMode, QuicCipher), String> {
     if mode == SecurityMode::Qkd {
         crate::qkd::QkdConfig::from_env()?;
     }
+    // Validate trust material at startup rather than at the first peer
+    // connection. A missing/invalid CA, cert, or key must fail closed.
+    crate::security_config::TlsCredentials::from_env(None)?;
     for obsolete in [
         "QAXON_SECURITY_PROFILE",
         "QAXON_ENCRYPTION_MODE",

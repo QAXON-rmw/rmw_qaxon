@@ -38,13 +38,24 @@ rmw_ret_t rmw_init(const rmw_init_options_t *options, rmw_context_t *context) {
   if (options->domain_id != RMW_DEFAULT_DOMAIN_ID) {
     domain_id = options->domain_id;
   }
+  const char *enclave =
+      (options->enclave && options->enclave[0] != '\0') ? options->enclave : "/";
+  // ROS_SECURITY_ENCLAVE_OVERRIDE is the standard way for tools that do not
+  // pass --enclave to select an enclave explicitly.
+  const char *enclave_override = getenv("ROS_SECURITY_ENCLAVE_OVERRIDE");
+  if (enclave_override && enclave_override[0] != '\0') {
+    enclave = enclave_override;
+  }
+  // In a SROS2 keystore deployment, use this enclave's certificate/key for
+  // transport TLS unless the operator explicitly selected another identity.
+  if (getenv("ROS_SECURITY_KEYSTORE") && !getenv("QAXON_TLS_ENCLAVE")) {
+    setenv("QAXON_TLS_ENCLAVE", enclave, 0);
+  }
   int64_t sid = qaxon_session_create(domain_id);
   if (sid < 0) {
     RMW_SET_ERROR_MSG("qaxon_session_create failed");
     return RMW_RET_ERROR;
   }
-  const char *enclave =
-      (options->enclave && options->enclave[0] != '\0') ? options->enclave : "/";
   if (qaxon_session_set_enclave((uint64_t)sid, enclave) != 0) {
     qaxon_session_destroy((uint64_t)sid);
     RMW_SET_ERROR_MSG("qaxon_session_set_enclave failed");

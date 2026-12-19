@@ -352,11 +352,13 @@ rmw_subscription_t *rmw_create_subscription(
   std::string type_name = get_message_type_name(type_support);
 
   uint64_t initial_seq = 0;
+  uint64_t reader_token = 0;
   qaxon_session_set_node_name(sid, node->name, node->namespace_);
-  int64_t efd = qaxon_session_create_subscription_with_qos(
+  int64_t efd = qaxon_session_create_subscription_with_qos_reader(
       sid, topic_name, type_name.c_str(), reliability, durability, history_kind,
       depth, deadline.sec, deadline.nsec, lifespan.sec, lifespan.nsec,
-      liveliness, liveliness_lease.sec, liveliness_lease.nsec, &initial_seq);
+      liveliness, liveliness_lease.sec, liveliness_lease.nsec, &initial_seq,
+      &reader_token);
   if (efd < 0) {
     RMW_SET_ERROR_MSG("qaxon_session_create_subscription failed");
     return NULL;
@@ -407,8 +409,7 @@ rmw_subscription_t *rmw_create_subscription(
   }
   data->next_seq = initial_seq;
   data->last_start_seq = 0;
-  data->reader_token =
-      qaxon_session_register_reader(sid, topic_name, initial_seq);
+  data->reader_token = reader_token;
   data->eventfd = (int)efd;
   data->type_support = type_support;
   data->callbacks = get_fastrtps_callbacks(type_support);

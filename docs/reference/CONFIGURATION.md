@@ -32,7 +32,7 @@ restarts `qaxon_broker` automatically when its domain set changes.
 | `QAXON_DIRECT_BULK_THRESHOLD` | `262144` | Minimum payload bytes for the direct large-frame path. |
 | `QAXON_DIRECT_BULK_RELIABLE` | `0` | Allow the direct TCP path when any matching remote subscription requests RELIABLE QoS. The direct path has no acknowledgment or retry, so a full remote ring can drop a frame even on a reliable subscription. Leave `0` unless that tradeoff is acceptable. Applies to both broker-direct and session-direct delivery. |
 | `QAXON_DIRECT_SESSION` | `0` | Enable the subscriber-session direct listener for TCP and QUIC transports. Each session advertises an ephemeral TCP or UDP listener through discovery, and publishers send directly to a remote subscriber process when that host has no local publisher for the topic. This also enables the direct service request/response path with broker fallback. Off by default because it opens a listener and bypasses the broker hop. Keep every host on the same value, and make the advertised address/port reachable when a firewall or NAT sits between hosts. |
-| `QAXON_DIRECT_SERVICE` | follows `QAXON_DIRECT_SESSION` | Enable direct service request/response delivery over the session listener even when the legacy large-frame direct path is disabled. Applies to TCP, TLS, and QUIC. A request targets the lowest matching remote host (the same choice the broker makes); a response is sent to one direct session per matching client host, which shares the response ring with every client on that host. If any required host is not direct-capable, or a send fails, the whole call falls back to the SHM/broker path. Classic mode only; QKD and future mTLS profiles stay on the broker. `0` disables it. |
+| `QAXON_DIRECT_SERVICE` | follows `QAXON_DIRECT_SESSION` | Enable direct service request/response delivery over the session listener even when the legacy large-frame direct path is disabled. Applies to TCP, TLS, and QUIC. A request targets one matching remote host (round-robin across matching hosts, the same policy as the broker); a response is sent to one direct session per matching client host, which shares the response ring with every client on that host. If any required host is not direct-capable, or a send fails, the whole call falls back to the SHM/broker path. Classic mode only; QKD stays on the broker. `0` disables it. |
 | `QAXON_TCP_BULK_STREAMS` | `4` | Striped TCP/TLS bulk connections per host, clamped to 1-16. Large frames are split across these connections so image-sized traffic cannot block service/action frames on the control connection. Set to `1` to restore the old single-stream behavior. |
 | `QAXON_BROKER_PORT` | `0` | Broker data UDP (QUIC) or TCP (`tcp_tls`/`tcp_plain`) port; `0` picks an ephemeral port. Set a fixed port when a firewall or NAT must forward broker traffic. |
 | `QAXON_BROKER_QUIC_BULK` | `1` | Run a separate QUIC bulk endpoint/connection per peer alongside the control link. This is the preferred large-frame path and fixes TCP/TLS bulk delivery over lossy Wi-Fi. Set `0` to disable it and use the legacy direct-bulk path. |
@@ -61,7 +61,19 @@ restarts `qaxon_broker` automatically when its domain set changes.
 | `QAXON_COMPRESSION` | enabled | zstd compression for remote payloads over 1 KiB; use `0`, `false`, `no`, or `off` to disable. Large frames are probed with a 64 KiB prefix and sent uncompressed when the prefix is high-entropy, avoiding a full compression pass for raw camera/lidar data. |
 | `QAXON_COMPRESSION_LEVEL` | `1` | zstd compression level. |
 | `QAXON_SECURITY_MODE` | `classic` | Strictly `classic` or `qkd`; peers with different modes do not connect. |
-| `QAXON_QUIC_CIPHER` | `chacha20` | `chacha20` or `aes256` for QUIC 1-RTT traffic and the QKD `messages10` envelope. |
+| `QAXON_QUIC_CIPHER` | `chacha20` | `chacha20` or `aes256` for QUIC 1-RTT traffic, the QKD `messages10` envelope, and local SHM payload AEAD. |
+| `ROS_SECURITY_KEYSTORE` | — | Standard SROS2 keystore root. Loads the selected enclave's `cert.pem`/`key.pem` for mutual TLS, verifies `enclaves/governance.xml` with `governance.p7s` and each enclave's `permissions.xml` with `permissions.p7s` using `public/permissions_ca.cert.pem`, enforces permissions at endpoint creation, graph queries, broker relay planning, and SHM ring attach. Malformed/missing/unsigned artifacts fail closed. |
+| `ROS_SECURITY_ENCLAVE_OVERRIDE` | — | Selects the enclave path for the RMW session (and is propagated to `QAXON_TLS_ENCLAVE` for keystore TLS credentials) when a tool does not pass `--ros-args --enclave`. |
+| `QAXON_TLS_CA_FILE` | — | PEM CA bundle enabling mutual TLS on QUIC, TCP/TLS, broker, daemon, direct, and graph-sync connections. Requires `QAXON_TLS_CERT_FILE` and `QAXON_TLS_KEY_FILE`. |
+| `QAXON_TLS_CERT_FILE` | — | PEM certificate chain for this process/enclave when `QAXON_TLS_CA_FILE` or `QAXON_TLS_PINNED_SHA256` is set. In keystore mode the enclave `cert.pem` is used unless `QAXON_TLS_*` is explicit. |
+| `QAXON_TLS_KEY_FILE` | — | PEM private key matching `QAXON_TLS_CERT_FILE`. |
+| `QAXON_TLS_SERVER_NAME` | `qaxon` | Expected DNS SAN for certificate-validated peers. SROS2 enclave certificates (CN starting `/`, no DNS SAN) are accepted after chain validation when a CA is configured. |
+| `QAXON_TLS_PINNED_SHA256` | — | Comma/semicolon/whitespace-separated `sha256:<64 hex>` leaf-certificate fingerprint pins. With a CA, pins narrow trusted CA-issued certificates. Without a CA, requires cert/key and enables pinned-only mutual TLS. |
+| `QAXON_TLS_ENCLAVE` | — | Enclave path whose `cert.pem`/`key.pem` and `key.pem`-derived SHM key are used in keystore mode. `rmw_init` sets it from the selected enclave when unset. |
+| `QAXON_SHM_ENCRYPTION` | `1` | Encrypt local SHM payload slots with ChaCha20-Poly1305 or AES-256-GCM (`QAXON_QUIC_CIPHER`). `0`/`off`/`false`/`no`/`none` disables it for diagnostics. Ring headers and slot metadata remain unencrypted. Encrypted/plaintext rings are rejected when the mode mismatches. |
+| `QAXON_SHM_KEY_FILE` | `/tmp/qaxon_shm_key-<uid>` | Per-user 32-byte SHM key seed used outside keystore mode. Created atomically with mode `0600` and owner checks; symlinks and non-owned files are rejected. In keystore mode keys are derived from `enclaves/<enclave>/key.pem` instead. |
+| `QAXON_AUDIT_LOG` | — | Optional append-only audit log for peer rejections, graph-sync rejections, and permission denials. |
+| `QAXON_BROKER_QUEUE_MB` | `64` | Maximum queued bytes per broker `(host, domain, topic)` outbound queue, clamped to 1-4096 MiB. |
 | `QAXON_ACL_PUBLISH` | — | Comma-separated allowed publish globs; unset means unrestricted. |
 | `QAXON_ACL_SUBSCRIBE` | — | Comma-separated allowed subscribe globs; unset means unrestricted. |
 | `QAXON_QUIC_SEND_WINDOW` | `16777216` | QUIC connection send window in bytes, minimum 1 MiB. |
@@ -81,7 +93,58 @@ restarts `qaxon_broker` automatically when its domain set changes.
 `QAXON_GATEWAY=1` requires homogeneous broker versions across communicating
 hosts: a peer advertising a different gateway version is ignored and cross-host
 delivery fails closed. Keep every host on the same Qaxon release. `QAXON_GATEWAY=0`
-hosts are also incompatible with gateway-mode hosts, by design.
+hosts are also incompatible with gateway-mode hosts, by design. `GATEWAY_VERSION`
+is 7 in this release (authenticated graph sync, certificate-bound peer identities,
+and the QXSYNC02 graph-sync frame).
+
+### SROS2 keystore and mutual TLS
+
+A standard `ros2 security create_keystore` layout is supported. The keystore
+must contain:
+
+- `enclaves/governance.xml` and its S/MIME signature `enclaves/governance.p7s`;
+- `public/permissions_ca.cert.pem` (or `public/ca.cert.pem`) as the signing CA;
+- per-enclave `permissions.xml`, `permissions.p7s`, `cert.pem`, and `key.pem`;
+- governance that explicitly sets `allow_unauthenticated_participants=false`
+  and `enable_join_access_control=true` for the ROS domain.
+
+Signatures are verified cryptographically. The signer certificate must equal the
+keystore permissions CA certificate and be currently valid, and the signed
+content must match the XML file after S/MIME CRLF normalization. Destroying or
+editing either XML file or `.p7s` fails session/daemon/broker startup closed.
+The unsigned XML files are required; a signed-only `governance.p7s` without
+`governance.xml` is rejected.
+
+`QAXON_TLS_CA_FILE/CERT_FILE/KEY_FILE` with a CA enables mutual TLS on all QUIC
+and TCP/TLS paths. When `ROS_SECURITY_KEYSTORE` is set and no explicit TLS
+variables are set, the selected enclave's certificate/key and the keystore
+identity CA are used. `QAXON_TLS_PINNED_SHA256` can narrow CA-issued peer
+certificates to exact leaf fingerprints or, without a CA, pin certificates
+directly. Peer daemon identities are derived from certificate fingerprints and
+verified against the identity claimed in broker/graph-sync handshakes. With no
+trust material configured, zero-config classic mode remains unauthenticated and
+logs a startup warning.
+
+In keystore mode, permissions are enforced at endpoint creation (topics and
+services), on each publish/subscribe/take path, in graph queries, in broker
+relay planning on both local and remote endpoints, and for every local SHM ring
+creator and attacher. Legacy untagged rings are rejected. Actions use the same
+ROS action topics (`rt/...`, `rq/...Request`, `rr/...Reply`), so policies that
+allow them work without a special-case parser. Local SHM payload slots are
+encrypted using a key derived from the enclave `key.pem` via HKDF-SHA256.
+
+### Local SHM encryption and audit
+
+`local.rs` seals each message payload span in place with ChaCha20-Poly1305 or
+AES-256-GCM before publishing and authenticates ciphertext on read/peek/service
+access. The ring header records a 32-byte key identifier, and per-slot nonces
+and tags live in `SlotMeta`; payload sizes do not change. Keys are never written
+to the ring. Direct zero-copy views reject encrypted slots and fall back to an
+authenticated copying path; loaned messages are decrypted into per-take
+buffers. Set `QAXON_SHM_ENCRYPTION=0` only for diagnostics; rings created under
+one mode are rejected by the other. `QAXON_AUDIT_LOG` appends structured
+`peer_rejected`, `graph_sync_rejected`, and `permission_denied` events (also
+logged through tracing).
 
 `QAXON_BROKER_DAEMON_ID` and `QAXON_BROKER_DOMAINS` are injected by the daemon
 when it spawns the broker, so they are normally set only internally.

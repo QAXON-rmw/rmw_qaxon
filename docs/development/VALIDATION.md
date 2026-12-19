@@ -8,23 +8,31 @@ out of this repository.
 
 - Rust formatting, strict Clippy, and rustdoc pass with the pinned lockfile.
 - The Rust unit and deterministic integration suites pass. The CI integration
-  set covers SHM, daemon discovery, daemon-restart registration recovery,
-  session APIs, external-PSK QKD, QUIC transport, stall recovery, and the
-  broker link/bridge/gateway/integration/lifecycle/registry paths.
+  set covers SHM, SHM encryption opt-out/key hardening, audit logging, mTLS and
+  pinned QUIC/TCP handshakes (positive and negative), daemon discovery,
+  daemon-restart registration recovery, session APIs, external-PSK QKD, QUIC
+  transport, stall recovery, and the broker link/bridge/gateway/integration/
+  lifecycle/registry paths.
 - One timing-sensitive cross-session test remains explicitly ignored unless an
   isolated live daemon is provided.
 - The broker lifecycle suite exercises daemon spawn, crash respawn, idle reap,
   and shutdown of `qaxon_broker`; it uses private SHM names and a private daemon
   multicast port so it does not depend on a clean host.
 - The ROS 2 functional script covers pub/sub, an AddTwoInts service call, and
-  graph introspection through `rmw_qaxon`. The stress script covers
+  graph introspection through `rmw_qaxon`. The security script generates a real
+  `ros2 security` keystore, verifies signed governance/permissions, cross-enclave
+  pub/sub and service calls, endpoint and graph denial, tampered-keystore
+  rejection, and malformed mTLS fail-closed startup. The stress script covers
   publisher/subscriber, service, and action kill+respawn, daemon SIGKILL
   recovery, graceful ghost-node removal, overflow topic registration, large
-  multi-slot payloads, parameters, and same-host QoS incompatibility filtering.
-  With `QAXON_TWO_HOST_FUNCTIONAL=1` the functional script also runs an
-  isolated two-host pass through `qaxon_broker`, including cross-host QoS
-  incompatibility filtering; that pass needs `unshare`/`nsenter`/`ip` and fails
-  closed when the namespaces cannot be created.
+  multi-slot payloads, parameters, same-host QoS incompatibility filtering,
+  per-subscription QoS in one process, nested/array/`%N` content filters and
+  invalid-filter rejection, multi-node discovery slots, and single-execution
+  multi-server services. With `QAXON_TWO_HOST_FUNCTIONAL=1` the functional
+  script also runs an isolated two-host pass through `qaxon_broker`, including
+  cross-host QoS incompatibility filtering; that pass needs
+  `unshare`/`nsenter`/`ip` and fails closed when the namespaces cannot be
+  created.
 - The QKD QUIC integration test exercises the external-PSK handshake and
   rejects missing or mismatched key material.
 - The broker link suite includes a real 1 MiB striped-QUIC reassembly test,
@@ -44,9 +52,11 @@ out of this repository.
   `_qaxon._udp.local.` address and completes the HELLO exchange.
 - The Jazzy image builds with the dynamic-message take and serialization
   support paths. Humble does not expose those RMW APIs. C and C++
-  introspection content filters filter scalar top-level fields on typed take
-  paths, and the implementation also applies them to serialized and dynamic
-  take paths; array/nested fields and expression parameters remain unsupported.
+  introspection content filters handle scalar top-level and nested dotted
+  fields, array/sequence indexes, quoted strings, and `%N` expression
+  parameters on typed, serialized, and dynamic take paths; malformed
+  expressions, unknown paths, and missing introspection fail the filter install
+  (`FILTER_REJECTED` in the live stress probe).
 - Unique per-endpoint GIDs are checked in Rust graph/SHM/broker/direct tests
   and live `rmw_take_with_info` metadata: two publishers on one topic report
   distinct non-zero 128-bit GIDs. The two-host pass is validated in a
@@ -95,6 +105,13 @@ out of this repository.
 - In the default gateway mode, cross-host traffic goes through `qaxon_broker`.
   A local talker/listener therefore proves only the SHM path; use two hosts or
   two isolated IPC/mount/network namespaces to validate the broker.
+- Local SHM payload slots are AEAD-encrypted by default and ring creator /
+  attacher permissions are enforced in keystore mode. Ring headers/metadata
+  remain plaintext, and same-UID processes can read keystore keys; hard
+  isolation between mutually hostile same-user processes still requires OS
+  separation. Cross-host mTLS/broker security is covered by Rust QUIC/TCP
+  handshake tests and the single-host live SROS2 security script; a two-host
+  network-namespace pass remains a privileged manual check.
 - QKD tests use the ETSI QKD 014 API and simulator credentials; they do not
   represent a physical QKD link.
 - The QKD soak suites (`qkd_soak`, `qkd_cross_process_soak`) are manual stress
@@ -127,7 +144,9 @@ cargo test --locked --manifest-path qaxon_core/Cargo.toml \
   --test cross_process_shm \
   --test daemon_integration \
   --test remote_integration \
-  --test qkd_quic_psk
+  --test qkd_quic_psk \
+  --test security_env \
+  --test security_tls
 
 cargo test --locked --manifest-path qaxon_core/Cargo.toml \
   --test quic_integration \
@@ -153,6 +172,7 @@ source /opt/ros/humble/setup.bash
 colcon build --packages-select rmw_qaxon
 source install/setup.bash
 .github/scripts/functional_test.sh
+.github/scripts/security_test.sh
 .github/scripts/stress_test.sh
 ```
 

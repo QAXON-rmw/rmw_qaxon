@@ -127,6 +127,7 @@ pub enum AuditDirection {
 }
 
 pub const MAX_RING_READERS: usize = 32;
+pub const MAX_RING_ENCLAVE_LEN: usize = 256;
 
 /// One subscription's cursor in a shared ring.
 ///
@@ -142,7 +143,7 @@ pub struct RingReaderSlot {
 
 /// Shared-memory ring layout version. Bump when the header/metadata/payload
 /// layout changes; stale segments are recreated instead of misread.
-pub const RING_LAYOUT_VERSION: u32 = 4;
+pub const RING_LAYOUT_VERSION: u32 = 6;
 
 pub const SOURCE_QOS_VALID: u8 = 0x80;
 pub const SOURCE_QOS_RELIABLE: u8 = 0x01;
@@ -248,6 +249,11 @@ pub struct SlotMeta {
     /// Originating publisher endpoint GID (zero means untagged/legacy).
     pub source_gid_lo: AtomicU64,
     pub source_gid_hi: AtomicU64,
+    /// Per-sample AEAD nonce and authentication tag for encrypted SHM slots.
+    pub nonce_lo: AtomicU64,
+    pub nonce_hi: AtomicU32,
+    pub tag_lo: AtomicU64,
+    pub tag_hi: AtomicU64,
 }
 
 #[derive(Debug)]
@@ -266,6 +272,15 @@ pub struct RingBufferHeader {
     /// distinguish a slow consumer from a ring with no consumer at all.
     pub consumer_index: AtomicU64,
     pub epoch: AtomicU64,
+    /// Enclave path of the endpoint that created this ring, or all zeroes for
+    /// a legacy untagged ring.
+    pub creator_enclave: [u8; MAX_RING_ENCLAVE_LEN],
+    /// Direction of the creating endpoint: 0=untagged, 1=publish, 2=subscribe.
+    pub creator_direction: u8,
+    pub _creator_padding: [u8; 7],
+    /// SHA-256 identifier of the ring payload encryption key; all zeroes only
+    /// when `QAXON_SHM_ENCRYPTION=0` explicitly disabled encryption.
+    pub encryption_key_id: [u8; 32],
     /// Per-reader cursors. `id == 0` marks a free slot.
     pub readers: [RingReaderSlot; MAX_RING_READERS],
 }
@@ -278,6 +293,8 @@ pub struct SubscriptionHandle {
     pub data_ptr: *mut u8,
     pub eventfd: std::os::fd::RawFd,
     pub initial_seq: u64,
+    /// Per-subscription reader cursor token (0 when not registered).
+    pub reader_token: u64,
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 
 <div align="center">
 
-**A purpose-built ROS 2 middleware (RMW) that pairs a high-performance Rust transport core with a C++ ROS 2 adapter** — shared-memory ring buffers on the same host, QUIC between hosts, daemon-based discovery, ROS 2 graph introspection, service routing over internal topics, and selectable ML-KEM or QKD key establishment.
+**A purpose-built ROS 2 middleware (RMW) that pairs a high-performance Rust transport core with a C++ ROS 2 adapter** — shared-memory ring buffers on the same host, QUIC/TCP between hosts, daemon-based discovery, ROS 2 graph introspection, service routing over internal topics, mutual TLS and SROS2 enclave permissions, encrypted local SHM payloads, and selectable ML-KEM or QKD key establishment.
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/license/apache-2-0)
 [![Code Size](https://img.shields.io/github/languages/code-size/QAXON-rmw/rmw_qaxon.svg)](https://github.com/QAXON-rmw/rmw_qaxon)
@@ -54,8 +54,8 @@ flowchart TB
 
     subgraph HOST_A["Host A - qaxon_core (Rust)"]
         SESSION["Session layer<br/>publishers, subscriptions, services<br/>QoS, graph cache, wait sets"]
-        SHM["POSIX SHM topic/service rings<br/>same-host data plane"]
-        SECURITY_A["Security layer<br/>classic: hybrid X25519+ML-KEM-768<br/>qkd: external PSK + messages10 envelope"]
+        SHM["POSIX SHM topic/service rings<br/>same-host data plane<br/>AEAD-protected payloads"]
+        SECURITY_A["Security layer<br/>mTLS + SROS2 enclave permissions<br/>classic: hybrid X25519+ML-KEM-768<br/>qkd: external PSK + messages10 envelope"]
         REGISTRY["Local SHM state<br/>discovery registry, host records,<br/>broker wake word"]
         DAEMON["qaxon_daemon<br/>discovery, graph sync, XML-RPC,<br/>QKD bootstrap, broker supervisor"]
         BROKER["qaxon_broker<br/>relay planner, ring bridge,<br/>outbound queues, host links"]
@@ -103,6 +103,8 @@ layer-by-layer source map and data/control paths.
 
 - ROS 2 and `colcon` (Humble or another supported distribution).
 - A Rust toolchain with `cargo` available in `PATH`.
+- OpenSSL development headers (`libssl-dev` / `pkg-config`) for CMS
+  signature verification and TLS linkage.
 - Network access for the normal Rust dependencies and, when using QKD, the
   configured KME endpoint.
 
@@ -208,11 +210,39 @@ export QAXON_SECURITY_MODE=classic
 ```
 
 Classic mode uses TLS 1.3 over QUIC with hybrid X25519 + ML-KEM-768 key
-establishment and ChaCha20-Poly1305 traffic encryption by default. It encrypts
-the transport but does not currently authenticate peer identity; see the
-[cryptography notes](docs/security/CRYPTOGRAPHY.md) for the threat boundary and the
-[SROS2 roadmap](docs/security/SECURITY_ROADMAP.md) for the authentication and
-permissions work that is still required.
+establishment and ChaCha20-Poly1305 traffic encryption by default.
+
+Configure mutual TLS either with explicit certificates:
+
+```bash
+export QAXON_TLS_CA_FILE=/path/to/ca.pem
+export QAXON_TLS_CERT_FILE=/path/to/this-host-or-enclave.crt
+export QAXON_TLS_KEY_FILE=/path/to/this-host-or-enclave.key
+export QAXON_TLS_SERVER_NAME=qaxon
+# Optional SHA-256 pin (narrows a CA-issued certificate, or works without a CA):
+# export QAXON_TLS_PINNED_SHA256=sha256:<64 hex chars>
+```
+
+or with a standard SROS2 keystore and enclave:
+
+```bash
+export ROS_SECURITY_KEYSTORE=/path/to/keystore
+# Select the enclave, for example with --ros-args --enclave /talker or:
+export ROS_SECURITY_ENCLAVE_OVERRIDE=/talker
+```
+
+With trust material configured, QUIC, TCP/TLS, broker, daemon, direct-session,
+and graph-sync peers verify certificates, and daemon identities are derived from
+the certificate fingerprint. Without any TLS material, zero-config classic mode
+prints a startup warning and remains unauthenticated for local experiments.
+
+With `ROS_SECURITY_KEYSTORE` set, Qaxon verifies signed `governance.xml`,
+`permissions.xml`, and their S/MIME signatures against the keystore permissions
+CA, enforces publish/subscribe/service permissions at endpoint creation, filters
+graph queries, prevents unauthorized broker relaying, and requires both the
+creator and every attaching endpoint to be permitted for a local SHM ring. See
+the [cryptography notes](docs/security/CRYPTOGRAPHY.md) for the exact claims and
+residual limits.
 
 ### QKD
 
@@ -281,9 +311,14 @@ variables are:
 | `QAXON_DAEMON_PEERS`              | automatic discovery            | Static `host:port` peers when multicast and mDNS are unavailable.                                                                                                                     |
 | `QAXON_MDNS`                      | `1`                            | Advertise/browse `_qaxon._udp.local.`; set `0` to disable.                                                                                                                            |
 | `QAXON_COMPRESSION`               | enabled                        | Set to `0` to disable remote zstd compression.                                                                                                                                        |
+| `QAXON_SHM_ENCRYPTION`            | `1`                            | AEAD-encrypt local SHM payload slots with a per-user or per-enclave key; set `0` only for diagnostics/benchmarks.                                                                     |
+| `QAXON_BROKER_QUEUE_MB`           | `64`                           | Per-queue byte budget for broker outbound queues, clamped to 1-4096 MiB.                                                                                                              |
+| `ROS_SECURITY_KEYSTORE`           | —                              | Standard SROS2 keystore root. Selects enclave credentials, signed permissions, SHM enclave keys, and broker authorization.                                                             |
+| `QAXON_TLS_CA_FILE`               | —                              | PEM CA bundle enabling mutual TLS. Requires `QAXON_TLS_CERT_FILE` and `QAXON_TLS_KEY_FILE`.                                                                                          |
+| `QAXON_TLS_PINNED_SHA256`         | —                              | Optional SHA-256 certificate pin(s); also enables pinned-only mutual TLS with cert/key and no CA.                                                                                     |
 
-See the [complete configuration reference](docs/reference/CONFIGURATION.md) for QKD,
-network, memory and tuning options.
+See the [complete configuration reference](docs/reference/CONFIGURATION.md) for
+mTLS, SROS2, SHM encryption, QKD, network, memory and tuning options.
 
 ## Docker
 
@@ -316,30 +351,44 @@ over the existing discovery segment, so live nodes and rings survive; deleting
 
 ## Limitations
 
-- Same-host shared-memory payloads are not encrypted.
-- Discovery announcements are not authenticated.
+- Local SHM payload slots are ChaCha20-Poly1305/AES-256-GCM encrypted by
+  default; ring headers, slot metadata, topic names, and timestamps remain in
+  plaintext. The encryption key is derived from the enclave key (keystore
+  deployments) or a per-user `0600` key file. Same-UID processes can read the
+  keystore's enclave keys, so enclave enforcement on local SHM is a software
+  policy boundary as well as an OS-UID boundary; use separate Unix accounts or
+  OS sandboxes for hard isolation.
+- Classic mode without configured TLS credentials and UDP discovery HELLO
+  announcements remain unauthenticated. Configure mTLS or pinned identities to
+  authenticate transport and graph sync peers.
 - Best-effort remote delivery favours the newest frame. Reliable topics use a
   bounded FIFO, but sustained overload beyond its depth still drops samples.
 - Gateway mode requires homogeneous Qaxon versions; mixed gateway-on/off hosts
   fail closed for cross-host delivery.
-- A service request is relayed to one remote host (the lowest matching daemon
-  id), not broadcast to every remote server.
+- A service request is relayed to one remote server and round-robin balanced
+  across matching remote hosts; multiple servers in one session claim each
+  request atomically so it executes once.
 - Dynamic message types are supported on Jazzy and newer through
   `rmw_take_dynamic_message`, `rmw_take_dynamic_message_with_info`, and
   `rmw_serialization_support_init`; Humble has no dynamic RMW API. Content
   filters work with C and C++ introspection type supports on typed, serialized,
-  and dynamic takes for scalar top-level fields; array/nested fields and `%N`
-  expression parameters are not evaluated. On-new and QoS event callbacks are
-  supported. Typed publisher and subscription loans are supported through the
-  message introspection type support.
+  and dynamic takes for dotted nested fields, array/sequence indexes, quoted
+  strings, and `%N` expression parameters; malformed expressions and unknown
+  paths fail closed. On-new and QoS event callbacks are supported. Typed
+  publisher and subscription loans are supported through the message
+  introspection type support.
 - Publisher/subscription GIDs are unique per endpoint and carried in SHM and
   cross-host metadata. Enclaves from `rmw_init_options_t` are propagated through
-  the graph and returned by `rmw_get_node_names_with_enclaves`, but are
-  informational rather than an enforced authorization boundary.
-- A context with several nodes reports all local nodes and per-endpoint owners;
-  a remote peer sees the session's latest node identity for a process with no
-  endpoints. Multiple subscriptions with different QoS on one topic in one
-  session share the per-topic QoS cache.
+  the graph and returned by `rmw_get_node_names_with_enclaves`; with a keystore
+  they are enforced as an authorization boundary.
+- A context with several nodes reports all local nodes (additional discovery
+  identity slots) and per-endpoint owners; per-subscription QoS is tracked
+  independently for multiple subscriptions on one topic in one session.
+- Static SROS2 permissions are enforced; certificate/CA revocation (CRL/OCSP),
+  runtime permission/CA hot-reload, DDS partition policies, and post-quantum
+  certificate signatures are not implemented. See
+  [Cryptography](docs/security/CRYPTOGRAPHY.md) for the exact behaviour and
+  security boundaries.
 
 See [Architecture](docs/reference/ARCHITECTURE.md) and
 [Cryptography](docs/security/CRYPTOGRAPHY.md) for the exact behaviour and
@@ -355,8 +404,13 @@ colcon build --packages-select rmw_qaxon
 source install/setup.bash
 .github/scripts/functional_test.sh
 
-# Longer-running kill/respawn, daemon recovery, overflow, payload, QoS checks
+# Longer-running kill/respawn, daemon recovery, overflow, payload, QoS,
+# per-subscription QoS, nested/array content filters, multi-node, and
+# single-execution multi-server checks
 .github/scripts/stress_test.sh
+
+# SROS2 keystore, signed permissions, graph filtering, SHM and mTLS checks
+.github/scripts/security_test.sh
 
 # Optional isolated cross-host broker pass
 QAXON_TWO_HOST_FUNCTIONAL=1 .github/scripts/functional_test.sh

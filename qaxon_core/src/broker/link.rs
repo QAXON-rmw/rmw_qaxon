@@ -509,7 +509,11 @@ impl HostLinkManager {
         let client = crate::quic_transport::configure_client_for_daemon(Some(host))?;
         let mut last = String::from("no address");
         for addr in addrs {
-            let connecting = match self.endpoint.connect_with(client.clone(), *addr, "qaxon") {
+            let server_name = crate::security_config::tls_server_name();
+            let connecting = match self
+                .endpoint
+                .connect_with(client.clone(), *addr, &server_name)
+            {
                 Ok(c) => c,
                 Err(e) => {
                     last = format!("connect {addr}: {e}");
@@ -588,7 +592,14 @@ impl HostLinkManager {
                 .read_to_end(BROKER_HELLO_CAP)
                 .await
                 .map_err(|e| e.to_string())?;
-            crate::broker::hello::decode_broker_hello(&reply).map_err(|e| e.to_string())
+            let remote =
+                crate::broker::hello::decode_broker_hello(&reply).map_err(|e| e.to_string())?;
+            crate::security_config::verify_quic_peer_identity(
+                conn,
+                remote.daemon_id,
+                "broker client identity",
+            )?;
+            Ok(remote)
         };
         tokio::time::timeout(HELLO_TIMEOUT, exchange)
             .await
@@ -606,6 +617,11 @@ impl HostLinkManager {
                 .map_err(|e| e.to_string())?;
             let remote =
                 crate::broker::hello::decode_broker_hello(&data).map_err(|e| e.to_string())?;
+            crate::security_config::verify_quic_peer_identity(
+                conn,
+                remote.daemon_id,
+                "broker server identity",
+            )?;
             let encoded = encode_broker_hello(&self.local_hello());
             send.write_all(&encoded).await.map_err(|e| e.to_string())?;
             send.finish().map_err(|e| e.to_string())?;

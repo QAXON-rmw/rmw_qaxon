@@ -1,6 +1,7 @@
 use super::Session;
 use crate::types::*;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 /// Serialize this process's mutations of its discovery slot(s). Multiple ROS
 /// nodes created on one context thread may create or destroy endpoints
@@ -1070,16 +1071,195 @@ impl Session {
         if let Some(ref shm) = self.daemon_shm {
             use crate::daemon::discovery_shm::{futex_wake, node_owned_slot_indices};
             let _registration_guard = lock_daemon_registration();
-            let slots = node_owned_slot_indices(shm.node_table(), self.daemon_slot);
+            let mut slots = node_owned_slot_indices(shm.node_table(), self.daemon_slot);
+            let extra: Vec<usize> = self
+                .node_identity_slots
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, _, slot)| *slot)
+                .collect();
+            slots.extend(extra);
             {
                 let table = shm.node_table_mut();
                 for slot in slots {
-                    table[slot].state.store(3, Ordering::Release); // Leaving
+                    if let Some(entry) = table.get_mut(slot) {
+                        entry.state.store(3, Ordering::Release); // Leaving
+                    }
                 }
             }
             shm.header().generation.fetch_add(1, Ordering::Release);
             futex_wake(&shm.header().generation);
         }
+    }
+
+    /// Keep one extra active discovery slot for every live local node other
+    /// than the identity currently advertised in the primary/overflow slots.
+    /// The caller must hold `DAEMON_REGISTRATION_LOCK`. Returns true when any
+    /// discovery slot changed.
+    fn sync_node_identity_slots_locked(
+        &self,
+        shm: &crate::daemon::discovery_shm::ShmDiscovery,
+        advertised_name: &str,
+        advertised_ns: &str,
+        update_primary: bool,
+    ) -> bool {
+        use crate::daemon::discovery_shm::{
+            futex_wake, node_owned_slot_indices, MAX_ENCLAVE_LEN, MAX_NODE_NAME_LEN,
+            MAX_NODE_NS_LEN,
+        };
+        let live = self.live_node_names.lock().unwrap().clone();
+        let enclave = self.graph_cache.enclave.read().unwrap().clone();
+        let mut changed = false;
+
+        if update_primary {
+            let slots = node_owned_slot_indices(shm.node_table(), self.daemon_slot);
+            let mut name_buf = [0u8; MAX_NODE_NAME_LEN];
+            let name_bytes = advertised_name.as_bytes();
+            let copy = name_bytes.len().min(MAX_NODE_NAME_LEN - 1);
+            name_buf[..copy].copy_from_slice(&name_bytes[..copy]);
+            let mut ns_buf = [0u8; MAX_NODE_NS_LEN];
+            let ns_bytes = advertised_ns.as_bytes();
+            let copy = ns_bytes.len().min(MAX_NODE_NS_LEN - 1);
+            ns_buf[..copy].copy_from_slice(&ns_bytes[..copy]);
+            {
+                let table = shm.node_table_mut();
+                for slot in slots {
+                    let entry = &mut table[slot];
+                    if entry.node_name != name_buf || entry.node_namespace != ns_buf {
+                        entry.node_name = name_buf;
+                        entry.node_namespace = ns_buf;
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        // Desired extra identity slots: every live node except the one
+        // advertised in the primary slot.
+        let mut wanted: Vec<(String, String)> = Vec::new();
+        for (name, ns) in live {
+            if name.is_empty() {
+                continue;
+            }
+            if name == advertised_name && ns == advertised_ns {
+                continue;
+            }
+            let pair = (name, ns);
+            if !wanted.contains(&pair) {
+                wanted.push(pair);
+            }
+        }
+
+        let mut identities = self.node_identity_slots.lock().unwrap();
+        // Release slots for nodes that are now primary, unregistered, or empty.
+        let mut kept: Vec<(String, String, usize)> = Vec::new();
+        let mut to_free = Vec::new();
+        for (name, ns, slot_index) in identities.drain(..) {
+            let pair_wanted = wanted
+                .iter()
+                .any(|(want_name, want_ns)| want_name == &name && want_ns == &ns);
+            let valid = pair_wanted
+                && slot_index != self.daemon_slot
+                && slot_index < shm.node_table().len();
+            if valid {
+                kept.push((name, ns, slot_index));
+            } else {
+                to_free.push(slot_index);
+            }
+        }
+        if !to_free.is_empty() {
+            let table = shm.node_table_mut();
+            for slot_index in to_free {
+                if let Some(entry) = table.get_mut(slot_index) {
+                    if entry.state.load(Ordering::Acquire) != 0 {
+                        entry.state.store(3, Ordering::Release); // Leaving
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        // Metadata copied from the primary session slot.
+        let primary_meta = {
+            let table = shm.node_table();
+            let primary = &table[self.daemon_slot];
+            (
+                primary.domain_id,
+                primary.pid,
+                primary.proc_starttime,
+                primary.quic_port,
+                primary.quic_addr_count,
+                primary.quic_addrs,
+                primary.state.load(Ordering::Acquire),
+                primary.last_seen_secs,
+            )
+        };
+        let mut enclave_buf = [0u8; MAX_ENCLAVE_LEN];
+        let bytes = enclave.as_bytes();
+        let copy = bytes.len().min(MAX_ENCLAVE_LEN - 1);
+        enclave_buf[..copy].copy_from_slice(&bytes[..copy]);
+
+        for (name, ns) in wanted {
+            if kept.iter().any(|(n, s, _)| n == &name && s == &ns) {
+                // Refresh the enclave on an existing identity slot.
+                if let Some((_, _, slot_index)) =
+                    kept.iter().find(|(n, s, _)| n == &name && s == &ns)
+                {
+                    let table = shm.node_table_mut();
+                    if let Some(entry) = table.get_mut(*slot_index) {
+                        if entry.node_enclave != enclave_buf {
+                            entry.node_enclave = enclave_buf;
+                            changed = true;
+                        }
+                    }
+                }
+                continue;
+            }
+            let Some(slot_index) = shm.claim_free_slot() else {
+                eprintln!(
+                    "[rmw_qaxon] discovery node table is full; cannot publish node identity {name}"
+                );
+                continue;
+            };
+            let seq = self.next_node_identity_seq.fetch_add(1, Ordering::Relaxed);
+            let identity_node_id = identity_node_id(self.node_id, seq);
+            let mut name_buf = [0u8; MAX_NODE_NAME_LEN];
+            let copy = name.len().min(MAX_NODE_NAME_LEN - 1);
+            name_buf[..copy].copy_from_slice(&name.as_bytes()[..copy]);
+            let mut ns_buf = [0u8; MAX_NODE_NS_LEN];
+            let copy = ns.len().min(MAX_NODE_NS_LEN - 1);
+            ns_buf[..copy].copy_from_slice(&ns.as_bytes()[..copy]);
+            {
+                let table = shm.node_table_mut();
+                let entry = &mut table[slot_index];
+                entry.clear();
+                entry.domain_id = primary_meta.0;
+                entry.pid = primary_meta.1;
+                entry.proc_starttime = primary_meta.2;
+                entry.quic_port = primary_meta.3;
+                entry.quic_addr_count = primary_meta.4;
+                entry.quic_addrs = primary_meta.5;
+                entry.daemon_origin = 0;
+                entry.last_seen_secs = primary_meta.7;
+                entry.node_id = identity_node_id;
+                entry.node_name = name_buf;
+                entry.node_namespace = ns_buf;
+                entry.node_enclave = enclave_buf;
+                entry.overflow_of = 0;
+                entry
+                    .state
+                    .store(if primary_meta.6 == 2 { 2 } else { 1 }, Ordering::Release);
+            }
+            kept.push((name, ns, slot_index));
+            changed = true;
+        }
+        *identities = kept;
+        if changed {
+            shm.header().generation.fetch_add(1, Ordering::Release);
+            futex_wake(&shm.header().generation);
+        }
+        changed
     }
 
     /// Set the human-readable node name and namespace for graph introspection.
@@ -1104,32 +1284,131 @@ impl Session {
         *self.node_name_shared.write().unwrap() = full_name;
         if self.owns_daemon_slot {
             if let Some(ref shm) = self.daemon_shm {
-                use crate::daemon::discovery_shm::{
-                    futex_wake, node_owned_slot_indices, MAX_NODE_NAME_LEN, MAX_NODE_NS_LEN,
-                };
-                let _registration_guard = lock_daemon_registration();
-                let slots = node_owned_slot_indices(shm.node_table(), self.daemon_slot);
-                let mut name_buf = [0u8; MAX_NODE_NAME_LEN];
-                let name_bytes = name.as_bytes();
-                let copy = name_bytes.len().min(MAX_NODE_NAME_LEN - 1);
-                name_buf[..copy].copy_from_slice(&name_bytes[..copy]);
-                let mut ns_buf = [0u8; MAX_NODE_NS_LEN];
-                let ns_bytes = ns.as_bytes();
-                let copy = ns_bytes.len().min(MAX_NODE_NS_LEN - 1);
-                ns_buf[..copy].copy_from_slice(&ns_bytes[..copy]);
-                {
-                    let table = shm.node_table_mut();
-                    for slot in slots {
-                        let entry = &mut table[slot];
-                        entry.node_name = name_buf;
-                        entry.node_namespace = ns_buf;
-                    }
+                let live = self.live_node_names.lock().unwrap().clone();
+                let discovery_matches_live = live.is_empty()
+                    || live
+                        .iter()
+                        .any(|(live_name, live_ns)| live_name == name && live_ns == ns);
+                if discovery_matches_live {
+                    let _registration_guard = lock_daemon_registration();
+                    self.sync_node_identity_slots_locked(shm, name, ns, true);
                 }
-                shm.header().generation.fetch_add(1, Ordering::Release);
-                futex_wake(&shm.header().generation);
             }
         }
         self.signal_graph_eventfds();
+    }
+
+    /// Validate and install the SROS2 keystore policy for this enclave before
+    /// publishing its identity to the graph. Fails closed on missing/malformed
+    /// keystore artifacts or governance that allows unauthenticated access.
+    pub fn set_enclave_checked(&self, enclave: &str) -> Result<(), String> {
+        let enclave = if enclave.is_empty() { "/" } else { enclave };
+        if let Some(keystore) = crate::security_config::Keystore::from_env()? {
+            self.set_enclave_with_keystore(enclave, keystore)?;
+        } else {
+            *self.security_policy.write().unwrap() = None;
+            self.security_active
+                .store(false, std::sync::atomic::Ordering::Release);
+            self.set_enclave(enclave);
+        }
+        Ok(())
+    }
+
+    /// Install an explicit keystore policy (used by tests and embedders).
+    pub fn set_enclave_with_keystore(
+        &self,
+        enclave: &str,
+        keystore: Arc<crate::security_config::Keystore>,
+    ) -> Result<(), String> {
+        let enclave = if enclave.is_empty() { "/" } else { enclave };
+        let policy = keystore.load_enclave(enclave, self.domain_id)?;
+        *self.security_policy.write().unwrap() = Some(Arc::new(policy));
+        self.security_active
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.set_enclave(enclave);
+        Ok(())
+    }
+
+    pub(crate) fn security_policy(&self) -> Option<Arc<crate::security_config::EnclavePolicy>> {
+        if !self.security_active.load(Ordering::Acquire) {
+            return None;
+        }
+        self.security_policy.read().unwrap().clone()
+    }
+
+    pub(crate) fn graph_topic_visible(&self, topic_name: &str) -> bool {
+        self.security_policy()
+            .is_none_or(|policy| policy.is_topic_visible(topic_name))
+    }
+
+    pub(crate) fn graph_service_visible(&self, service_name: &str) -> bool {
+        self.security_policy()
+            .is_none_or(|policy| policy.is_service_visible(service_name))
+    }
+
+    pub(crate) fn audit_permission_denied(&self, direction: AclDirection, target: &str) {
+        let enclave = self.graph_cache.enclave.read().unwrap().clone();
+        let action = match direction {
+            AclDirection::Publish => "publish",
+            AclDirection::Subscribe => "subscribe",
+        };
+        crate::security_config::audit_event(
+            "permission_denied",
+            &format!("enclave '{enclave}' {action} denied for '{target}'"),
+        );
+    }
+
+    /// Enclave/creator metadata for a newly created local ring.
+    pub(crate) fn ring_creator_for(
+        &self,
+        direction: AclDirection,
+    ) -> Option<(String, AclDirection)> {
+        self.security_policy()
+            .map(|policy| (policy.enclave.clone(), direction))
+    }
+
+    /// Enforce enclave permission on both ring creator and attaching endpoint.
+    ///
+    /// With a keystore active, legacy untagged rings and rings created by an
+    /// enclave without permission for the topic are rejected. This is what
+    /// prevents same-user processes in different enclaves from sharing a ring
+    /// by guessing its name.
+    pub(crate) fn validate_ring_security(
+        &self,
+        pubsub: &crate::local::LocalPubSub,
+        label: &str,
+        direction: AclDirection,
+    ) -> Result<(), String> {
+        let Some(policy) = self.security_policy() else {
+            return Ok(());
+        };
+        let creator_enclave = pubsub.creator_enclave();
+        let Some(creator_direction) = pubsub.creator_direction() else {
+            let detail = format!("access denied: untagged shared-memory ring for '{label}'");
+            self.audit_permission_denied(direction, &detail);
+            return Err(detail);
+        };
+        if creator_enclave.is_empty() {
+            let detail = format!("access denied: untagged shared-memory ring for '{label}'");
+            self.audit_permission_denied(direction, &detail);
+            return Err(detail);
+        }
+        if !policy.enclave_allows_label(&creator_enclave, label, creator_direction) {
+            let detail = format!(
+                "access denied: ring creator enclave '{creator_enclave}' is not permitted for '{label}'"
+            );
+            self.audit_permission_denied(direction, &detail);
+            return Err(detail);
+        }
+        if !policy.enclave_allows_label(&policy.enclave, label, direction) {
+            let detail = format!(
+                "access denied: enclave '{}' is not permitted for '{label}'",
+                policy.enclave
+            );
+            self.audit_permission_denied(direction, &detail);
+            return Err(detail);
+        }
+        Ok(())
     }
 
     /// Set the security enclave shared by nodes in this session/context and
@@ -1143,7 +1422,14 @@ impl Session {
                     futex_wake, node_owned_slot_indices, MAX_ENCLAVE_LEN,
                 };
                 let _registration_guard = lock_daemon_registration();
-                let slots = node_owned_slot_indices(shm.node_table(), self.daemon_slot);
+                let mut slots = node_owned_slot_indices(shm.node_table(), self.daemon_slot);
+                slots.extend(
+                    self.node_identity_slots
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|(_, _, slot)| *slot),
+                );
                 let mut buf = [0u8; MAX_ENCLAVE_LEN];
                 let bytes = enclave.as_bytes();
                 let copy = bytes.len().min(MAX_ENCLAVE_LEN - 1);
@@ -1151,7 +1437,9 @@ impl Session {
                 {
                     let table = shm.node_table_mut();
                     for slot in slots {
-                        table[slot].node_enclave = buf;
+                        if let Some(entry) = table.get_mut(slot) {
+                            entry.node_enclave = buf;
+                        }
                     }
                 }
                 shm.header().generation.fetch_add(1, Ordering::Release);
@@ -1199,6 +1487,20 @@ impl Session {
             None => self.set_node_name("", "/"),
         }
     }
+}
+
+/// Derive a non-zero synthetic node id for an additional node identity slot.
+/// It must differ from the session's primary node id so remote graph merging
+/// keys each local ROS node separately.
+fn identity_node_id(session_node_id: u64, seq: u64) -> u64 {
+    let mut z = session_node_id ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    if z == 0 || z == session_node_id {
+        z = session_node_id.wrapping_add(seq.max(1)) | 1;
+    }
+    z
 }
 
 #[cfg(test)]
@@ -1730,5 +2032,69 @@ mod tests {
         );
 
         let _ = ShmDiscovery::destroy(&name);
+    }
+
+    #[test]
+    fn multiple_endpointless_nodes_get_remote_discovery_slots() {
+        let name = format!("/qaxon_multi_node_identity_{}", std::process::id());
+        let _ = ShmDiscovery::destroy(&name);
+        let shm = ShmDiscovery::create(&name, 8, 0).expect("create identity shm");
+        {
+            let table = shm.node_table_mut();
+            let local = &mut table[0];
+            local.state.store(2, Ordering::Release);
+            local.domain_id = 42;
+            local.node_id = 100;
+            local.pid = std::process::id();
+            local.proc_starttime =
+                crate::daemon::discovery_shm::read_proc_starttime(local.pid).unwrap_or(0);
+        }
+        let mut session = Session::new(100, 42);
+        session.set_daemon_shm(shm, 0, false);
+        session.register_node_name("sensor_node", "/robot");
+        session.register_node_name("control_node", "/robot");
+        assert_eq!(session.get_node_names().len(), 2);
+
+        let nodes =
+            crate::daemon::peer_sync::collect_domain_nodes(session.daemon_shm_view().unwrap(), 42);
+        let names: Vec<&str> = nodes.iter().map(|node| node.node_name.as_str()).collect();
+        assert!(names.contains(&"sensor_node"), "nodes={names:?}");
+        assert!(names.contains(&"control_node"), "nodes={names:?}");
+
+        let remote_name = format!("/qaxon_multi_node_remote_{}", std::process::id());
+        let _ = ShmDiscovery::destroy(&remote_name);
+        let remote = ShmDiscovery::create(&remote_name, 8, 0).expect("create remote shm");
+        crate::daemon::peer_sync::merge_remote_nodes(&remote, 999, 42, &nodes);
+        let merged: Vec<String> = remote
+            .node_table()
+            .iter()
+            .filter(|entry| entry.state.load(Ordering::Acquire) == 2)
+            .filter_map(|entry| {
+                let end = entry
+                    .node_name
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(entry.node_name.len());
+                std::str::from_utf8(&entry.node_name[..end])
+                    .ok()
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string)
+            })
+            .collect();
+        assert!(merged.contains(&"sensor_node".to_string()), "{merged:?}");
+        assert!(merged.contains(&"control_node".to_string()), "{merged:?}");
+
+        session.unregister_node_name("control_node", "/robot");
+        let remaining =
+            crate::daemon::peer_sync::collect_domain_nodes(session.daemon_shm_view().unwrap(), 42);
+        let remaining_names: Vec<&str> = remaining
+            .iter()
+            .map(|node| node.node_name.as_str())
+            .collect();
+        assert_eq!(remaining_names, vec!["sensor_node"]);
+
+        drop(session);
+        let _ = ShmDiscovery::destroy(&name);
+        let _ = ShmDiscovery::destroy(&remote_name);
     }
 }

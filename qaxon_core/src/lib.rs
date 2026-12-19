@@ -28,6 +28,8 @@ pub mod resource;
 pub mod scm;
 /// ACL engine, audit logging, and crypto.
 pub mod security;
+/// mTLS credentials, SROS2 keystore parsing, and permission policies.
+pub mod security_config;
 pub mod security_mode;
 /// Message serialization utilities.
 pub mod serialize;

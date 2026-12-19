@@ -26,7 +26,12 @@ use nix::sys::eventfd::{EfdFlags, EventFd};
 use nix::sys::mman::{mmap, munmap, shm_open, shm_unlink, MapFlags, ProtFlags};
 use nix::sys::stat::fstat;
 
-use crate::types::{RingBufferHeader, SlotMeta, SourceQos, RING_LAYOUT_VERSION};
+use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
+use ring::rand::{SecureRandom, SystemRandom};
+
+use crate::types::{
+    AclDirection, RingBufferHeader, SlotMeta, SourceQos, MAX_RING_ENCLAVE_LEN, RING_LAYOUT_VERSION,
+};
 
 const FALLBACK_DIR_ENV: &str = "QAXON_SHM_FALLBACK_DIR";
 const SHM_MAX_SLOT_ENV: &str = "QAXON_SHM_MAX_SLOT_MB";
@@ -411,6 +416,39 @@ fn span_slot_count(total_len: usize, payload_capacity: usize) -> u64 {
 ///
 /// Supports concurrent single-producer / single-consumer access via
 /// atomic write and read indices.
+struct ShmCrypto {
+    key: LessSafeKey,
+    key_id: [u8; 32],
+}
+
+impl ShmCrypto {
+    fn new(material: &crate::security_config::ShmKeyMaterial) -> io::Result<Self> {
+        let algorithm = if crate::security_mode::QuicCipher::from_env()
+            .map(|cipher| cipher.name() == "AES-256-GCM")
+            .unwrap_or(false)
+        {
+            &aead::AES_256_GCM
+        } else {
+            &aead::CHACHA20_POLY1305
+        };
+        let unbound = UnboundKey::new(algorithm, &material.key)
+            .map_err(|_| Error::other("invalid SHM encryption key"))?;
+        Ok(Self {
+            key: LessSafeKey::new(unbound),
+            key_id: material.key_id,
+        })
+    }
+}
+
+fn shm_aad(start: u64, total: usize, key_id: &[u8; 32]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(8 + 8 + 8 + 32);
+    aad.extend_from_slice(b"QAXONSHM");
+    aad.extend_from_slice(&start.to_le_bytes());
+    aad.extend_from_slice(&(total as u64).to_le_bytes());
+    aad.extend_from_slice(key_id);
+    aad
+}
+
 pub struct RingBuffer {
     mapping: *mut libc::c_void,
     mapping_size: usize,
@@ -421,6 +459,7 @@ pub struct RingBuffer {
     slot_count: u32,
     slot_size: u32,
     keep_all: bool,
+    aead: Option<ShmCrypto>,
 }
 
 unsafe impl Send for RingBuffer {}
@@ -442,6 +481,16 @@ impl RingBuffer {
     /// * `slot_count` - Number of slots in the ring
     /// * `slot_size` - Size of each slot in bytes
     pub fn create(name: &str, slot_count: u32, slot_size: u32, keep_all: bool) -> io::Result<Self> {
+        Self::create_with_creator(name, slot_count, slot_size, keep_all, None)
+    }
+
+    pub fn create_with_creator(
+        name: &str,
+        slot_count: u32,
+        slot_size: u32,
+        keep_all: bool,
+        creator: Option<(&str, crate::types::AclDirection)>,
+    ) -> io::Result<Self> {
         if slot_count == 0 {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
@@ -456,11 +505,13 @@ impl RingBuffer {
         if let Some(reason) = prefer_file_backed_ring(slot_size, slot_count) {
             if let Some(path) = fallback_ring_path(name) {
                 note_shm_policy(reason, &path);
-                return Self::open_or_create_file_at(&path, slot_count, slot_size, keep_all);
+                return Self::open_or_create_file_at_with_creator(
+                    &path, slot_count, slot_size, keep_all, creator,
+                );
             }
         }
 
-        match Self::create_shm(name, slot_count, slot_size, keep_all) {
+        match Self::create_shm(name, slot_count, slot_size, keep_all, creator) {
             Err(shm_error) if is_storage_full(&shm_error) => {
                 let Some(path) = fallback_ring_path(name) else {
                     return Err(shm_error);
@@ -470,14 +521,22 @@ impl RingBuffer {
                 // may already have created the fallback file; deleting it here
                 // would split the topic across two inodes.
                 remove_shm_ring(name);
-                Self::open_or_create_file_at(&path, slot_count, slot_size, keep_all)
-                    .map_err(|file_error| fallback_error(shm_error, &path, file_error))
+                Self::open_or_create_file_at_with_creator(
+                    &path, slot_count, slot_size, keep_all, creator,
+                )
+                .map_err(|file_error| fallback_error(shm_error, &path, file_error))
             }
             result => result,
         }
     }
 
-    fn create_shm(name: &str, slot_count: u32, slot_size: u32, keep_all: bool) -> io::Result<Self> {
+    fn create_shm(
+        name: &str,
+        slot_count: u32,
+        slot_size: u32,
+        keep_all: bool,
+        creator: Option<(&str, crate::types::AclDirection)>,
+    ) -> io::Result<Self> {
         let shm_name = format!("/qaxon_{}", name);
         let cname = cstring(&shm_name)?;
         let fd = shm_open(
@@ -492,6 +551,7 @@ impl RingBuffer {
             keep_all,
             available_bytes(Path::new("/dev/shm")),
             "/dev/shm",
+            creator,
         )
     }
 
@@ -500,6 +560,7 @@ impl RingBuffer {
         slot_count: u32,
         slot_size: u32,
         keep_all: bool,
+        creator: Option<(&str, crate::types::AclDirection)>,
     ) -> io::Result<Self> {
         let parent = path.parent().unwrap_or_else(|| Path::new("/tmp"));
         std::fs::create_dir_all(parent)?;
@@ -521,6 +582,7 @@ impl RingBuffer {
             keep_all,
             available_bytes(parent),
             &storage,
+            creator,
         ) {
             Ok(ring) => Ok(ring),
             Err(error) => {
@@ -546,7 +608,12 @@ impl RingBuffer {
         keep_all: bool,
         available: Option<usize>,
         storage: &str,
+        creator: Option<(&str, crate::types::AclDirection)>,
     ) -> io::Result<Self> {
+        let key_material =
+            crate::security_config::load_shm_key(creator.map(|(enclave, _)| enclave))
+                .map_err(Error::other)?;
+        let aead = key_material.as_ref().map(ShmCrypto::new).transpose()?;
         let max_slots = (max_ring_data_bytes() / (slot_size as usize)).clamp(1, MAX_RING_SLOTS);
 
         // Clamp slot_count so the ring buffer fits in the available storage
@@ -623,6 +690,22 @@ impl RingBuffer {
             (*header).read_index = AtomicU64::new(0);
             (*header).consumer_index = AtomicU64::new(0);
             (*header).epoch = AtomicU64::new(0);
+            (*header).creator_enclave = [0u8; MAX_RING_ENCLAVE_LEN];
+            (*header).creator_direction = 0;
+            (*header).encryption_key_id = [0u8; 32];
+            if let Some((enclave, direction)) = creator {
+                let bytes = enclave.as_bytes();
+                let copy = bytes.len().min(MAX_RING_ENCLAVE_LEN.saturating_sub(1));
+                let header_enclave = &mut (*header).creator_enclave;
+                header_enclave[..copy].copy_from_slice(&bytes[..copy]);
+                (*header).creator_direction = match direction {
+                    crate::types::AclDirection::Publish => 1,
+                    crate::types::AclDirection::Subscribe => 2,
+                };
+            }
+            if let Some(aead) = aead.as_ref() {
+                (*header).encryption_key_id = aead.key_id;
+            }
         }
 
         Ok(Self {
@@ -635,6 +718,7 @@ impl RingBuffer {
             slot_count,
             slot_size,
             keep_all,
+            aead,
         })
     }
 
@@ -681,9 +765,21 @@ impl RingBuffer {
         slot_size: u32,
         keep_all: bool,
     ) -> io::Result<Self> {
+        Self::create_or_open_with_creator(name, slot_count, slot_size, keep_all, None)
+    }
+
+    pub fn create_or_open_with_creator(
+        name: &str,
+        slot_count: u32,
+        slot_size: u32,
+        keep_all: bool,
+        creator: Option<(&str, crate::types::AclDirection)>,
+    ) -> io::Result<Self> {
         if let Some(path) = fallback_ring_path(name) {
             if path.exists() {
-                return Self::open_or_create_file_at(&path, slot_count, slot_size, keep_all);
+                return Self::open_or_create_file_at_with_creator(
+                    &path, slot_count, slot_size, keep_all, creator,
+                );
             }
         }
 
@@ -711,11 +807,13 @@ impl RingBuffer {
                     }
                 }
                 note_shm_policy(reason, &path);
-                return Self::open_or_create_file_at(&path, slot_count, slot_size, keep_all);
+                return Self::open_or_create_file_at_with_creator(
+                    &path, slot_count, slot_size, keep_all, creator,
+                );
             }
         }
 
-        match Self::create_or_open_shm(name, slot_count, slot_size, keep_all) {
+        match Self::create_or_open_shm(name, slot_count, slot_size, keep_all, creator) {
             Err(shm_error) if is_storage_full(&shm_error) => {
                 // If the segment still exists, a live endpoint owns it and
                 // the failure came from attaching to it. Switching this
@@ -732,8 +830,10 @@ impl RingBuffer {
                 // may already have created the fallback file; deleting it here
                 // would split the topic across two inodes.
                 remove_shm_ring(name);
-                Self::open_or_create_file_at(&path, slot_count, slot_size, keep_all)
-                    .map_err(|file_error| fallback_error(shm_error, &path, file_error))
+                Self::open_or_create_file_at_with_creator(
+                    &path, slot_count, slot_size, keep_all, creator,
+                )
+                .map_err(|file_error| fallback_error(shm_error, &path, file_error))
             }
             result => result,
         }
@@ -744,6 +844,7 @@ impl RingBuffer {
         slot_count: u32,
         slot_size: u32,
         keep_all: bool,
+        creator: Option<(&str, crate::types::AclDirection)>,
     ) -> io::Result<Self> {
         let shm_name = format!("/qaxon_{}", name);
         let cname = cstring(&shm_name)?;
@@ -755,7 +856,7 @@ impl RingBuffer {
             nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
         ) {
             Ok(fd) => match Self::create_with_fd(
-                fd, slot_count, slot_size, keep_all, available, "/dev/shm",
+                fd, slot_count, slot_size, keep_all, available, "/dev/shm", creator,
             ) {
                 Ok(rb) => Ok(rb),
                 Err(e) => {
@@ -774,17 +875,28 @@ impl RingBuffer {
                 // active publisher. Replacing that live segment isolates the
                 // endpoints into different SHM rings.
                 let _ = shm_unlink(cname.as_c_str());
-                Self::open_or_create_shm(name, slot_count, slot_size, keep_all)
+                Self::open_or_create_shm(name, slot_count, slot_size, keep_all, creator)
             }
             Err(err) => Err(io::Error::from(err)),
         }
     }
 
+    #[cfg(test)]
     fn open_or_create_file_at(
         path: &Path,
         slot_count: u32,
         slot_size: u32,
         keep_all: bool,
+    ) -> io::Result<Self> {
+        Self::open_or_create_file_at_with_creator(path, slot_count, slot_size, keep_all, None)
+    }
+
+    fn open_or_create_file_at_with_creator(
+        path: &Path,
+        slot_count: u32,
+        slot_size: u32,
+        keep_all: bool,
+        creator: Option<(&str, crate::types::AclDirection)>,
     ) -> io::Result<Self> {
         let mut corrupt_retries = 0usize;
         for _ in 0..SHM_CREATE_RACE_RETRIES {
@@ -796,7 +908,7 @@ impl RingBuffer {
                     let _ = std::fs::remove_file(path);
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => {
-                    match Self::create_file_at(path, slot_count, slot_size, keep_all) {
+                    match Self::create_file_at(path, slot_count, slot_size, keep_all, creator) {
                         Ok(rb) => return Ok(rb),
                         Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                             std::thread::sleep(SHM_CREATE_RACE_SLEEP);
@@ -815,6 +927,7 @@ impl RingBuffer {
                     }
                     std::thread::sleep(SHM_CREATE_RACE_SLEEP);
                 }
+                Err(e) if e.kind() == ErrorKind::PermissionDenied => return Err(e),
                 Err(e) => {
                     let _ = std::fs::remove_file(path);
                     return Err(e);
@@ -868,6 +981,7 @@ impl RingBuffer {
         slot_count: u32,
         slot_size: u32,
         keep_all: bool,
+        creator: Option<(&str, crate::types::AclDirection)>,
     ) -> io::Result<Self> {
         let shm_name = format!("/qaxon_{}", name);
         let cname = cstring(&shm_name)?;
@@ -899,6 +1013,9 @@ impl RingBuffer {
                         // attached, and unlinking it would split the topic.
                         return Err(e);
                     }
+                    Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                        return Err(e);
+                    }
                     Err(e) => {
                         let _ = shm_unlink(cname.as_c_str());
                         return Err(e);
@@ -918,6 +1035,7 @@ impl RingBuffer {
                                 keep_all,
                                 available_bytes(Path::new("/dev/shm")),
                                 "/dev/shm",
+                                creator,
                             ) {
                                 Ok(rb) => Ok(rb),
                                 Err(e) => {
@@ -1005,6 +1123,12 @@ impl RingBuffer {
         let ssz = unsafe { (*probe_header).slot_size };
         let version = unsafe { (*probe_header).layout_version };
         let data_offset = unsafe { (*probe_header).data_offset as usize };
+        let stored_key_id = unsafe { (*probe_header).encryption_key_id };
+        let creator_enclave = {
+            let bytes = unsafe { &(*probe_header).creator_enclave };
+            let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+            String::from_utf8_lossy(&bytes[..end]).into_owned()
+        };
         unsafe {
             munmap(probe_ptr, probe_len.into())?;
         }
@@ -1014,6 +1138,36 @@ impl RingBuffer {
                 ErrorKind::InvalidData,
                 "stale segment has an incompatible ring layout",
             ));
+        }
+        let key_material = crate::security_config::load_shm_key(if creator_enclave.is_empty() {
+            None
+        } else {
+            Some(creator_enclave.as_str())
+        })
+        .map_err(Error::other)?;
+        let aead = key_material.as_ref().map(ShmCrypto::new).transpose()?;
+        let stored_encrypted = stored_key_id != [0u8; 32];
+        match (&aead, stored_encrypted) {
+            (Some(aead), true) if aead.key_id == stored_key_id => {}
+            (Some(_), true) => {
+                return Err(Error::new(
+                    ErrorKind::PermissionDenied,
+                    "SHM ring encryption key mismatch",
+                ));
+            }
+            (Some(_), false) => {
+                return Err(Error::new(
+                    ErrorKind::PermissionDenied,
+                    "unencrypted SHM ring rejected while SHM encryption is enabled",
+                ));
+            }
+            (None, true) => {
+                return Err(Error::new(
+                    ErrorKind::PermissionDenied,
+                    "encrypted SHM ring rejected while SHM encryption is disabled",
+                ));
+            }
+            (None, false) => {}
         }
         let layout = ring_layout(cap, ssz)?;
         if data_offset != layout.data_offset || layout.file_size > shm_len {
@@ -1059,6 +1213,7 @@ impl RingBuffer {
             slot_count: cap,
             slot_size: ssz,
             keep_all,
+            aead,
         })
     }
 
@@ -1155,6 +1310,26 @@ impl RingBuffer {
         meta.seq.store(message_seq, Ordering::Release);
     }
 
+    fn store_slot_crypto(&self, seq: u64, nonce: [u8; 12], tag: [u8; 16]) {
+        let meta = self.meta_at(seq);
+        meta.nonce_lo.store(
+            u64::from_le_bytes(nonce[..8].try_into().unwrap()),
+            Ordering::Release,
+        );
+        meta.nonce_hi.store(
+            u32::from_le_bytes(nonce[8..].try_into().unwrap()),
+            Ordering::Release,
+        );
+        meta.tag_lo.store(
+            u64::from_le_bytes(tag[..8].try_into().unwrap()),
+            Ordering::Release,
+        );
+        meta.tag_hi.store(
+            u64::from_le_bytes(tag[8..].try_into().unwrap()),
+            Ordering::Release,
+        );
+    }
+
     fn clear_slot_meta(&self, seq: u64, ts: i64) {
         let meta = self.meta_at(seq);
         meta.seq.store(u64::MAX, Ordering::Release);
@@ -1163,6 +1338,71 @@ impl RingBuffer {
         meta.source_tag.store(0, Ordering::Release);
         meta.source_gid_lo.store(0, Ordering::Release);
         meta.source_gid_hi.store(0, Ordering::Release);
+        meta.nonce_lo.store(0, Ordering::Release);
+        meta.nonce_hi.store(0, Ordering::Release);
+        meta.tag_lo.store(0, Ordering::Release);
+        meta.tag_hi.store(0, Ordering::Release);
+    }
+
+    /// Encrypt the contiguous payload span in place and store its nonce/tag in
+    /// the first slot metadata. Must run before the first slot's sequence is
+    /// released (continuation fragments are not readable until then).
+    fn seal_span(&self, first: u64, total: usize) -> Result<(), &'static str> {
+        let Some(aead) = self.aead.as_ref() else {
+            return Ok(());
+        };
+        let mut nonce = [0u8; 12];
+        SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| "SHM encryption nonce generation failed")?;
+        let aad = shm_aad(first, total, &aead.key_id);
+        let ptr = self.slot_base(first);
+        let slice = unsafe { std::slice::from_raw_parts_mut(ptr, total) };
+        let tag = aead
+            .key
+            .seal_in_place_separate_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(aad.as_slice()),
+                slice,
+            )
+            .map_err(|_| "SHM encryption failed")?;
+        let mut tag_bytes = [0u8; 16];
+        tag_bytes.copy_from_slice(tag.as_ref());
+        self.store_slot_crypto(first, nonce, tag_bytes);
+        Ok(())
+    }
+
+    fn decrypt_payload(
+        &self,
+        start: u64,
+        total: usize,
+        data: &mut [u8],
+    ) -> Result<(), &'static str> {
+        let Some(aead) = self.aead.as_ref() else {
+            return Ok(());
+        };
+        let meta = self.meta_at(start);
+        let mut nonce = [0u8; 12];
+        nonce[..8].copy_from_slice(&meta.nonce_lo.load(Ordering::Acquire).to_le_bytes());
+        nonce[8..].copy_from_slice(&meta.nonce_hi.load(Ordering::Acquire).to_le_bytes());
+        let mut tag_bytes = [0u8; 16];
+        tag_bytes[..8].copy_from_slice(&meta.tag_lo.load(Ordering::Acquire).to_le_bytes());
+        tag_bytes[8..].copy_from_slice(&meta.tag_hi.load(Ordering::Acquire).to_le_bytes());
+        let aad = shm_aad(start, total, &aead.key_id);
+        aead.key
+            .open_in_place_separate_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(aad.as_slice()),
+                aead::Tag::from(tag_bytes),
+                data,
+                0..,
+            )
+            .map_err(|_| "slot authentication failed")?;
+        Ok(())
+    }
+
+    fn is_encrypted(&self) -> bool {
+        self.aead.is_some()
     }
 
     /// Offered QoS of the publisher that wrote the message starting at
@@ -1330,7 +1570,7 @@ impl RingBuffer {
                 );
             }
         }
-        self.finish_span(write_idx, total, source_qos, source_gid);
+        self.finish_span(write_idx, total, source_qos, source_gid)?;
         Ok(write_idx)
     }
 
@@ -1340,12 +1580,12 @@ impl RingBuffer {
         data: &[u8],
         source_qos: Option<SourceQos>,
         source_gid: Option<[u8; 16]>,
-    ) {
+    ) -> Result<(), &'static str> {
         self.prepare_span(first, data.len());
         unsafe {
             std::ptr::copy_nonoverlapping(data.as_ptr(), self.slot_base(first), data.len());
         }
-        self.finish_span(first, data.len(), source_qos, source_gid);
+        self.finish_span(first, data.len(), source_qos, source_gid)
     }
 
     /// Invalidate a reserved span so a reader cannot observe a previous
@@ -1395,7 +1635,8 @@ impl RingBuffer {
         total: usize,
         source_qos: Option<SourceQos>,
         source_gid: Option<[u8; 16]>,
-    ) {
+    ) -> Result<(), &'static str> {
+        self.seal_span(first, total)?;
         let capacity = self.payload_capacity();
         let slots = span_slot_count(total, capacity);
         for i in (1..slots).rev() {
@@ -1404,6 +1645,7 @@ impl RingBuffer {
             self.finish_fragment(first + i, first, len, source_qos, source_gid);
         }
         self.finish_fragment(first, first, total, source_qos, source_gid);
+        Ok(())
     }
 
     fn finish_fragment(
@@ -1496,7 +1738,7 @@ impl RingBuffer {
             return Err("message exceeds ring capacity");
         }
         let write_idx = self.reserve_span(slots)?;
-        self.publish_span(write_idx, data, source_qos, source_gid);
+        self.publish_span(write_idx, data, source_qos, source_gid)?;
         Ok(write_idx)
     }
 
@@ -1670,6 +1912,7 @@ impl RingBuffer {
         unsafe {
             std::ptr::copy_nonoverlapping(self.slot_base(start), out.as_mut_ptr(), total);
         }
+        self.decrypt_payload(start, total, &mut out[..total])?;
         if !self.span_is_current(start, total) {
             return Err("slot overwritten");
         }
@@ -1709,6 +1952,22 @@ impl RingBuffer {
     /// Return a raw pointer to the ring buffer header.
     pub fn header_ptr(&self) -> *mut RingBufferHeader {
         self.header
+    }
+
+    /// Enclave path of the endpoint that created this ring (empty/legacy = "/").
+    pub fn creator_enclave(&self) -> String {
+        let bytes = unsafe { &(*self.header).creator_enclave };
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        String::from_utf8_lossy(&bytes[..end]).into_owned()
+    }
+
+    /// Direction of the endpoint that created this ring.
+    pub fn creator_direction(&self) -> Option<AclDirection> {
+        match unsafe { (*self.header).creator_direction } {
+            1 => Some(AclDirection::Publish),
+            2 => Some(AclDirection::Subscribe),
+            _ => None,
+        }
     }
 
     /// Return a raw pointer to the data region.
@@ -1837,6 +2096,7 @@ pub struct LocalPubSub {
     /// Per-sequence-number publisher GID for deadline per-publisher tracking.
     pub publisher_gids: Mutex<HashMap<u64, [u8; 16]>>,
     loaned_sequences: Mutex<HashMap<usize, u64>>,
+    loaned_decrypted: Mutex<HashMap<usize, Vec<u8>>>,
     /// Unique identity for this reader in the ring's per-reader cursor table.
     reader_id: u64,
     /// Index into `RingBufferHeader::readers`, or `NO_READER_SLOT`.
@@ -1897,7 +2157,17 @@ impl LocalPubSub {
     /// * `slot_size` - Size of each slot in bytes
     /// * `keep_all` - If true, buffer will not overwrite oldest data when full
     pub fn new(name: &str, slots: u32, slot_size: u32, keep_all: bool) -> io::Result<Self> {
-        let ring_buf = RingBuffer::create(name, slots, slot_size, keep_all)?;
+        Self::new_with_creator(name, slots, slot_size, keep_all, None)
+    }
+
+    pub fn new_with_creator(
+        name: &str,
+        slots: u32,
+        slot_size: u32,
+        keep_all: bool,
+        creator: Option<(&str, AclDirection)>,
+    ) -> io::Result<Self> {
+        let ring_buf = RingBuffer::create_with_creator(name, slots, slot_size, keep_all, creator)?;
         let efd =
             EventFd::from_value_and_flags(0, EfdFlags::EFD_SEMAPHORE | EfdFlags::EFD_NONBLOCK)?;
         let (cross_process_eventfd, hub_claim) = hub_cross_process_eventfd(name, efd.as_raw_fd());
@@ -1909,6 +2179,7 @@ impl LocalPubSub {
             timestamps: Mutex::new(HashMap::new()),
             publisher_gids: Mutex::new(HashMap::new()),
             loaned_sequences: Mutex::new(HashMap::new()),
+            loaned_decrypted: Mutex::new(HashMap::new()),
             reader_id: next_reader_id(),
             reader_slot: std::sync::atomic::AtomicUsize::new(NO_READER_SLOT),
             reader_tokens: Mutex::new(HashMap::new()),
@@ -1928,6 +2199,16 @@ impl LocalPubSub {
         slot_size: u32,
         keep_all: bool,
     ) -> io::Result<Self> {
+        Self::create_or_attach_with_creator(name, slots, slot_size, keep_all, None)
+    }
+
+    pub fn create_or_attach_with_creator(
+        name: &str,
+        slots: u32,
+        slot_size: u32,
+        keep_all: bool,
+        creator: Option<(&str, AclDirection)>,
+    ) -> io::Result<Self> {
         match Self::open_existing(name, keep_all) {
             Ok(pubsub) => Ok(pubsub),
             Err(error)
@@ -1936,7 +2217,7 @@ impl LocalPubSub {
                     ErrorKind::NotFound | ErrorKind::InvalidData | ErrorKind::UnexpectedEof
                 ) =>
             {
-                Self::create_or_open(name, slots, slot_size, keep_all)
+                Self::create_or_open_with_creator(name, slots, slot_size, keep_all, creator)
             }
             Err(error) => Err(error),
         }
@@ -1955,7 +2236,18 @@ impl LocalPubSub {
         slot_size: u32,
         keep_all: bool,
     ) -> io::Result<Self> {
-        let ring_buf = RingBuffer::create_or_open(name, slots, slot_size, keep_all)?;
+        Self::create_or_open_with_creator(name, slots, slot_size, keep_all, None)
+    }
+
+    pub fn create_or_open_with_creator(
+        name: &str,
+        slots: u32,
+        slot_size: u32,
+        keep_all: bool,
+        creator: Option<(&str, AclDirection)>,
+    ) -> io::Result<Self> {
+        let ring_buf =
+            RingBuffer::create_or_open_with_creator(name, slots, slot_size, keep_all, creator)?;
         let efd =
             EventFd::from_value_and_flags(0, EfdFlags::EFD_SEMAPHORE | EfdFlags::EFD_NONBLOCK)?;
         let (cross_process_eventfd, hub_claim) = hub_cross_process_eventfd(name, efd.as_raw_fd());
@@ -1967,6 +2259,7 @@ impl LocalPubSub {
             timestamps: Mutex::new(HashMap::new()),
             publisher_gids: Mutex::new(HashMap::new()),
             loaned_sequences: Mutex::new(HashMap::new()),
+            loaned_decrypted: Mutex::new(HashMap::new()),
             reader_id: next_reader_id(),
             reader_slot: std::sync::atomic::AtomicUsize::new(NO_READER_SLOT),
             reader_tokens: Mutex::new(HashMap::new()),
@@ -1992,10 +2285,26 @@ impl LocalPubSub {
             timestamps: Mutex::new(HashMap::new()),
             publisher_gids: Mutex::new(HashMap::new()),
             loaned_sequences: Mutex::new(HashMap::new()),
+            loaned_decrypted: Mutex::new(HashMap::new()),
             reader_id: next_reader_id(),
             reader_slot: std::sync::atomic::AtomicUsize::new(NO_READER_SLOT),
             reader_tokens: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Enclave path of the endpoint that created this ring.
+    pub fn creator_enclave(&self) -> String {
+        self.ring_buf.creator_enclave()
+    }
+
+    /// Direction of the endpoint that created this ring.
+    pub fn creator_direction(&self) -> Option<AclDirection> {
+        self.ring_buf.creator_direction()
+    }
+
+    /// Whether payloads in this ring are sealed with the local SHM AEAD.
+    pub fn is_encrypted(&self) -> bool {
+        self.ring_buf.is_encrypted()
     }
 
     /// Reserve a span of ring slots for an in-place fill.
@@ -2401,6 +2710,9 @@ impl LocalPubSub {
         &self,
         sequence_number: u64,
     ) -> Result<(u64, usize, *const u8), &'static str> {
+        if self.ring_buf.is_encrypted() {
+            return Err("slot is encrypted");
+        }
         let start = match self.ring_buf.resolve_start(sequence_number) {
             Some(start) => start,
             None => {
@@ -2472,6 +2784,23 @@ impl LocalPubSub {
         if !self.ring_buf.span_is_current(start, total) {
             return Err("slot overwritten");
         }
+        if self.ring_buf.is_encrypted() {
+            let mut plain = vec![0u8; total];
+            let copy_len = total.min(out.len());
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    self.ring_buf.slot_base(start),
+                    plain.as_mut_ptr(),
+                    total,
+                );
+            }
+            self.ring_buf.decrypt_payload(start, total, &mut plain)?;
+            if !self.ring_buf.span_is_current(start, total) {
+                return Err("slot overwritten");
+            }
+            out[..copy_len].copy_from_slice(&plain[..copy_len]);
+            return Ok((start, total));
+        }
         unsafe {
             std::ptr::copy_nonoverlapping(
                 self.ring_buf.slot_base(start),
@@ -2526,21 +2855,42 @@ impl LocalPubSub {
         if !self.ring_buf.span_is_current(start, total) {
             return Err("slot overwritten");
         }
-        unsafe {
-            let src = self.ring_buf.slot_base(start);
-            if header_len > 0 {
-                std::ptr::copy_nonoverlapping(src, header.as_mut_ptr(), header_len);
-            }
-            if payload_len > 0 {
+        if self.ring_buf.is_encrypted() {
+            let mut plain = vec![0u8; total];
+            unsafe {
                 std::ptr::copy_nonoverlapping(
-                    src.add(header_len),
-                    payload.as_mut_ptr(),
-                    payload_len,
+                    self.ring_buf.slot_base(start),
+                    plain.as_mut_ptr(),
+                    total,
                 );
             }
-        }
-        if !self.ring_buf.span_is_current(start, total) {
-            return Err("slot overwritten");
+            self.ring_buf.decrypt_payload(start, total, &mut plain)?;
+            if !self.ring_buf.span_is_current(start, total) {
+                return Err("slot overwritten");
+            }
+            if header_len > 0 {
+                header[..header_len].copy_from_slice(&plain[..header_len]);
+            }
+            if payload_len > 0 {
+                payload[..payload_len].copy_from_slice(&plain[header_len..total]);
+            }
+        } else {
+            unsafe {
+                let src = self.ring_buf.slot_base(start);
+                if header_len > 0 {
+                    std::ptr::copy_nonoverlapping(src, header.as_mut_ptr(), header_len);
+                }
+                if payload_len > 0 {
+                    std::ptr::copy_nonoverlapping(
+                        src.add(header_len),
+                        payload.as_mut_ptr(),
+                        payload_len,
+                    );
+                }
+            }
+            if !self.ring_buf.span_is_current(start, total) {
+                return Err("slot overwritten");
+            }
         }
         let slots = span_slot_count(total, capacity);
         let advance = start + slots;
@@ -2763,6 +3113,10 @@ impl LocalPubSub {
             self.release_borrowed_slot(ptr);
             return false;
         }
+        if self.ring_buf.seal_span(sequence, size).is_err() {
+            self.release_borrowed_slot(ptr);
+            return false;
+        }
         // write_index was already incremented by borrow_buffer()'s fetch_add.
         // Publish the sequence last so readers never accept a partially written slot.
         self.ring_buf
@@ -2807,8 +3161,25 @@ impl LocalPubSub {
         if len == 0 {
             return None;
         }
-        let data_ptr = self.ring_buf.slot_base(sequence_number);
         let slots = span_slot_count(len, self.ring_buf.payload_capacity());
+        if self.ring_buf.is_encrypted() {
+            let mut plain = vec![0u8; len];
+            self.ring_buf
+                .read_message(sequence_number, &mut plain)
+                .ok()?;
+            unsafe {
+                (*self.ring_buf.header)
+                    .read_index
+                    .fetch_max(sequence_number + slots, Ordering::Release);
+            }
+            let ptr = plain.as_ptr();
+            self.loaned_decrypted
+                .lock()
+                .unwrap()
+                .insert(ptr as usize, plain);
+            return Some((ptr, len));
+        }
+        let data_ptr = self.ring_buf.slot_base(sequence_number);
         // Advance the read index monotonically: fetch_max is a no-op when a
         // concurrent reader already consumed a later slot, so the watermark
         // never moves backwards.
@@ -2864,6 +3235,15 @@ impl LocalPubSub {
     /// * `ptr` - Pointer to the loaned buffer
     /// * `size` - Size of the buffer
     pub fn return_loaned(&self, ptr: *const u8, _size: usize) {
+        if self
+            .loaned_decrypted
+            .lock()
+            .unwrap()
+            .remove(&(ptr as usize))
+            .is_some()
+        {
+            return;
+        }
         let removed = self
             .loaned_sequences
             .lock()
@@ -2934,7 +3314,8 @@ impl RingWrite {
         }
         self.pubsub
             .ring_buf
-            .finish_span(self.first, self.total, self.source_qos, self.source_gid);
+            .finish_span(self.first, self.total, self.source_qos, self.source_gid)
+            .ok()?;
         if shared {
             self.pubsub.signal_shared();
         } else {
@@ -4003,5 +4384,144 @@ mod tests {
             shm_limits_for(Some(4 * 1024 * 1024 * 1024)),
             (usize::MAX, usize::MAX)
         );
+    }
+
+    #[test]
+    fn test_shm_payload_encryption_roundtrip_and_tamper_detection() {
+        let name = format!("qaxon_enc_roundtrip_{}", std::process::id());
+        cleanup_shm(&name);
+        let pubsub = LocalPubSub::new(&name, 8, 64, false).unwrap();
+        assert!(
+            pubsub.is_encrypted(),
+            "SHM encryption is enabled by default"
+        );
+        let payload: Vec<u8> = (0..200u16).map(|i| ((i * 37 + 11) % 251) as u8).collect();
+        let seq = pubsub.publish(&payload).unwrap();
+        assert_eq!(seq, 0);
+        let total = pubsub.message_size(seq).unwrap();
+        assert_eq!(total, payload.len());
+        let raw =
+            unsafe { std::slice::from_raw_parts(pubsub.ring_buf.slot_base(seq), payload.len()) };
+        assert!(
+            !raw.windows(16).any(|window| window == &payload[..16]),
+            "plaintext must not be stored in the shared ring"
+        );
+        assert_eq!(
+            pubsub.receive_view_resolved(seq).unwrap_err(),
+            "slot is encrypted",
+            "direct zero-copy views must reject encrypted slots"
+        );
+
+        let mut out = vec![0u8; payload.len()];
+        let (_, n) = pubsub.receive_peek_resolved(seq, &mut out).unwrap();
+        assert_eq!(n, payload.len());
+        assert_eq!(out, payload);
+
+        let mut header = [0u8; 4];
+        let mut rest = vec![0u8; payload.len() - 4];
+        let (_, _, payload_len) = pubsub
+            .read_payload_resolved(seq, 4, &mut header, &mut rest)
+            .unwrap();
+        assert_eq!(&header, &payload[..4]);
+        assert_eq!(payload_len, payload.len() - 4);
+        assert_eq!(&rest[..payload_len], &payload[4..]);
+
+        // Flip one ciphertext byte in the mapped payload; AEAD must reject it.
+        unsafe {
+            let base = pubsub.ring_buf.slot_base(seq);
+            *base ^= 0x80;
+        }
+        let mut tampered = vec![0u8; payload.len()];
+        assert_eq!(
+            pubsub
+                .receive_peek_resolved(seq, &mut tampered)
+                .unwrap_err(),
+            "slot authentication failed"
+        );
+        cleanup_shm(&name);
+    }
+
+    #[test]
+    fn test_shm_encryption_loans_borrow_and_fresh_rings() {
+        let name = format!("qaxon_enc_loans_{}", std::process::id());
+        cleanup_shm(&name);
+        let pubsub = LocalPubSub::new(&name, 8, 64, false).unwrap();
+        let payload = b"encrypted-loan-payload";
+        let seq = pubsub.publish(payload).unwrap();
+        let (ptr, size) = pubsub.take_loaned(seq).expect("take loan");
+        assert_eq!(size, payload.len());
+        let decoded = unsafe { std::slice::from_raw_parts(ptr, size) };
+        assert_eq!(decoded, payload);
+        pubsub.return_loaned(ptr, size);
+
+        // borrow_buffer / commit_buffer seals in place.
+        let next_seq = pubsub.next_seq_for_read(seq, payload.len());
+        let (write_ptr, cap) = pubsub.borrow_buffer(32).expect("borrow buffer");
+        assert!(cap >= 32);
+        let borrow_data = b"borrowed-secret-data";
+        assert!(borrow_data.len() <= cap);
+        unsafe {
+            std::ptr::copy_nonoverlapping(borrow_data.as_ptr(), write_ptr, borrow_data.len());
+        }
+        assert!(pubsub.commit_buffer(write_ptr, borrow_data.len(), 0));
+        let mut out = vec![0u8; borrow_data.len()];
+        let n = pubsub.receive(next_seq, &mut out).unwrap();
+        assert_eq!(&out[..n], borrow_data);
+        let raw = unsafe {
+            std::slice::from_raw_parts(pubsub.ring_buf.slot_base(next_seq), borrow_data.len())
+        };
+        assert!(
+            raw != borrow_data,
+            "committed loan payload must be encrypted"
+        );
+
+        // A ring with a mismatched key id is rejected without being unlinked.
+        let mismatch = format!("qaxon_enc_mismatch_{}", std::process::id());
+        cleanup_shm(&mismatch);
+        let ring = LocalPubSub::new(&mismatch, 4, 64, false).unwrap();
+        ring.publish(b"x").unwrap();
+        unsafe {
+            std::ptr::write_bytes(
+                (*ring.ring_buf.header).encryption_key_id.as_mut_ptr(),
+                0x5a,
+                32,
+            );
+        }
+        drop(ring);
+        let err = match LocalPubSub::open_existing(&mismatch, false) {
+            Ok(_) => panic!("mismatched key ring must be rejected"),
+            Err(error) => error,
+        };
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        assert!(
+            test_ring_storage_exists(&mismatch),
+            "an encryption mismatch must not unlink a live ring"
+        );
+        cleanup_shm(&mismatch);
+
+        // A legacy untagged (unencrypted) ring is rejected while encryption is on.
+        let legacy = format!("qaxon_enc_legacy_{}", std::process::id());
+        cleanup_shm(&legacy);
+        let ring = LocalPubSub::new(&legacy, 4, 64, false).unwrap();
+        unsafe {
+            std::ptr::write_bytes(
+                (*ring.ring_buf.header).encryption_key_id.as_mut_ptr(),
+                0,
+                32,
+            );
+        }
+        drop(ring);
+        let err = match LocalPubSub::open_existing(&legacy, false) {
+            Ok(_) => panic!("unencrypted legacy ring must be rejected"),
+            Err(error) => error,
+        };
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        assert!(test_ring_storage_exists(&legacy));
+        cleanup_shm(&legacy);
+        cleanup_shm(&name);
+    }
+
+    fn test_ring_storage_exists(name: &str) -> bool {
+        shm_ring_exists(name) || fallback_ring_path(name).is_some_and(|path| path.exists())
     }
 }

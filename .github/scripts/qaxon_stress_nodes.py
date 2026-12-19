@@ -8,7 +8,7 @@ import time
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
-from std_msgs.msg import Int32, String
+from std_msgs.msg import Int32, Int32MultiArray, String
 
 
 def qos_from_args(args):
@@ -154,7 +154,19 @@ def cmd_sub_int(args):
 
     subscription = node.create_subscription(Int32, args.topic, callback, 10)
     if args.filter:
-        subscription.set_content_filter(args.filter, [])
+        try:
+            subscription.set_content_filter(args.filter, args.filter_param or [])
+        except Exception as exc:
+            if args.expect_reject:
+                print(f"FILTER_REJECTED {exc}", flush=True)
+                return 0
+            raise
+        if args.expect_reject:
+            print("FILTER_ACCEPTED_UNEXPECTEDLY", flush=True)
+            return 1
+    elif args.expect_reject:
+        print("FILTER_REJECTED no filter provided", flush=True)
+        return 0
     try:
         deadline = time.monotonic() + args.timeout
         while not done["flag"] and time.monotonic() < deadline:
@@ -169,6 +181,333 @@ def cmd_sub_int(args):
         if rclpy.ok():
             rclpy.shutdown()
     return 0
+
+
+def cmd_pub_array(args):
+    rclpy.init()
+    node = Node("qaxon_stress_array_pub")
+    publisher = node.create_publisher(Int32MultiArray, args.topic, 10)
+    try:
+        deadline = time.monotonic() + args.timeout
+        while publisher.get_subscription_count() < args.wait_subscribers:
+            if time.monotonic() >= deadline:
+                print("ARRAY_PUB_NO_SUBSCRIBER", flush=True)
+                return 2
+            rclpy.spin_once(node, timeout_sec=0.05)
+        for value in range(args.count):
+            msg = Int32MultiArray()
+            msg.data = [value, 1000 + value]
+            publisher.publish(msg)
+            rclpy.spin_once(node, timeout_sec=1.0 / args.rate)
+            print(f"ARRAY_PUB {value}", flush=True)
+        spin_for(node, 0.3)
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+    return 0
+
+
+def cmd_sub_array(args):
+    rclpy.init()
+    node = Node("qaxon_stress_array_sub")
+    values = []
+    done = {"flag": False}
+
+    def callback(msg):
+        values.append(list(msg.data))
+        if len(values) >= args.count:
+            done["flag"] = True
+
+    subscription = node.create_subscription(Int32MultiArray, args.topic, callback, 10)
+    if args.filter:
+        try:
+            subscription.set_content_filter(args.filter, args.filter_param or [])
+        except Exception as exc:
+            if args.expect_reject:
+                print(f"FILTER_REJECTED {exc}", flush=True)
+                return 0
+            raise
+        if args.expect_reject:
+            print("FILTER_ACCEPTED_UNEXPECTEDLY", flush=True)
+            return 1
+    try:
+        deadline = time.monotonic() + args.timeout
+        while not done["flag"] and time.monotonic() < deadline:
+            rclpy.spin_once(node, timeout_sec=0.05)
+        print(f"FILTER_ARRAYS {values}", flush=True)
+        if args.require_count and len(values) < args.count:
+            return 1
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+    return 0
+
+
+def cmd_pub_pose(args):
+    from geometry_msgs.msg import PoseStamped
+
+    rclpy.init()
+    node = Node("qaxon_stress_pose_pub")
+    publisher = node.create_publisher(PoseStamped, args.topic, 10)
+    try:
+        deadline = time.monotonic() + args.timeout
+        while publisher.get_subscription_count() < args.wait_subscribers:
+            if time.monotonic() >= deadline:
+                print("POSE_PUB_NO_SUBSCRIBER", flush=True)
+                return 2
+            rclpy.spin_once(node, timeout_sec=0.05)
+        for value in range(args.count):
+            msg = PoseStamped()
+            msg.header.frame_id = args.frame_id
+            msg.pose.position.x = float(value)
+            publisher.publish(msg)
+            rclpy.spin_once(node, timeout_sec=1.0 / args.rate)
+            print(f"POSE_PUB {value}", flush=True)
+        spin_for(node, 0.3)
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+    return 0
+
+
+def cmd_sub_pose(args):
+    from geometry_msgs.msg import PoseStamped
+
+    rclpy.init()
+    node = Node("qaxon_stress_pose_sub")
+    values = []
+    done = {"flag": False}
+
+    def callback(msg):
+        values.append(round(float(msg.pose.position.x), 3))
+        if len(values) >= args.count:
+            done["flag"] = True
+
+    subscription = node.create_subscription(PoseStamped, args.topic, callback, 10)
+    if args.filter:
+        try:
+            subscription.set_content_filter(args.filter, args.filter_param or [])
+        except Exception as exc:
+            if args.expect_reject:
+                print(f"FILTER_REJECTED {exc}", flush=True)
+                return 0
+            raise
+        if args.expect_reject:
+            print("FILTER_ACCEPTED_UNEXPECTEDLY", flush=True)
+            return 1
+    try:
+        deadline = time.monotonic() + args.timeout
+        while not done["flag"] and time.monotonic() < deadline:
+            rclpy.spin_once(node, timeout_sec=0.05)
+        print(f"FILTER_POSES {values}", flush=True)
+        if args.require_count and len(values) < args.count:
+            return 1
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+    return 0
+
+
+def cmd_sub_two(args):
+    rclpy.init()
+    node = Node("qaxon_stress_two_subs")
+    counts = {"reliable": 0, "best_effort": 0}
+    reliable_qos = QoSProfile(
+        history=HistoryPolicy.KEEP_LAST,
+        depth=args.depth,
+        reliability=ReliabilityPolicy.RELIABLE,
+        durability=DurabilityPolicy.VOLATILE,
+    )
+    best_qos = QoSProfile(
+        history=HistoryPolicy.KEEP_LAST,
+        depth=args.depth,
+        reliability=ReliabilityPolicy.BEST_EFFORT,
+        durability=DurabilityPolicy.VOLATILE,
+    )
+
+    def reliable_cb(_msg):
+        counts["reliable"] += 1
+
+    def best_cb(_msg):
+        counts["best_effort"] += 1
+
+    subscriptions = [
+        node.create_subscription(String, args.topic, reliable_cb, reliable_qos),
+        node.create_subscription(String, args.topic, best_cb, best_qos),
+    ]
+    try:
+        deadline = time.monotonic() + args.timeout
+        while time.monotonic() < deadline:
+            rclpy.spin_once(node, timeout_sec=0.05)
+            if counts["best_effort"] >= args.count:
+                spin_for(node, 0.4)
+                break
+        print(
+            f"TWO_SUB reliable={counts['reliable']} best_effort={counts['best_effort']}",
+            flush=True,
+        )
+        if args.require_count and counts["best_effort"] < args.count:
+            return 1
+    finally:
+        for subscription in subscriptions:
+            node.destroy_subscription(subscription)
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+    return 0
+
+
+def cmd_multi_node(args):
+    rclpy.init()
+    names = [name.strip() for name in args.names.split(",") if name.strip()]
+    nodes = [Node(name) for name in names]
+    publishers = []
+    for index, node in enumerate(nodes):
+        topic = f"{args.prefix}/node{index}" if args.prefix else f"/{names[index]}/topic"
+        publishers.append(node.create_publisher(String, topic, 10))
+    print(f"MULTI_NODE_READY {','.join(names)}", flush=True)
+    try:
+        deadline = time.monotonic() + args.duration
+        while time.monotonic() < deadline:
+            for node in nodes:
+                rclpy.spin_once(node, timeout_sec=0.02)
+    finally:
+        for publisher in publishers:
+            for node in nodes:
+                for existing in list(node.publishers):
+                    if existing is publisher:
+                        node.destroy_publisher(publisher)
+                        break
+        for node in nodes:
+            node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+    return 0
+
+
+def cmd_multi_service_server(args):
+    from example_interfaces.srv import AddTwoInts
+
+    rclpy.init()
+    nodes = [Node("qaxon_multi_service_a"), Node("qaxon_multi_service_b")]
+    counts = [0, 0]
+
+    def make_handler(index):
+        def handle(request, response):
+            counts[index] += 1
+            response.sum = int(request.a) + int(request.b)
+            return response
+
+        return handle
+
+    services = [
+        node.create_service(AddTwoInts, args.service, make_handler(index))
+        for index, node in enumerate(nodes)
+    ]
+    print("MULTI_SERVICE_READY", flush=True)
+    try:
+        deadline = time.monotonic() + args.timeout
+        while time.monotonic() < deadline:
+            for node in nodes:
+                rclpy.spin_once(node, timeout_sec=0.02)
+            if args.calls > 0 and sum(counts) >= args.calls:
+                spin_for(nodes[0], 0.4)
+                break
+        print(f"MULTI_SERVICE counts={counts}", flush=True)
+        if args.calls > 0 and sum(counts) != args.calls:
+            return 1
+    finally:
+        for service in services:
+            service.destroy()
+        for node in nodes:
+            node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+    return 0
+
+
+def cmd_multi_service_client(args):
+    from example_interfaces.srv import AddTwoInts
+
+    rclpy.init()
+    node = Node("qaxon_multi_service_client")
+    client = node.create_client(AddTwoInts, args.service)
+    try:
+        deadline = time.monotonic() + args.timeout
+        while not client.service_is_ready() and time.monotonic() < deadline:
+            rclpy.spin_once(node, timeout_sec=0.05)
+        if not client.service_is_ready():
+            print("MULTI_SERVICE_NO_SERVER", flush=True)
+            return 2
+        futures = []
+        for _ in range(args.calls):
+            request = AddTwoInts.Request()
+            request.a = 7
+            request.b = 35
+            futures.append(client.call_async(request))
+        while time.monotonic() < deadline and any(not future.done() for future in futures):
+            rclpy.spin_once(node, timeout_sec=0.02)
+        completed = sum(
+            1
+            for future in futures
+            if future.done() and future.result() is not None and future.result().sum == 42
+        )
+        print(f"MULTI_SERVICE_CLIENT completed={completed}", flush=True)
+        if completed != args.calls:
+            return 1
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+    return 0
+
+
+def cmd_deny_probe(args):
+    rclpy.init()
+    node = Node("qaxon_security_deny_probe")
+    try:
+        try:
+            if args.kind == "publish":
+                node.create_publisher(String, args.topic, 10)
+            else:
+                node.create_subscription(String, args.topic, lambda _msg: None, 10)
+        except Exception as exc:
+            print(f"DENIED {exc}", flush=True)
+            return 0
+        print("ALLOWED_UNEXPECTEDLY", flush=True)
+        return 1
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+def cmd_check_topic(args):
+    rclpy.init()
+    node = Node("qaxon_security_graph_probe")
+    try:
+        deadline = time.monotonic() + args.timeout
+        present = False
+        while time.monotonic() < deadline:
+            rclpy.spin_once(node, timeout_sec=0.05)
+            names = [name for name, _types in node.get_topic_names_and_types()]
+            present = args.topic in names
+            if args.expect == "present" and present:
+                break
+            if args.expect == "absent" and present:
+                break
+        print(f"TOPIC_{'PRESENT' if present else 'ABSENT'} {args.topic}", flush=True)
+        if args.expect == "present":
+            return 0 if present else 1
+        return 0 if not present else 1
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 def cmd_service_server(args):
@@ -458,10 +797,86 @@ def build_parser():
     sub_int.add_argument("--topic", required=True)
     sub_int.add_argument("--count", type=int, default=4)
     sub_int.add_argument("--filter", default="")
+    sub_int.add_argument("--filter-param", action="append", default=[])
+    sub_int.add_argument("--expect-reject", action="store_true")
     sub_int.add_argument("--min-value", type=int, default=None)
     sub_int.add_argument("--timeout", type=float, default=10.0)
     sub_int.add_argument("--require-count", action="store_true")
     sub_int.set_defaults(func=cmd_sub_int)
+
+    pub_array = sub.add_parser("pub-array")
+    pub_array.add_argument("--topic", required=True)
+    pub_array.add_argument("--count", type=int, default=10)
+    pub_array.add_argument("--rate", type=float, default=20.0)
+    pub_array.add_argument("--wait-subscribers", type=int, default=1)
+    pub_array.add_argument("--timeout", type=float, default=10.0)
+    pub_array.set_defaults(func=cmd_pub_array)
+
+    sub_array = sub.add_parser("sub-array")
+    sub_array.add_argument("--topic", required=True)
+    sub_array.add_argument("--count", type=int, default=4)
+    sub_array.add_argument("--filter", default="")
+    sub_array.add_argument("--filter-param", action="append", default=[])
+    sub_array.add_argument("--expect-reject", action="store_true")
+    sub_array.add_argument("--timeout", type=float, default=10.0)
+    sub_array.add_argument("--require-count", action="store_true")
+    sub_array.set_defaults(func=cmd_sub_array)
+
+    pub_pose = sub.add_parser("pub-pose")
+    pub_pose.add_argument("--topic", required=True)
+    pub_pose.add_argument("--count", type=int, default=10)
+    pub_pose.add_argument("--rate", type=float, default=20.0)
+    pub_pose.add_argument("--frame-id", default="a OR b")
+    pub_pose.add_argument("--wait-subscribers", type=int, default=1)
+    pub_pose.add_argument("--timeout", type=float, default=10.0)
+    pub_pose.set_defaults(func=cmd_pub_pose)
+
+    sub_pose = sub.add_parser("sub-pose")
+    sub_pose.add_argument("--topic", required=True)
+    sub_pose.add_argument("--count", type=int, default=4)
+    sub_pose.add_argument("--filter", default="")
+    sub_pose.add_argument("--filter-param", action="append", default=[])
+    sub_pose.add_argument("--expect-reject", action="store_true")
+    sub_pose.add_argument("--timeout", type=float, default=10.0)
+    sub_pose.add_argument("--require-count", action="store_true")
+    sub_pose.set_defaults(func=cmd_sub_pose)
+
+    sub_two = sub.add_parser("sub-two")
+    sub_two.add_argument("--topic", required=True)
+    sub_two.add_argument("--count", type=int, default=5)
+    sub_two.add_argument("--depth", type=int, default=5)
+    sub_two.add_argument("--timeout", type=float, default=10.0)
+    sub_two.add_argument("--require-count", action="store_true")
+    sub_two.set_defaults(func=cmd_sub_two)
+
+    multi_node = sub.add_parser("multi-node")
+    multi_node.add_argument("--names", default="qaxon_multi_a,qaxon_multi_b")
+    multi_node.add_argument("--prefix", default="/qaxon_multi")
+    multi_node.add_argument("--duration", type=float, default=10.0)
+    multi_node.set_defaults(func=cmd_multi_node)
+
+    multi_srv = sub.add_parser("multi-service-server")
+    multi_srv.add_argument("--service", required=True)
+    multi_srv.add_argument("--calls", type=int, default=0)
+    multi_srv.add_argument("--timeout", type=float, default=15.0)
+    multi_srv.set_defaults(func=cmd_multi_service_server)
+
+    multi_cli = sub.add_parser("multi-service-client")
+    multi_cli.add_argument("--service", required=True)
+    multi_cli.add_argument("--calls", type=int, default=4)
+    multi_cli.add_argument("--timeout", type=float, default=15.0)
+    multi_cli.set_defaults(func=cmd_multi_service_client)
+
+    deny_probe = sub.add_parser("deny-probe")
+    deny_probe.add_argument("--kind", choices=["publish", "subscribe"], default="publish")
+    deny_probe.add_argument("--topic", required=True)
+    deny_probe.set_defaults(func=cmd_deny_probe)
+
+    check_topic = sub.add_parser("check-topic")
+    check_topic.add_argument("--topic", required=True)
+    check_topic.add_argument("--expect", choices=["present", "absent"], default="present")
+    check_topic.add_argument("--timeout", type=float, default=5.0)
+    check_topic.set_defaults(func=cmd_check_topic)
     return parser
 
 
