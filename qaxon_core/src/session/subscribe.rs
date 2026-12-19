@@ -596,6 +596,25 @@ impl Session {
             .unwrap_or(false)
     }
 
+    /// Whether a sample's offered QoS is compatible with this subscription.
+    /// Untagged samples (services, broker injections, legacy peers) match.
+    fn source_qos_matches(
+        &self,
+        topic_hash: TopicHash,
+        pubsub: &Arc<LocalPubSub>,
+        start: u64,
+    ) -> bool {
+        let Some(source_qos) = pubsub.source_qos_at(start) else {
+            return true;
+        };
+        let cache = self.subscription_qos_cache.read().unwrap();
+        let Some(remote_qos) = cache.get(&(self.node_id, topic_hash)) else {
+            return true;
+        };
+        let subscription_qos: QosProfile = (*remote_qos).into();
+        source_qos.is_compatible_with(&subscription_qos)
+    }
+
     /// Whether a KEEP_LAST reader should jump over a stale backlog.
     fn stale_backlog(
         &self,
@@ -762,6 +781,9 @@ impl Session {
             // sample while the writer gets an accurate consumer watermark.
             match pubsub.receive_resolved(actual_seq, out) {
                 Ok((start, size)) => {
+                    if !self.source_qos_matches(topic_hash, &pubsub, start) {
+                        return Err("qos incompatible".into());
+                    }
                     break (start, size);
                 }
                 Err("slot overwritten") if retries < 4 => {
@@ -919,6 +941,14 @@ impl Session {
         for _retry in 0..4 {
             match pubsub.receive_view_resolved(actual_seq) {
                 Ok((start, size, ptr)) => {
+                    let next_seq = pubsub.next_seq_for_read(start, size);
+                    if !self.source_qos_matches(topic_hash, &pubsub, start) {
+                        pubsub.commit_view(start, size);
+                        if reader_token != 0 {
+                            pubsub.update_reader_token(reader_token, next_seq);
+                        }
+                        return Ok(DirectTake::Skipped { next_seq });
+                    }
                     let slice = unsafe { std::slice::from_raw_parts(ptr, size) };
                     let accepted = deserialize(slice)?;
                     if !pubsub.view_still_current(start, size) {
@@ -931,7 +961,7 @@ impl Session {
                     }
                     pubsub.commit_view(start, size);
                     if reader_token != 0 {
-                        pubsub.update_reader_token(reader_token, start + 1);
+                        pubsub.update_reader_token(reader_token, next_seq);
                     }
                     if let Some(ref em) = self.event_monitor {
                         let gid = pubsub
@@ -951,7 +981,6 @@ impl Session {
                         start,
                         size
                     );
-                    let next_seq = pubsub.next_seq_for_read(start, size);
                     return Ok(if accepted {
                         DirectTake::Taken {
                             actual_seq: start,

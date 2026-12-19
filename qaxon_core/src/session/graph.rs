@@ -177,10 +177,14 @@ impl Session {
     /// Return sorted node names paired with their namespaces.
     pub fn get_node_names_and_namespaces(&self) -> Vec<(String, String)> {
         self.wait_for_discovery();
-        let mut names = vec![(
-            self.graph_cache.node_name.read().unwrap().clone(),
-            self.graph_cache.node_namespace.read().unwrap().clone(),
-        )];
+        let mut names = Vec::new();
+        {
+            let local_name = self.graph_cache.node_name.read().unwrap().clone();
+            if !local_name.is_empty() {
+                let local_ns = self.graph_cache.node_namespace.read().unwrap().clone();
+                names.push((local_name, local_ns));
+            }
+        }
         {
             if let Some(shm) = self.daemon_shm_view() {
                 use crate::daemon::discovery_shm::{
@@ -771,7 +775,7 @@ impl Session {
         } else {
             format!("{}/{}", local_namespace.trim_end_matches('/'), local_name)
         };
-        if local_full_name == full_name {
+        if !local_full_name.is_empty() && local_full_name == full_name {
             return self.node_id;
         }
         {
@@ -1117,17 +1121,6 @@ impl Session {
                     if !crate::daemon::discovery_shm::is_daemon_node_alive(entry) {
                         continue;
                     }
-                    let mut matching_te: Option<&crate::daemon::discovery_shm::TopicEntry> = None;
-                    for te in &entry.published_topics[..entry.pub_count as usize] {
-                        if te.hash == topic_hash {
-                            matching_te = Some(te);
-                            break;
-                        }
-                    }
-                    let te = match matching_te {
-                        Some(t) => t,
-                        None => continue,
-                    };
                     let shm_node_name = {
                         use crate::daemon::discovery_shm::MAX_NODE_NAME_LEN;
                         let name_end = entry
@@ -1150,57 +1143,60 @@ impl Session {
                             .unwrap_or("/")
                             .to_string()
                     };
-                    let shm_topic_type = {
-                        use crate::daemon::discovery_shm::MAX_TOPIC_TYPE_LEN;
-                        let type_end = te
-                            .topic_type
-                            .iter()
-                            .position(|&b| b == 0)
-                            .unwrap_or(MAX_TOPIC_TYPE_LEN);
-                        let t = std::str::from_utf8(&te.topic_type[..type_end]).unwrap_or("");
-                        if t.is_empty() {
-                            "unknown/msg/Unknown".to_string()
+                    let entry_pubs = &entry.published_topics[..entry.inline_pub_count()];
+                    for te in entry_pubs.iter().filter(|te| te.hash == topic_hash) {
+                        let shm_topic_type = {
+                            use crate::daemon::discovery_shm::MAX_TOPIC_TYPE_LEN;
+                            let type_end = te
+                                .topic_type
+                                .iter()
+                                .position(|&b| b == 0)
+                                .unwrap_or(MAX_TOPIC_TYPE_LEN);
+                            let t = std::str::from_utf8(&te.topic_type[..type_end]).unwrap_or("");
+                            if t.is_empty() {
+                                "unknown/msg/Unknown".to_string()
+                            } else {
+                                t.to_string()
+                            }
+                        };
+                        let endpoint_node_name = fixed_cstr(&te.node_name, "");
+                        let endpoint_node_ns = fixed_cstr(&te.node_namespace, "");
+                        let proper_node_name = if !endpoint_node_name.is_empty() {
+                            endpoint_node_name
+                        } else if shm_node_name.is_empty() {
+                            format!("node_{}", entry.node_id)
                         } else {
-                            t.to_string()
-                        }
-                    };
-                    let endpoint_node_name = fixed_cstr(&te.node_name, "");
-                    let endpoint_node_ns = fixed_cstr(&te.node_namespace, "");
-                    let proper_node_name = if !endpoint_node_name.is_empty() {
-                        endpoint_node_name
-                    } else if shm_node_name.is_empty() {
-                        format!("node_{}", entry.node_id)
-                    } else {
-                        shm_node_name
-                    };
-                    let proper_node_ns = if endpoint_node_ns.is_empty() {
-                        shm_node_ns
-                    } else {
-                        endpoint_node_ns
-                    };
-                    let gid = make_gid("pub", entry.node_id, topic_hash);
-                    let pub_qos = Self::entry_fields_to_qos(
-                        te.qos_reliability,
-                        te.qos_durability,
-                        te.qos_history_kind,
-                        te.qos_history_depth,
-                        te.qos_deadline_sec,
-                        te.qos_deadline_nsec,
-                        te.qos_lifespan_sec,
-                        te.qos_lifespan_nsec,
-                        te.qos_liveliness,
-                        te.qos_liveliness_lease_sec,
-                        te.qos_liveliness_lease_nsec,
-                    );
-                    result.push(TopicEndpointInfo {
-                        node_name: proper_node_name,
-                        node_namespace: proper_node_ns,
-                        topic_type: shm_topic_type,
-                        topic_name: topic_name.to_string(),
-                        gid,
-                        qos: pub_qos,
-                        transport_kind: "qaxon".to_string(),
-                    });
+                            shm_node_name.clone()
+                        };
+                        let proper_node_ns = if endpoint_node_ns.is_empty() {
+                            shm_node_ns.clone()
+                        } else {
+                            endpoint_node_ns
+                        };
+                        let gid = make_gid("pub", entry.node_id, topic_hash);
+                        let pub_qos = Self::entry_fields_to_qos(
+                            te.qos_reliability,
+                            te.qos_durability,
+                            te.qos_history_kind,
+                            te.qos_history_depth,
+                            te.qos_deadline_sec,
+                            te.qos_deadline_nsec,
+                            te.qos_lifespan_sec,
+                            te.qos_lifespan_nsec,
+                            te.qos_liveliness,
+                            te.qos_liveliness_lease_sec,
+                            te.qos_liveliness_lease_nsec,
+                        );
+                        result.push(TopicEndpointInfo {
+                            node_name: proper_node_name,
+                            node_namespace: proper_node_ns,
+                            topic_type: shm_topic_type,
+                            topic_name: topic_name.to_string(),
+                            gid,
+                            qos: pub_qos,
+                            transport_kind: "qaxon".to_string(),
+                        });
+                    }
                 }
             }
         }
@@ -1256,17 +1252,6 @@ impl Session {
                     if !crate::daemon::discovery_shm::is_daemon_node_alive(entry) {
                         continue;
                     }
-                    let mut matching_te: Option<&crate::daemon::discovery_shm::TopicEntry> = None;
-                    for te in &entry.subscribed_topics[..entry.sub_count as usize] {
-                        if te.hash == topic_hash {
-                            matching_te = Some(te);
-                            break;
-                        }
-                    }
-                    let te = match matching_te {
-                        Some(t) => t,
-                        None => continue,
-                    };
                     let shm_node_name = {
                         let name_end = entry
                             .node_name
@@ -1287,56 +1272,59 @@ impl Session {
                             .unwrap_or("/")
                             .to_string()
                     };
-                    let shm_topic_type = {
-                        let type_end = te
-                            .topic_type
-                            .iter()
-                            .position(|&b| b == 0)
-                            .unwrap_or(MAX_TOPIC_TYPE_LEN);
-                        let t = std::str::from_utf8(&te.topic_type[..type_end]).unwrap_or("");
-                        if t.is_empty() {
-                            "unknown/msg/Unknown".to_string()
+                    let entry_subs = &entry.subscribed_topics[..entry.inline_sub_count()];
+                    for te in entry_subs.iter().filter(|te| te.hash == topic_hash) {
+                        let shm_topic_type = {
+                            let type_end = te
+                                .topic_type
+                                .iter()
+                                .position(|&b| b == 0)
+                                .unwrap_or(MAX_TOPIC_TYPE_LEN);
+                            let t = std::str::from_utf8(&te.topic_type[..type_end]).unwrap_or("");
+                            if t.is_empty() {
+                                "unknown/msg/Unknown".to_string()
+                            } else {
+                                t.to_string()
+                            }
+                        };
+                        let endpoint_node_name = fixed_cstr(&te.node_name, "");
+                        let endpoint_node_ns = fixed_cstr(&te.node_namespace, "");
+                        let proper_node_name = if !endpoint_node_name.is_empty() {
+                            endpoint_node_name
+                        } else if shm_node_name.is_empty() {
+                            format!("node_{}", entry.node_id)
                         } else {
-                            t.to_string()
-                        }
-                    };
-                    let endpoint_node_name = fixed_cstr(&te.node_name, "");
-                    let endpoint_node_ns = fixed_cstr(&te.node_namespace, "");
-                    let proper_node_name = if !endpoint_node_name.is_empty() {
-                        endpoint_node_name
-                    } else if shm_node_name.is_empty() {
-                        format!("node_{}", entry.node_id)
-                    } else {
-                        shm_node_name
-                    };
-                    let proper_node_ns = if endpoint_node_ns.is_empty() {
-                        shm_node_ns
-                    } else {
-                        endpoint_node_ns
-                    };
-                    let gid = make_gid("sub", entry.node_id, topic_hash);
-                    let sub_qos = Self::entry_fields_to_qos(
-                        te.qos_reliability,
-                        te.qos_durability,
-                        te.qos_history_kind,
-                        te.qos_history_depth,
-                        te.qos_deadline_sec,
-                        te.qos_deadline_nsec,
-                        te.qos_lifespan_sec,
-                        te.qos_lifespan_nsec,
-                        te.qos_liveliness,
-                        te.qos_liveliness_lease_sec,
-                        te.qos_liveliness_lease_nsec,
-                    );
-                    result.push(TopicEndpointInfo {
-                        node_name: proper_node_name,
-                        node_namespace: proper_node_ns,
-                        topic_type: shm_topic_type,
-                        topic_name: topic_name.to_string(),
-                        gid,
-                        qos: sub_qos,
-                        transport_kind: "qaxon".to_string(),
-                    });
+                            shm_node_name.clone()
+                        };
+                        let proper_node_ns = if endpoint_node_ns.is_empty() {
+                            shm_node_ns.clone()
+                        } else {
+                            endpoint_node_ns
+                        };
+                        let gid = make_gid("sub", entry.node_id, topic_hash);
+                        let sub_qos = Self::entry_fields_to_qos(
+                            te.qos_reliability,
+                            te.qos_durability,
+                            te.qos_history_kind,
+                            te.qos_history_depth,
+                            te.qos_deadline_sec,
+                            te.qos_deadline_nsec,
+                            te.qos_lifespan_sec,
+                            te.qos_lifespan_nsec,
+                            te.qos_liveliness,
+                            te.qos_liveliness_lease_sec,
+                            te.qos_liveliness_lease_nsec,
+                        );
+                        result.push(TopicEndpointInfo {
+                            node_name: proper_node_name,
+                            node_namespace: proper_node_ns,
+                            topic_type: shm_topic_type,
+                            topic_name: topic_name.to_string(),
+                            gid,
+                            qos: sub_qos,
+                            transport_kind: "qaxon".to_string(),
+                        });
+                    }
                 }
             }
         }
@@ -1455,6 +1443,74 @@ mod tests {
         assert_eq!(
             topics.get("/subscriber_only").map(String::as_str),
             Some("std_msgs/msg/String")
+        );
+    }
+
+    #[test]
+    fn duplicate_topic_endpoints_on_one_node_are_all_reported() {
+        use crate::daemon::discovery_shm::{ShmDiscovery, TopicEntry};
+        use crate::session::Session;
+        use crate::types::fxhash;
+        use std::sync::atomic::Ordering;
+
+        let shm_name = format!("/qaxon_graph_dup_test_{}", std::process::id());
+        let _ = ShmDiscovery::destroy(&shm_name);
+        let shm = ShmDiscovery::create(&shm_name, 4, 0).unwrap();
+        let topic = "/duplicate_topic";
+        let hash = fxhash(topic);
+        let make_entry = || {
+            let mut entry = TopicEntry {
+                hash,
+                qos_reliability: 1,
+                ..Default::default()
+            };
+            let bytes = topic.as_bytes();
+            entry.topic_name[..bytes.len()].copy_from_slice(bytes);
+            let ty = b"std_msgs/msg/String";
+            entry.topic_type[..ty.len()].copy_from_slice(ty);
+            entry
+        };
+        {
+            let table = shm.node_table_mut();
+            let remote = &mut table[1];
+            remote.state.store(2, Ordering::Release);
+            remote.domain_id = 7;
+            remote.node_id = 4242;
+            remote.pid = 0;
+            remote.daemon_origin = 99;
+            remote.pub_count = 2;
+            remote.published_topics[0] = make_entry();
+            remote.published_topics[1] = make_entry();
+            remote.sub_count = 2;
+            remote.subscribed_topics[0] = make_entry();
+            remote.subscribed_topics[1] = make_entry();
+        }
+        let mut session = Session::new(100, 7);
+        session.set_daemon_shm_observer(shm, 0, false);
+        assert_eq!(session.get_publishers_info(topic).len(), 2);
+        assert_eq!(session.get_subscriptions_info(topic).len(), 2);
+        assert_eq!(session.count_publishers(topic), 2);
+        assert_eq!(session.count_subscribers(topic), 2);
+        drop(session);
+        let _ = ShmDiscovery::destroy(&shm_name);
+    }
+
+    #[test]
+    fn destroying_all_nodes_removes_local_graph_identity() {
+        use crate::session::Session;
+
+        let session = Session::new(101, 7);
+        session.register_node_name("first_node", "/");
+        assert_eq!(session.get_node_names(), vec!["first_node".to_string()]);
+        session.register_node_name("second_node", "/robot");
+        // A session advertises the most recently created live node.
+        assert_eq!(session.get_node_names(), vec!["second_node".to_string()]);
+        session.unregister_node_name("second_node", "/robot");
+        assert_eq!(session.get_node_names(), vec!["first_node".to_string()]);
+        session.unregister_node_name("first_node", "/");
+        assert!(
+            session.get_node_names().is_empty(),
+            "last destroyed node must not leave a ghost graph entry"
         );
     }
 }

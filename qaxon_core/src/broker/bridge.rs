@@ -212,7 +212,7 @@ impl TopicBridge {
     pub fn drain_admitted(&self, forward: &mut dyn FnMut(Vec<u8>) -> bool) -> usize {
         let mut forwarded = 0usize;
         for _ in 0..MAX_DRAIN_BATCH {
-            let (payload, resolved_start, next_cursor) = {
+            let (payload, resolved_start, total, next_cursor) = {
                 let mut state = self.state.lock().unwrap();
                 if state.pending > 0 {
                     return forwarded;
@@ -235,7 +235,11 @@ impl TopicBridge {
                     }
                 };
                 let mut buf = vec![0u8; total];
-                let (resolved, len) = match self.pubsub.receive_resolved(state.cursor, &mut buf) {
+                // Peek without advancing the shared read watermark or the
+                // broker's reader cursor. Admission can reject the sample; if
+                // we advanced the watermark first, a reliable publisher would
+                // think the broker had consumed it and overwrite unread data.
+                let (resolved, len) = match self.pubsub.receive_peek_resolved(start, &mut buf) {
                     Ok(result) => result,
                     Err(_) => {
                         state.cursor = self.pubsub.newest_message_start();
@@ -243,24 +247,30 @@ impl TopicBridge {
                     }
                 };
                 let next = self.pubsub.next_seq_for_read(resolved, len);
-                state.cursor = next;
-                let payload = if state.skip.should_forward(resolved) {
+                if state.skip.should_forward(resolved) {
                     buf.truncate(len);
-                    Some(buf)
+                    (Some(buf), resolved, len, next)
                 } else {
-                    None
-                };
-                (payload, resolved, next)
+                    // Injected samples are consumed immediately and never sent
+                    // back out; advance both the cursor and ring watermark.
+                    state.cursor = next;
+                    (None, resolved, len, next)
+                }
             };
             if let Some(data) = payload {
                 if !forward(data) {
-                    let mut state = self.state.lock().unwrap();
-                    if state.cursor == next_cursor {
-                        state.cursor = resolved_start;
-                    }
+                    // Leave state.cursor and the ring watermark untouched so
+                    // the sample is retried and the publisher sees backpressure.
                     return forwarded;
                 }
+                {
+                    let mut state = self.state.lock().unwrap();
+                    state.cursor = state.cursor.max(next_cursor);
+                }
+                self.pubsub.commit_view(resolved_start, total);
                 forwarded += 1;
+            } else {
+                self.pubsub.commit_view(resolved_start, total);
             }
         }
         forwarded
@@ -1402,13 +1412,13 @@ mod ring_bridge_tests {
         );
         let name = format!("broker_admission_{}", std::process::id());
         crate::local::remove_ring_storage(&name);
-        let ring = crate::local::LocalPubSub::create_or_open(&name, 16, 256, false).unwrap();
+        let ring = crate::local::LocalPubSub::create_or_open(&name, 16, 16, false).unwrap();
         bridge.reconcile(&[RingBridge::interest(
             0x2005,
             0x69,
             TopicKind::PubSub,
             16,
-            256,
+            16,
             false,
             Some(name.clone()),
             vec![7],
@@ -1417,12 +1427,24 @@ mod ring_bridge_tests {
 
         bridge.pump();
         assert!(forwarded.lock().unwrap().is_empty());
+
+        // While admission is refusing the sample, the broker must not advance
+        // its reader watermark. Filling the ring must therefore still report
+        // backpressure to a reliable publisher instead of letting it overwrite
+        // the sample waiting for retry.
+        for _ in 0..15 {
+            ring.publish(b"other123").unwrap();
+        }
+        assert!(
+            !ring.wait_for_space(8, std::time::Duration::from_millis(25)),
+            "rejected sample must keep backpressure on the ring"
+        );
+
         admitted.store(true, Ordering::Release);
         bridge.pump();
-        assert_eq!(
-            forwarded.lock().unwrap().clone(),
-            vec![(0x2005u32, 0x69u64, b"retry me".to_vec())]
-        );
+        let got = forwarded.lock().unwrap().clone();
+        assert_eq!(got.len(), 16);
+        assert_eq!(got[0], (0x2005u32, 0x69u64, b"retry me".to_vec()));
         crate::local::remove_ring_storage(&name);
     }
 

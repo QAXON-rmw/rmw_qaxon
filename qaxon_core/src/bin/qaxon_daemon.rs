@@ -1236,6 +1236,81 @@ fn process_topic_updates(shm: &ShmDiscovery, topology_changed: &std::sync::atomi
             topology_changed.store(true, Ordering::Release);
         }
     }
+
+    // Drop matches that no longer describe a live, QoS-compatible endpoint
+    // pair. Topic entries are removed in place when a session destroys a
+    // publisher/subscription, so keeping matches that only point at active
+    // node IDs would leave stale routes forever (and eventually fill the
+    // fixed match table).
+    let mut active_primary: std::collections::HashMap<u64, usize> =
+        std::collections::HashMap::new();
+    for (idx, entry) in node_table.iter().enumerate() {
+        if !entry.is_overflow() && entry.state.load(Ordering::Acquire) == 2 && entry.node_id != 0 {
+            active_primary.entry(entry.node_id).or_insert(idx);
+        }
+    }
+    for i in 0..node_count {
+        if node_table[i].is_overflow() || node_table[i].state.load(Ordering::Acquire) != 2 {
+            continue;
+        }
+        let count = (node_table[i].match_count as usize).min(MAX_MATCHES);
+        if count == 0 {
+            continue;
+        }
+        let domain_id = node_table[i].domain_id;
+        let mut write_idx = 0usize;
+        for read_idx in 0..count {
+            let m = node_table[i].remote_matches[read_idx];
+            let valid = active_primary.get(&m.node_id).is_some_and(|&j| {
+                j != i
+                    && node_table[j].domain_id == domain_id
+                    && node_table[j].state.load(Ordering::Acquire) == 2
+                    && m.port == node_table[j].quic_port
+                    && {
+                        let addr_count = (node_table[j].quic_addr_count as usize)
+                            .min(node_table[j].quic_addrs.len());
+                        node_table[j].quic_addrs[..addr_count].contains(&m.addr)
+                    }
+                    && (
+                        // i subscribes and j publishes a compatible topic.
+                        subscribed[i].iter().any(|s| {
+                            s.hash == m.topic_hash
+                                && published[j].iter().any(|p| {
+                                    p.hash == m.topic_hash
+                                        && topic_entry_qos_compatible(p, s)
+                                })
+                        }) || // i publishes and j subscribes a compatible topic.
+                        published[i].iter().any(|p| {
+                            p.hash == m.topic_hash
+                                && subscribed[j].iter().any(|s| {
+                                    s.hash == m.topic_hash
+                                        && topic_entry_qos_compatible(p, s)
+                                })
+                        })
+                    )
+            });
+            if valid {
+                if write_idx != read_idx {
+                    node_table[i].remote_matches[write_idx] = m;
+                }
+                write_idx += 1;
+            }
+        }
+        if write_idx < count {
+            for idx in write_idx..count {
+                node_table[i].remote_matches[idx] = MatchEntry {
+                    node_id: 0,
+                    topic_hash: 0,
+                    port: 0,
+                    addr: [0u8; 4],
+                };
+            }
+            node_table[i].match_count = write_idx as u32;
+            node_table[i].response_gen.fetch_add(1, Ordering::Release);
+            futex_wake(&node_table[i].response_gen);
+            topology_changed.store(true, Ordering::Release);
+        }
+    }
 }
 
 fn remove_matches_for_node(
@@ -3092,6 +3167,92 @@ mod tests {
         assert_eq!(with_domain_seed(vec![77], 77), vec![77]);
         assert_eq!(with_domain_seed(vec![77], 0), vec![0, 77]);
         assert_eq!(with_domain_seed(vec![5, 77], 0), vec![0, 5, 77]);
+    }
+
+    #[test]
+    fn removed_publisher_prunes_stale_matches() {
+        use qaxon_core::daemon::discovery_shm::TopicEntry;
+        let name = format!("/qaxon_daemon_prune_test_{}", std::process::id());
+        let _ = ShmDiscovery::destroy(&name);
+        let shm = ShmDiscovery::create(&name, 4, 0).unwrap();
+        let topic = 0x5151u64;
+        {
+            let table = shm.node_table_mut();
+            let pub_node = &mut table[0];
+            pub_node.state.store(2, Ordering::Release);
+            pub_node.domain_id = 7;
+            pub_node.node_id = 1000;
+            pub_node.pid = std::process::id();
+            pub_node.quic_port = 40000;
+            pub_node.quic_addr_count = 1;
+            pub_node.quic_addrs[0] = [127, 0, 0, 1];
+            pub_node.pub_count = 1;
+            pub_node.published_topics[0] = TopicEntry {
+                hash: topic,
+                qos_reliability: 1,
+                ..Default::default()
+            };
+
+            let sub_node = &mut table[1];
+            sub_node.state.store(2, Ordering::Release);
+            sub_node.domain_id = 7;
+            sub_node.node_id = 2000;
+            sub_node.pid = std::process::id();
+            sub_node.quic_port = 40001;
+            sub_node.quic_addr_count = 1;
+            sub_node.quic_addrs[0] = [127, 0, 0, 1];
+            sub_node.sub_count = 1;
+            sub_node.subscribed_topics[0] = TopicEntry {
+                hash: topic,
+                qos_reliability: 1,
+                ..Default::default()
+            };
+        }
+        let topology_changed = AtomicBool::new(false);
+        process_topic_updates(&shm, &topology_changed);
+        {
+            let table = shm.node_table();
+            assert!(table[0].match_count > 0, "publisher must get a route");
+            assert!(table[1].match_count > 0, "subscriber must get a route");
+        }
+
+        // Destroying the publisher removes its daemon topic entry. The next
+        // topology pass must prune the subscriber's match too.
+        {
+            let table = shm.node_table_mut();
+            table[0].pub_count = 0;
+            table[0].published_topics[0] = TopicEntry::default();
+        }
+        process_topic_updates(&shm, &topology_changed);
+        {
+            let table = shm.node_table();
+            assert_eq!(
+                table[1].match_count, 0,
+                "subscriber kept a stale match to a destroyed publisher"
+            );
+            assert_eq!(table[0].match_count, 0);
+        }
+
+        // Recreate the publisher with an incompatible QoS; no match may be
+        // formed and any stale entry must be pruned.
+        {
+            let table = shm.node_table_mut();
+            table[0].pub_count = 1;
+            table[0].published_topics[0] = TopicEntry {
+                hash: topic,
+                qos_reliability: 0,
+                ..Default::default()
+            };
+        }
+        process_topic_updates(&shm, &topology_changed);
+        let table = shm.node_table();
+        assert_eq!(
+            table[1].match_count, 0,
+            "incompatible recreated publisher produced a match"
+        );
+
+        drop(shm);
+        let _ = ShmDiscovery::destroy(&name);
     }
 
     #[test]

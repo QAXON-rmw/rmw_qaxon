@@ -406,26 +406,25 @@ impl Session {
         if let Some(result) = self.try_direct_publish(topic_hash, data) {
             return result;
         }
-        let reliable = self
+        let publisher_qos = self
             .publisher_qos_cache
             .read()
             .unwrap()
             .get(&(self.node_id, topic_hash))
-            .is_some_and(|qos| qos.reliability == Reliability::Reliable);
+            .copied();
+        let reliable = publisher_qos.is_some_and(|qos| qos.reliability == Reliability::Reliable);
         // Short KEEP_LAST streams are latest-wins. A slow display or inference
         // node must not throttle the camera; small control messages keep the
         // wait. This is a QoS rule, not a message-type or topic-name rule.
-        let streaming = self
-            .publisher_qos_cache
-            .read()
-            .unwrap()
-            .get(&(self.node_id, topic_hash))
-            .is_some_and(|qos| is_streaming_frame(&qos.history, data.len()));
+        let streaming =
+            publisher_qos.is_some_and(|qos| is_streaming_frame(&qos.history, data.len()));
         if reliable && !streaming {
             let _ = pubsub.wait_for_space(data.len(), super::reliable_backpressure_timeout());
         }
+        let source_qos =
+            publisher_qos.map(|qos| SourceQos::from_qos_profile(&QosProfile::from(qos)));
         let seq = pubsub
-            .publish_with_gid(data, publisher_gid)
+            .publish_with_gid_and_source(data, publisher_gid, source_qos)
             .map_err(|e| e.to_string())?;
 
         // Gateway mode: wake the host broker's relay loop so it drains this
@@ -614,8 +613,9 @@ impl Session {
         if reliable && !streaming {
             let _ = pubsub.wait_for_space(max_len, super::reliable_backpressure_timeout());
         }
+        let source_qos = SourceQos::from_qos_profile(&QosProfile::from(qos));
         let mut write = pubsub
-            .begin_write(max_len)
+            .begin_write_with_source(max_len, Some(source_qos))
             .map_err(|error| error.to_string())?;
         let buffer = write
             .span_mut()

@@ -982,6 +982,11 @@ pub struct Session {
     graph_cache: GraphCache,
     /// Shared node name readable by the discovery background thread.
     node_name_shared: Arc<RwLock<String>>,
+    /// Live ROS nodes registered on this context, in creation order. The
+    /// session has one discovery slot, but tracking the node names lets
+    /// `rmw_destroy_node` clear the graph entry once the last node is gone
+    /// instead of leaving a ghost node until the process exits.
+    live_node_names: Mutex<Vec<(String, String)>>,
     /// Known node-to-address mapping.
     known_addrs: Arc<RwLock<HashMap<NodeId, SocketAddr>>>,
     /// Topics advertised to peers via discovery.
@@ -1099,6 +1104,7 @@ impl Session {
             acl_active,
             graph_cache: GraphCache::new(&node_name),
             node_name_shared,
+            live_node_names: Mutex::new(Vec::new()),
             known_addrs: Arc::new(RwLock::new(HashMap::new())),
             published_topics: Arc::new(RwLock::new(Vec::new())),
             subscribed_topics: Arc::new(RwLock::new(Vec::new())),
@@ -3653,5 +3659,45 @@ mod tests {
         assert!(super::is_streaming_frame(&stream, 4096));
         assert!(!super::is_streaming_frame(&stream, 4095));
         assert!(!super::is_streaming_frame(&deep, 4096));
+    }
+
+    #[test]
+    fn incompatible_local_publisher_qos_is_not_delivered() {
+        let topic = "/qaxon_incompatible_local_qos";
+        let hash = fxhash(topic);
+        cleanup_topic_shm(hash);
+        let publisher_qos = QosProfile::default_sensor(); // best effort
+        let subscription_qos = QosProfile::default_command(); // reliable
+
+        let session = Session::new(0x9001, 0);
+        session
+            .create_publisher(topic, "std_msgs/msg/String", hash, &publisher_qos)
+            .unwrap();
+        let handle = session
+            .create_subscription(topic, "std_msgs/msg/String", hash, &subscription_qos)
+            .unwrap();
+        let compatible = Session::new(0x9002, 0);
+        let compatible_handle = compatible
+            .create_subscription(topic, "std_msgs/msg/String", hash, &publisher_qos)
+            .unwrap();
+        session.publish(hash, b"payload").unwrap();
+        let mut out = [0u8; 64];
+        let error = session
+            .receive_next(hash, handle.initial_seq, &mut out)
+            .unwrap_err();
+        assert!(
+            error.contains("qos incompatible"),
+            "unexpected error: {error}"
+        );
+
+        // A compatible (best-effort) subscriber still receives the sample.
+        let (size, _start, _next) = compatible
+            .receive_next(hash, compatible_handle.initial_seq, &mut out)
+            .unwrap();
+        assert_eq!(size, b"payload".len());
+        assert_eq!(&out[..size], b"payload");
+        drop(session);
+        drop(compatible);
+        cleanup_topic_shm(hash);
     }
 }

@@ -1117,11 +1117,11 @@ rmw_qos_profile_check_compatible(const rmw_qos_profile_t publisher_profile,
       publisher_profile.liveliness_lease_duration);
   uint64_t sub_lease_ns = qaxon_qos_duration_total_ns_or_zero(
       subscription_profile.liveliness_lease_duration);
-  if (sub_lease_ns > 0 && pub_lease_ns > 0 && pub_lease_ns < sub_lease_ns) {
+  if (sub_lease_ns > 0 && pub_lease_ns > 0 && pub_lease_ns > sub_lease_ns) {
     *compatibility = RMW_QOS_COMPATIBILITY_ERROR;
     if (reason && reason_size > 0)
       snprintf(reason, reason_size,
-               "publisher liveliness lease shorter than subscriber liveliness "
+               "publisher liveliness lease longer than subscriber liveliness "
                "lease");
     return RMW_RET_OK;
   }
@@ -1130,6 +1130,19 @@ rmw_qos_profile_check_compatible(const rmw_qos_profile_t publisher_profile,
     if (reason && reason_size > 0)
       snprintf(reason, reason_size,
                "publisher does not have a liveliness lease set");
+    return RMW_RET_OK;
+  }
+
+  uint64_t pub_lifespan_ns =
+      qaxon_qos_duration_total_ns_or_zero(publisher_profile.lifespan);
+  uint64_t sub_lifespan_ns =
+      qaxon_qos_duration_total_ns_or_zero(subscription_profile.lifespan);
+  if (sub_lifespan_ns > 0 &&
+      (pub_lifespan_ns == 0 || pub_lifespan_ns < sub_lifespan_ns)) {
+    *compatibility = RMW_QOS_COMPATIBILITY_ERROR;
+    if (reason && reason_size > 0)
+      snprintf(reason, reason_size,
+               "publisher lifespan shorter than subscriber lifespan");
     return RMW_RET_OK;
   }
 

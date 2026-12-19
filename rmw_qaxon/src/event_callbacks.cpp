@@ -23,7 +23,7 @@ struct CallbackEntry {
   rmw_event_callback_t callback;
   const void *user_data;
   uint64_t event_handle;
-  int64_t event_last_notified;
+  std::atomic<int64_t> *event_notified;
 };
 
 bool data_available(const CallbackEntry &entry, uint64_t taken_seq) {
@@ -68,7 +68,7 @@ public:
     return *dispatcher;
   }
 
-  rmw_ret_t set(CallbackKind kind, uint64_t session_id, const char *name,
+    rmw_ret_t set(CallbackKind kind, uint64_t session_id, const char *name,
                 const std::shared_ptr<qaxon_callback_state> &state,
                 rmw_event_callback_t callback, const void *user_data) {
     if (!name || !state) {
@@ -76,16 +76,23 @@ public:
     }
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto it = entries_.begin(); it != entries_.end(); ++it) {
-      if (it->kind == kind && it->session_id == session_id &&
-          it->name == name) {
-        if (!callback) {
-          entries_.erase(it);
-        } else {
-          it->state = state;
-          it->callback = callback;
-          it->user_data = user_data;
+      if (it->kind == kind && it->session_id == session_id) {
+        auto existing_state = it->state.lock();
+        if (existing_state.get() != state.get()) {
+          // Another endpoint on the same topic/service in this session has
+          // its own callback state; keep both registrations independent.
+          continue;
         }
-        return RMW_RET_OK;
+        if (it->name == name) {
+          if (!callback) {
+            entries_.erase(it);
+          } else {
+            it->state = state;
+            it->callback = callback;
+            it->user_data = user_data;
+          }
+          return RMW_RET_OK;
+        }
       }
     }
     if (!callback) {
@@ -99,14 +106,15 @@ public:
         callback,
         user_data,
         0,
-        -1,
+        nullptr,
     });
     ensure_thread();
     return RMW_RET_OK;
   }
 
   rmw_ret_t set_event(uint64_t session_id, uint64_t event_handle,
-                      rmw_event_callback_t callback, const void *user_data) {
+                      rmw_event_callback_t callback, const void *user_data,
+                      std::atomic<int64_t> *event_notified) {
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto it = entries_.begin(); it != entries_.end(); ++it) {
       if (it->kind == CallbackKind::QosEvent && it->session_id == session_id &&
@@ -116,7 +124,10 @@ public:
         } else {
           it->callback = callback;
           it->user_data = user_data;
-          it->event_last_notified = -1;
+          it->event_notified = event_notified;
+          if (event_notified) {
+            event_notified->store(-1, std::memory_order_relaxed);
+          }
         }
         return RMW_RET_OK;
       }
@@ -132,7 +143,7 @@ public:
         callback,
         user_data,
         event_handle,
-        -1,
+        event_notified,
     });
     ensure_thread();
     return RMW_RET_OK;
@@ -176,8 +187,9 @@ private:
           if (it->kind == CallbackKind::QosEvent) {
             const int64_t count =
                 qaxon_session_event_count(it->session_id, it->event_handle);
-            if (count > 0 && count != it->event_last_notified) {
-              it->event_last_notified = count;
+            if (count > 0 && it->event_notified &&
+                it->event_notified->exchange(count, std::memory_order_acq_rel) !=
+                    count) {
               calls.emplace_back(it->callback, it->user_data);
             }
             ++it;
@@ -282,8 +294,9 @@ rmw_ret_t rmw_event_set_callback(rmw_event_t *event,
   auto *ev = static_cast<qaxon_event_data_t *>(event->data);
   ev->on_event_callback.store(callback, std::memory_order_relaxed);
   ev->on_event_user_data.store(user_data, std::memory_order_relaxed);
-  CallbackDispatcher::instance().set_event(ev->session_id, ev->event_handle,
-                                           callback, user_data);
+  CallbackDispatcher::instance().set_event(
+      ev->session_id, ev->event_handle, callback, user_data,
+      &ev->last_notified_count);
   if (!callback) {
     ev->last_notified_count.store(-1, std::memory_order_relaxed);
     return RMW_RET_OK;

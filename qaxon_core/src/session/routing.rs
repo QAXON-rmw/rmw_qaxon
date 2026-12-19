@@ -1051,16 +1051,17 @@ impl Session {
 
     /// Set the human-readable node name and namespace for graph introspection.
     ///
-    /// # Arguments
-    /// * `name` - Human-readable node name
-    /// * `namespace_` - Node namespace
+    /// An empty name clears the session's node identity so a context that has
+    /// destroyed all of its nodes no longer advertises a ghost node.
     pub fn set_node_name(&self, name: &str, namespace_: &str) {
         let ns = if namespace_.is_empty() {
             "/"
         } else {
             namespace_
         };
-        let full_name = if ns == "/" {
+        let full_name = if name.is_empty() {
+            String::new()
+        } else if ns == "/" {
             name.to_string()
         } else {
             format!("{}/{}", ns.trim_end_matches('/'), name)
@@ -1096,6 +1097,45 @@ impl Session {
             }
         }
         self.signal_graph_eventfds();
+    }
+
+    /// Register one live ROS node on this session and make it the advertised
+    /// node name.
+    pub fn register_node_name(&self, name: &str, namespace_: &str) {
+        let ns = if namespace_.is_empty() {
+            "/"
+        } else {
+            namespace_
+        };
+        self.live_node_names
+            .lock()
+            .unwrap()
+            .push((name.to_string(), ns.to_string()));
+        self.set_node_name(name, ns);
+    }
+
+    /// Remove one destroyed ROS node. The most recently created remaining node
+    /// becomes the advertised name, or the session clears its node identity
+    /// when no local nodes remain.
+    pub fn unregister_node_name(&self, name: &str, namespace_: &str) {
+        let ns = if namespace_.is_empty() {
+            "/"
+        } else {
+            namespace_
+        };
+        let next = {
+            let mut nodes = self.live_node_names.lock().unwrap();
+            if let Some(position) = nodes.iter().rposition(|(existing_name, existing_ns)| {
+                existing_name == name && existing_ns == ns
+            }) {
+                nodes.remove(position);
+            }
+            nodes.last().cloned()
+        };
+        match next {
+            Some((name, ns)) => self.set_node_name(&name, &ns),
+            None => self.set_node_name("", "/"),
+        }
     }
 }
 

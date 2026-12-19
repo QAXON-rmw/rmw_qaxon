@@ -348,18 +348,55 @@ pub fn claim_or_receive_eventfd(
     ))
 }
 
+/// Fast local liveness check for a PID parsed out of an eventfd owner marker.
+/// The full starttime check is not needed here because the marker is only a
+/// wakeup hint and is revalidated by the eventfd handshake itself.
+fn owner_pid_is_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let Some(after_paren) = stat.rfind(')') else {
+        return false;
+    };
+    let state = stat[after_paren + 1..].trim_start().chars().next();
+    !matches!(state, None | Some('Z') | Some('X') | Some('x'))
+}
+
+fn owner_pid_from_hub_name(owner: &str) -> Option<u32> {
+    let stem = owner.strip_prefix("hub_")?.strip_suffix(".sock")?;
+    stem.parse::<u32>().ok()
+}
+
 /// Fetch the eventfd a channel owner serves from its hub socket.
 fn receive_eventfd_from_owner(topic_hash: u64) -> io::Result<RawFd> {
     let owner_path = shm_owner_path(topic_hash);
     let owner = std::fs::read_to_string(&owner_path)?;
     let owner = owner.trim();
-    if owner.is_empty() || owner.contains('/') {
+    if owner.is_empty() || owner.contains('/') || owner_pid_from_hub_name(owner).is_none() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid eventfd hub owner",
         ));
     }
-    let mut stream = connect_with_timeout(&format!("{}/{}", SHM_SOCKET_DIR, owner))?;
+    if let Some(pid) = owner_pid_from_hub_name(owner) {
+        if !owner_pid_is_alive(pid) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "eventfd owner process is gone",
+            ));
+        }
+    }
+    let hub_path = format!("{}/{}", SHM_SOCKET_DIR, owner);
+    if !std::path::Path::new(&hub_path).exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "eventfd owner hub socket is gone",
+        ));
+    }
+    let mut stream = connect_with_timeout(&hub_path)?;
     let socket = socket2::SockRef::from(&stream);
     socket.set_read_timeout(Some(SCM_HANDSHAKE_TIMEOUT))?;
     socket.set_write_timeout(Some(SCM_HANDSHAKE_TIMEOUT))?;
@@ -372,19 +409,25 @@ fn receive_eventfd_from_owner(topic_hash: u64) -> io::Result<RawFd> {
     }
 }
 
-/// Fetch an owner eventfd, tolerating a concurrent owner that has created the
-/// marker but not yet written its hub name.
+/// Fetch an owner eventfd, tolerating only an incomplete marker created by a
+/// concurrent owner that has not finished writing its hub name yet.
 fn receive_eventfd_from_owner_with_grace(topic_hash: u64) -> io::Result<RawFd> {
     let start = std::time::Instant::now();
     loop {
         match receive_eventfd_from_owner(topic_hash) {
             Ok(fd) => return Ok(fd),
-            Err(error) => {
-                if start.elapsed() >= OWNER_WRITE_GRACE {
-                    return Err(error);
-                }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::InvalidData
+                        | io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::WouldBlock
+                ) && start.elapsed() < OWNER_WRITE_GRACE =>
+            {
                 std::thread::sleep(Duration::from_millis(2));
             }
+            Err(error) => return Err(error),
         }
     }
 }
@@ -767,12 +810,18 @@ mod tests {
         let _ = std::fs::remove_file(shm_owner_path(topic));
 
         // A dead owner left its marker behind; the claim must clear it and
-        // take over instead of failing forever.
+        // take over immediately instead of waiting out the owner-write grace.
         std::fs::write(shm_owner_path(topic), "hub_999999.sock").unwrap();
+        let start = std::time::Instant::now();
         assert!(matches!(
             claim_or_receive_eventfd(&hub, topic, efd.as_raw_fd()).unwrap(),
             EventFdClaim::Owner
         ));
+        assert!(
+            start.elapsed() < OWNER_WRITE_GRACE / 2,
+            "stale owner recovery waited {:?}",
+            start.elapsed()
+        );
         assert!(hub.is_registered(topic));
 
         release_eventfd_claim(topic);

@@ -289,6 +289,10 @@ fn parse_port_range(value: &str) -> Option<(u16, u16)> {
 pub extern "C" fn qaxon_session_shutdown(session_id: u64) -> i32 {
     match with_session(session_id, |session| {
         session.request_shutdown();
+        // rmw_shutdown ends the ROS context; remove the session's discovery
+        // slot right away so graph queries do not keep showing nodes/topics
+        // from a context that has already shut down while the process lives.
+        session.unregister_from_daemon();
         Ok(())
     }) {
         Ok(()) => 0,
@@ -1274,6 +1278,60 @@ pub extern "C" fn qaxon_session_set_node_name(
     match sessions.get(&session_id) {
         Some(session) => {
             session.set_node_name(n, ns);
+            0
+        }
+        None => -1,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn qaxon_session_register_node(
+    session_id: u64,
+    name: *const c_char,
+    namespace_: *const c_char,
+) -> i32 {
+    if name.is_null() || namespace_.is_null() {
+        return -1;
+    }
+    let Ok(n) = (unsafe { CStr::from_ptr(name) }).to_str() else {
+        return -1;
+    };
+    let Ok(ns) = (unsafe { CStr::from_ptr(namespace_) }).to_str() else {
+        return -1;
+    };
+    let sessions = SESSIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match sessions.get(&session_id) {
+        Some(session) => {
+            session.register_node_name(n, ns);
+            0
+        }
+        None => -1,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn qaxon_session_unregister_node(
+    session_id: u64,
+    name: *const c_char,
+    namespace_: *const c_char,
+) -> i32 {
+    if name.is_null() || namespace_.is_null() {
+        return -1;
+    }
+    let Ok(n) = (unsafe { CStr::from_ptr(name) }).to_str() else {
+        return -1;
+    };
+    let Ok(ns) = (unsafe { CStr::from_ptr(namespace_) }).to_str() else {
+        return -1;
+    };
+    let sessions = SESSIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match sessions.get(&session_id) {
+        Some(session) => {
+            session.unregister_node_name(n, ns);
             0
         }
         None => -1,

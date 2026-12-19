@@ -43,7 +43,9 @@ rmw_node_t *rmw_create_node(rmw_context_t *context, const char *name,
     return NULL;
   }
 
-  qaxon_session_set_node_name(node_data->session_id, name, namespace_);
+  if (node_data->session_id != 0) {
+    qaxon_session_register_node(node_data->session_id, name, namespace_);
+  }
 
   return node;
 }
@@ -62,6 +64,10 @@ rmw_ret_t rmw_destroy_node(rmw_node_t *node) {
         rmw_ret_t _ret = rmw_destroy_guard_condition(nd->graph_gc);
         (void)_ret;
         nd->graph_gc = NULL;
+      }
+      if (nd->session_id != 0 && node->name && node->namespace_) {
+        qaxon_session_unregister_node(nd->session_id, node->name,
+                                      node->namespace_);
       }
       rmw_free(node->data);
     }

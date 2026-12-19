@@ -29,12 +29,19 @@ rmw_wait_set_t *rmw_create_wait_set(rmw_context_t *context,
   }
   ws_data->session_id = sid;
   ws_data->ws_handle = ws_handle;
-  ws_data->epfd = -1;
+  ws_data->epfd = epoll_create1(EPOLL_CLOEXEC);
   ws_data->event_monitor_fd = -1;
   ws_data->registered_count = 0;
+  if (ws_data->epfd < 0) {
+    qaxon_session_destroy_waitset(sid, (uint64_t)ws_handle);
+    rmw_free(ws_data);
+    RMW_SET_ERROR_MSG("failed to create epoll descriptor for wait set");
+    return NULL;
+  }
 
   rmw_wait_set_t *wait_set = rmw_wait_set_allocate();
   if (!wait_set) {
+    close(ws_data->epfd);
     qaxon_session_destroy_waitset(sid, (uint64_t)ws_handle);
     rmw_free(ws_data);
     RMW_SET_ERROR_MSG("failed to allocate wait set");
@@ -99,10 +106,7 @@ static bool add_epoll_fd_once(qaxon_waitset_data_t *ws, int fd, uintptr_t owner,
   }
   if (!already_registered) {
     if (ws->epfd < 0) {
-      ws->epfd = epoll_create1(0);
-      if (ws->epfd < 0) {
-        return false;
-      }
+      return false;
     }
     if (epoll_ctl(ws->epfd, EPOLL_CTL_ADD, fd, ev) < 0 && errno != EEXIST) {
       return false;
@@ -320,58 +324,11 @@ rmw_ret_t rmw_wait(rmw_subscriptions_t *subscriptions,
       }
     }
 
-    if (nfds == 0) {
-      for (size_t i = 0; i < sub_count; ++i) {
-        if (subscriptions->subscribers[i]) {
-          qaxon_subscription_data_t *ax_data =
-              static_cast<qaxon_subscription_data_t *>(
-                  subscriptions->subscribers[i]);
-          int avail = qaxon_session_data_available(
-              ax_data->session_id, ax_data->topic_name, ax_data->next_seq);
-          if (avail <= 0)
-            subscriptions->subscribers[i] = NULL;
-        }
-      }
-      for (size_t i = 0; i < svc_count; ++i) {
-        if (services->services[i]) {
-          qaxon_service_data_t *ax_data =
-              static_cast<qaxon_service_data_t *>(services->services[i]);
-          int avail = qaxon_session_service_request_data_available(
-              ax_data->session_id, ax_data->service_name, ax_data->next_seq);
-          if (avail <= 0)
-            services->services[i] = NULL;
-        }
-      }
-      for (size_t i = 0; i < cli_count; ++i) {
-        if (clients->clients[i]) {
-          qaxon_client_data_t *ax_data =
-              static_cast<qaxon_client_data_t *>(clients->clients[i]);
-          int avail = qaxon_session_service_response_data_available(
-              ax_data->session_id, ax_data->service_name, ax_data->next_seq);
-          if (avail <= 0)
-            clients->clients[i] = NULL;
-        }
-      }
-      if (!wait_timeout) {
-        for (;;) {
-          struct timespec req = {1, 0};
-          nanosleep(&req, nullptr);
-          if (wait_session_id != 0)
-            (void)qaxon_session_sync_routes(wait_session_id);
-        }
-      }
-      int64_t remaining_ms = wait_timeout->sec * 1000LL +
-                             (int64_t)(wait_timeout->nsec / 1000000LL);
-      if (remaining_ms < 0)
-        remaining_ms = 0;
-      while (remaining_ms > 0) {
-        int slice_ms = remaining_ms < 10 ? static_cast<int>(remaining_ms) : 10;
-        struct timespec req = {slice_ms / 1000, (slice_ms % 1000) * 1000000L};
-        nanosleep(&req, nullptr);
-        remaining_ms -= slice_ms;
-      }
-      return RMW_RET_TIMEOUT;
-    }
+    // When nfds == 0 (for example a wait set containing only QoS events with
+    // no event monitor fd yet), fall through to the generic bounded-epoll
+    // loop below. It sleeps in poll_cap_ms slices and probes SHM/event
+    // readiness between slices, so a finite timeout is honored and a late
+    // event or sample wakes the wait instead of being ignored.
   }
 
   // Cap polling to ensure periodic data_available checks catch
@@ -385,7 +342,23 @@ rmw_ret_t rmw_wait(rmw_subscriptions_t *subscriptions,
   // and treats any timeout as fatal.
   int poll_cap_ms = qaxon_wait_poll_cap_ms(svc_count > 0 || cli_count > 0);
 
-  // Non-destructive SHM readiness probe used between poll slices.
+  // Non-destructive readiness probe used between poll slices.
+  auto any_events_ready = [&]() -> bool {
+    if (!events) {
+      return false;
+    }
+    for (size_t i = 0; i < events->event_count; ++i) {
+      auto *event = static_cast<rmw_event_t *>(events->events[i]);
+      if (!event || !event->data) {
+        continue;
+      }
+      auto *ev = static_cast<qaxon_event_data_t *>(event->data);
+      if (qaxon_session_event_count(ev->session_id, ev->event_handle) > 0) {
+        return true;
+      }
+    }
+    return false;
+  };
   auto any_shm_data_ready = [&]() -> bool {
     for (size_t i = 0; i < sub_count; ++i) {
       if (subscriptions->subscribers[i]) {
@@ -453,7 +426,7 @@ rmw_ret_t rmw_wait(rmw_subscriptions_t *subscriptions,
       break; // fds ready
     if (wait_session_id != 0)
       (void)qaxon_session_sync_routes(wait_session_id);
-    if (any_shm_data_ready()) {
+    if (any_shm_data_ready() || any_events_ready()) {
       data_already_ready = true;
       break;
     }

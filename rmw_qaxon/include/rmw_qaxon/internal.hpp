@@ -184,6 +184,12 @@ extern int32_t qaxon_session_destroy(uint64_t session_id);
 extern int32_t qaxon_session_set_node_name(uint64_t session_id,
                                            const char *name,
                                            const char *namespace_);
+extern int32_t qaxon_session_register_node(uint64_t session_id,
+                                           const char *name,
+                                           const char *namespace_);
+extern int32_t qaxon_session_unregister_node(uint64_t session_id,
+                                             const char *name,
+                                             const char *namespace_);
 extern int32_t qaxon_session_register_graph_event_fd(uint64_t session_id,
                                                      int event_fd);
 extern int32_t qaxon_session_unregister_graph_event_fd(uint64_t session_id,

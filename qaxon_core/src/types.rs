@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64};
+use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicU8};
 
 pub use crate::qos::*;
 
@@ -119,10 +119,95 @@ pub struct RingReaderSlot {
 
 /// Shared-memory ring layout version. Bump when the header/metadata/payload
 /// layout changes; stale segments are recreated instead of misread.
-pub const RING_LAYOUT_VERSION: u32 = 2;
+pub const RING_LAYOUT_VERSION: u32 = 3;
+
+pub const SOURCE_QOS_VALID: u8 = 0x80;
+pub const SOURCE_QOS_RELIABLE: u8 = 0x01;
+pub const SOURCE_QOS_TRANSIENT_LOCAL: u8 = 0x02;
+pub const SOURCE_QOS_LIVELINESS_SHIFT: u8 = 2;
+pub const SOURCE_QOS_LIVELINESS_MASK: u8 = 0x03;
+
+/// Compact offered-QoS metadata stored with a ring sample so same-host
+/// subscribers can reject samples from incompatible publishers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SourceQos {
+    pub tag: u8,
+    pub deadline_ns: u64,
+    pub lifespan_ns: u64,
+    pub lease_ns: u64,
+}
+
+fn duration_ns_or_max(duration: Option<std::time::Duration>) -> u64 {
+    match duration {
+        None => u64::MAX,
+        Some(d) => d.as_nanos().min(u64::MAX as u128) as u64,
+    }
+}
+
+impl SourceQos {
+    pub fn from_qos_profile(qos: &QosProfile) -> Self {
+        let mut tag = SOURCE_QOS_VALID;
+        if qos.reliability == Reliability::Reliable {
+            tag |= SOURCE_QOS_RELIABLE;
+        }
+        if qos.durability == Durability::TransientLocal {
+            tag |= SOURCE_QOS_TRANSIENT_LOCAL;
+        }
+        let liveliness = match qos.liveliness {
+            Liveliness::ManualByParticipant => 1u8,
+            Liveliness::ManualByTopic => 2u8,
+            Liveliness::Automatic | Liveliness::Unknown => 0u8,
+        };
+        tag |= (liveliness & SOURCE_QOS_LIVELINESS_MASK) << SOURCE_QOS_LIVELINESS_SHIFT;
+        Self {
+            tag,
+            deadline_ns: duration_ns_or_max(qos.deadline),
+            lifespan_ns: duration_ns_or_max(qos.lifespan),
+            lease_ns: duration_ns_or_max(qos.liveliness_lease_duration),
+        }
+    }
+
+    pub fn is_compatible_with(&self, subscription: &QosProfile) -> bool {
+        if (self.tag & SOURCE_QOS_VALID) == 0 {
+            return true;
+        }
+        if subscription.reliability == Reliability::Reliable
+            && (self.tag & SOURCE_QOS_RELIABLE) == 0
+        {
+            return false;
+        }
+        if subscription.durability == Durability::TransientLocal
+            && (self.tag & SOURCE_QOS_TRANSIENT_LOCAL) == 0
+        {
+            return false;
+        }
+        let offered_liveliness =
+            (self.tag >> SOURCE_QOS_LIVELINESS_SHIFT) & SOURCE_QOS_LIVELINESS_MASK;
+        let requested_liveliness = match subscription.liveliness {
+            Liveliness::ManualByParticipant => 1u8,
+            Liveliness::ManualByTopic => 2u8,
+            Liveliness::Automatic | Liveliness::Unknown => 0u8,
+        };
+        if offered_liveliness < requested_liveliness {
+            return false;
+        }
+        // Deadline and liveliness lease are offered <= requested; lifespan is
+        // offered >= requested. Infinite is represented by u64::MAX.
+        if self.deadline_ns > duration_ns_or_max(subscription.deadline) {
+            return false;
+        }
+        if self.lease_ns > duration_ns_or_max(subscription.liveliness_lease_duration) {
+            return false;
+        }
+        if self.lifespan_ns < duration_ns_or_max(subscription.lifespan) {
+            return false;
+        }
+        true
+    }
+}
 
 /// Per-slot metadata kept in a separate array so the payload region is one
-/// contiguous byte range and can be mapped twice for wrap-free spans.
+/// contiguous byte range.
 #[derive(Debug, Default)]
 #[repr(C)]
 pub struct SlotMeta {
@@ -130,6 +215,13 @@ pub struct SlotMeta {
     pub len: AtomicU32,
     pub _padding: u32,
     pub timestamp: AtomicI64,
+    /// Packed offered-QoS flags; bit 7 marks the sample as tagged.
+    pub source_tag: AtomicU8,
+    /// Offered deadline/lifespan/liveliness-lease in nanoseconds
+    /// (u64::MAX for infinite).
+    pub source_deadline_ns: AtomicU64,
+    pub source_lifespan_ns: AtomicU64,
+    pub source_lease_ns: AtomicU64,
 }
 
 #[derive(Debug)]
@@ -165,6 +257,48 @@ pub struct SubscriptionHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_source_qos_filters_incompatible_subscriptions() {
+        let reliable_volatile = QosProfile::default_command();
+        let source = SourceQos::from_qos_profile(&reliable_volatile);
+        assert!(source.is_compatible_with(&reliable_volatile));
+
+        let mut best_effort_sub = reliable_volatile;
+        best_effort_sub.reliability = Reliability::BestEffort;
+        assert!(source.is_compatible_with(&best_effort_sub));
+
+        let best_effort_pub = QosProfile::default_sensor();
+        let best_source = SourceQos::from_qos_profile(&best_effort_pub);
+        assert!(!best_source.is_compatible_with(&reliable_volatile));
+
+        let mut transient_sub = reliable_volatile;
+        transient_sub.durability = Durability::TransientLocal;
+        assert!(!source.is_compatible_with(&transient_sub));
+
+        let mut transient_pub = reliable_volatile;
+        transient_pub.durability = Durability::TransientLocal;
+        let tl_source = SourceQos::from_qos_profile(&transient_pub);
+        assert!(tl_source.is_compatible_with(&transient_sub));
+
+        let mut deadline_sub = reliable_volatile;
+        deadline_sub.deadline = Some(std::time::Duration::from_millis(50));
+        assert!(!source.is_compatible_with(&deadline_sub));
+        let mut deadline_pub = reliable_volatile;
+        deadline_pub.deadline = Some(std::time::Duration::from_millis(25));
+        assert!(SourceQos::from_qos_profile(&deadline_pub).is_compatible_with(&deadline_sub));
+
+        let mut manual_sub = reliable_volatile;
+        manual_sub.liveliness = Liveliness::ManualByTopic;
+        assert!(!source.is_compatible_with(&manual_sub));
+
+        let mut finite_lifespan_pub = reliable_volatile;
+        finite_lifespan_pub.lifespan = Some(std::time::Duration::from_millis(100));
+        let mut long_lifespan_sub = reliable_volatile;
+        long_lifespan_sub.lifespan = Some(std::time::Duration::from_millis(500));
+        assert!(!SourceQos::from_qos_profile(&finite_lifespan_pub)
+            .is_compatible_with(&long_lifespan_sub));
+    }
 
     #[test]
     fn test_entity_types() {

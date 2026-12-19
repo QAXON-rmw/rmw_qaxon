@@ -19,18 +19,29 @@ source "install/setup.bash"
 
 export RMW_IMPLEMENTATION=rmw_qaxon
 export ROS_DOMAIN_ID=211
-export AXON_DAEMON_PATH="${AXON_DAEMON_PATH:-$PWD/install/rmw_qaxon/lib/axon_daemon}"
+export QAXON_DAEMON_PATH="${QAXON_DAEMON_PATH:-$PWD/install/rmw_qaxon/lib/qaxon_daemon}"
 
 log_dir="$(mktemp -d)"
-cleanup() { pkill -x axon_daemon 2>/dev/null || true; pkill -f demo_nodes_cpp 2>/dev/null || true; }
+cleanup() {
+  pkill -x qaxon_broker 2>/dev/null || true
+  pkill -x qaxon_daemon 2>/dev/null || true
+  pkill -f demo_nodes_cpp 2>/dev/null || true
+  pkill -f "ros2cli.daemon.daemonize.*--ros-domain-id ${ROS_DOMAIN_ID}" \
+    2>/dev/null || true
+}
 trap cleanup EXIT
 fail() { echo "::error::rmw_qaxon functional test failed: $1"; exit 1; }
 
 reset_state() {
   pkill -f demo_nodes_cpp 2>/dev/null || true
-  pkill -x axon_daemon 2>/dev/null || true
-  rm -f /tmp/axon_daemon.pid /dev/shm/axon_daemon \
-    /dev/shm/axon_domain_*_topic_* /dev/shm/axon_topic_* 2>/dev/null || true
+  pkill -x qaxon_broker 2>/dev/null || true
+  pkill -x qaxon_daemon 2>/dev/null || true
+  pkill -f "ros2cli.daemon.daemonize.*--ros-domain-id ${ROS_DOMAIN_ID}" \
+    2>/dev/null || true
+  rm -f /tmp/qaxon_daemon.pid /tmp/qaxon_daemon-*.start.lock \
+    /dev/shm/qaxon_daemon /dev/shm/qaxon_domain_*_topic_* \
+    /dev/shm/qaxon_topic_* /dev/shm/qaxon_broker_* 2>/dev/null || true
+  rm -rf /tmp/qaxon_shm-* 2>/dev/null || true
   sleep 1
 }
 

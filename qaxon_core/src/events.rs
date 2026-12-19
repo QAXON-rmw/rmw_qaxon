@@ -278,7 +278,11 @@ impl EventMonitor {
             }
         } else {
             for ((_eh, th, gid), (_dl, last, was_expired)) in monitors.iter_mut() {
-                if *th == topic_hash && *gid == publisher_gid {
+                // A monitor registered with gid 0 watches the whole topic
+                // (for example a subscription deadline). Any publisher on the
+                // topic must reset it, not only a publisher whose specific
+                // GID matches.
+                if *th == topic_hash && (*gid == publisher_gid || *gid == 0) {
                     *last = now;
                     *was_expired = false;
                 }
@@ -545,6 +549,27 @@ mod tests {
         monitor.check_liveliness();
         let (count, _, _, _) = monitor.take_event(handle).unwrap();
         assert_eq!(count, 1);
+        monitor.destroy_event(handle);
+    }
+
+    #[test]
+    fn wildcard_topic_deadline_monitor_resets_on_specific_publisher() {
+        let monitor = EventMonitor::new().unwrap();
+        let handle = monitor.create_event(EventKind::DeadlineMissed);
+        monitor.register_deadline_monitor(handle, 77, 0, Duration::from_millis(1));
+        {
+            let mut monitors = monitor.deadline_monitors.write().unwrap();
+            for (_k, (_dl, last, _we)) in monitors.iter_mut() {
+                *last = Instant::now() - Duration::from_secs(10);
+            }
+        }
+        // A real publisher's GID is non-zero; the wildcard monitor must reset.
+        monitor.update_deadline_publish_time(77, 0x1234_5678_9abc_def0);
+        monitor.check_deadlines();
+        assert!(
+            monitor.take_event(handle).is_none(),
+            "wildcard deadline monitor must reset when its topic publishes"
+        );
         monitor.destroy_event(handle);
     }
 
