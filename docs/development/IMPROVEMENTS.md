@@ -240,9 +240,9 @@ help are recorded as rejected.
    encryption, CRL/OCSP revocation, runtime permission/TLS reload, and DDS
    partition criteria aligned with [`CRYPTOGRAPHY.md`](../security/CRYPTOGRAPHY.md)
    and [`SECURITY_ROADMAP.md`](../security/SECURITY_ROADMAP.md). Remaining gaps
-   are online/delta revocation and live-connection teardown, `<data_tags>` and
-   other metadata-only DDS policy extensions, post-quantum signatures, and hard
-   same-UID isolation.
+   include delta CRLs/OCSP responder hosting and push revocation updates,
+   periodic revalidation of untracked live connections, `<data_tags>`/named DDS
+   partition selection, post-quantum signatures, and hard same-UID isolation.
 4. **mDNS edge cases.** mDNS cannot cross AP client isolation or a network
    that drops 5353; those need a seed service or relay. Nested/array `%N`
    content filters are now supported; unsupported fields fail closed.

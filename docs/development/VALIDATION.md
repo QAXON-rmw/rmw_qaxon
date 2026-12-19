@@ -10,9 +10,9 @@ out of this repository.
 - The Rust unit and deterministic integration suites pass. The CI integration
   set covers SHM, SHM payload/metadata encryption and per-enclave key discovery,
   encryption opt-out/key hardening, audit logging, mTLS and pinned QUIC/TCP
-  handshakes (positive and negative), CRL/OCSP enforcement, runtime TLS reload,
-  authenticated discovery HELLOs, keystore permission hot reload/fail-closed
-  updates, daemon discovery, daemon-restart registration recovery, session
+  handshakes (positive and negative), CRL/OCSP and online CRL/OCSP enforcement,
+  runtime TLS reload with active-link teardown, authenticated discovery HELLOs
+  with OCSP enforcement, keystore permission hot reload/fail-closed updates, daemon discovery, daemon-restart registration recovery, session
   APIs, external-PSK QKD, QUIC transport, stall recovery, and the broker
   link/bridge/gateway/integration/lifecycle/registry paths.
 - One timing-sensitive cross-session test remains explicitly ignored unless an
@@ -114,8 +114,8 @@ out of this repository.
   Structural ring header fields remain plaintext, and same-UID processes can
   read keystore keys; hard isolation between mutually hostile same-user
   processes still requires OS separation. Cross-host mTLS/broker security is
-  covered by Rust QUIC/TCP handshake tests (including CRL/OCSP, reload, and HELLO
-  verification), the single-host live SROS2 security script, and the privileged
+  covered by Rust QUIC/TCP handshake tests (including CRL/OCSP, online
+  revocation fetch, reload/teardown, and HELLO verification), the single-host live SROS2 security script, and the privileged
   two-host mTLS script on Jazzy.
 - QKD tests use the ETSI QKD 014 API and simulator credentials; they do not
   represent a physical QKD link.

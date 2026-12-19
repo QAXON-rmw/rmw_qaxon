@@ -55,14 +55,17 @@ AES-256-GCM with a per-user or per-enclave key. See
   identity; without `QAXON_TLS_*` or a keystore, active man-in-the-middle
   protection is not provided. A startup warning identifies this mode.
 - **Zero-config classic discovery remains unauthenticated.** When TLS
-  credentials are configured, discovery HELLOs are signed and verified; without
-  TLS material, classic HELLO metadata can be spoofed and must be treated as a
-  discovery hint. QKD bootstrap HELLOs before the session PSK exists are hints
+  credentials are configured, discovery HELLOs are signed, verified, capped at
+  16 KiB, and carry OCSP staples when OCSP is required; without TLS material,
+  classic HELLO metadata can be spoofed and must be treated as a discovery hint.
+  QKD bootstrap HELLOs/control datagrams before the session PSK exists are hints
   authenticated later by the QUIC PSK handshake.
-- **Revocation and rotation are local, poll-based, and do not tear down existing
-  connections.** CRL/OCSP are enforced from configured local files and stapled
-  responses without online fetching or delta CRLs. Malformed reloads fail closed
-  for new handshakes; existing peers stay connected until reconnect.
+- **Revocation and rotation have bounded limits.** Configured CRLs, stapled
+  OCSP, and opt-in online CRL distribution-point/AIA OCSP fetching are enforced;
+  delta CRLs, responder hosting, and push updates are absent. Changed TLS
+  material closes tracked connections and forces re-authentication, but an
+  established untracked connection or a certificate that simply expires is not
+  periodically revalidated and file watching remains poll-based.
 - **Same-UID SHM isolation is not a cryptographic enclave boundary.** Keystore
   key files are readable by processes running as the same Unix user, and those
   processes can map rings or override the enclave selector. Metadata encryption

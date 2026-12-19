@@ -74,9 +74,11 @@ set changes.
 | `QAXON_TLS_ENCLAVE` | — | Enclave path whose `cert.pem`/`key.pem` and `key.pem`-derived SHM key are used in keystore mode. `rmw_init` sets it from the selected enclave when unset. |
 | `QAXON_TLS_CRL_FILE` | — | PEM bundle or DER CRL enforced in every TLS verifier (CA, SROS2 CN-fallback, and pinned-only paths). Every non-root peer-chain certificate must be covered by a currently valid issuer-signed CRL; revoked/expired/missing/unrelated CRLs fail closed. |
 | `QAXON_TLS_OCSP_RESPONSE_FILE` | — | DER OCSP response stapled by a TLS server for its own leaf certificate. Validated at startup (signature, `GOOD` status, `thisUpdate`/`nextUpdate`) and checked by clients during handshakes. |
-| `QAXON_TLS_REQUIRE_OCSP` | unset | `1`/`true`/`yes`/`on` makes TLS clients reject servers that do not staple a valid OCSP response. |
+| `QAXON_TLS_REQUIRE_OCSP` | unset | `1`/`true`/`yes`/`on` makes TLS clients reject servers that do not staple a valid OCSP response; signed discovery HELLOs must also carry and validate a staple. |
+| `QAXON_TLS_ONLINE_REVOCATION` | unset | `1` fetches CRLs/OCSP from certificate HTTP(S) distribution points and AIA responder URLs (bounded, cached, fail-closed if neither yields valid revocation material). Certificate-controlled URLs are contacted, so restrict egress. |
+| `QAXON_TLS_REVOCATION_CACHE_SECS` | `300` | Cache lifetime for online CRL/OCSP fetches in seconds (`0` disables caching). |
 | `QAXON_STRICT_KEY_PERMISSIONS` | unset | `1` rejects private key files with any group/other permission bits (mode stricter than `0600`); without it, such files emit `insecure_key_permissions`. |
-| `QAXON_SECURITY_RELOAD_MS` | `250` | Poll interval in milliseconds (`0`-`60000`) for content-fingerprinting SROS2 keystore files in active policies. `qaxon_daemon`/`qaxon_broker` also check TLS listener files roughly once per second. Malformed or removed files fail closed until valid. |
+| `QAXON_SECURITY_RELOAD_MS` | `250` | Poll interval in milliseconds (`0`-`60000`) for content-fingerprinting SROS2 keystore files in active policies. `qaxon_daemon`/`qaxon_broker` listeners and direct session/bulk paths also check TLS files roughly once per second. Malformed or removed files fail closed until valid. |
 | `QAXON_SHM_ENCRYPTION` | `1` | Encrypt local SHM payload spans, creator enclave/direction metadata, and per-slot timestamps/source QoS/GIDs with ChaCha20-Poly1305 or AES-256-GCM (`QAXON_QUIC_CIPHER`) in layout v7. `0`/`off`/`false`/`no`/`none` disables it for diagnostics. Structural ring header fields, key id, and ring/topic names remain plaintext. Encrypted/plaintext or key-mismatched rings are rejected. |
 | `QAXON_SHM_KEY_FILE` | `/tmp/qaxon_shm_key-<uid>` | Per-user 32-byte SHM key seed used outside keystore mode. Created atomically with mode `0600` and owner checks; symlinks and non-owned files are rejected. In keystore mode per-enclave keys are derived from `enclaves/<enclave>/key.pem` and attaching endpoints discover the matching key by the ring header key id. |
 | `QAXON_AUDIT_LOG` | — | Optional append-only audit log for peer rejections, graph-sync rejections, failed TLS/keystore reloads, insecure key permissions, SHM/tamper/key denials, and permission denials. |
@@ -140,18 +142,23 @@ ROS action topics (`rt/...`, `rq/...Request`, `rr/...Reply`), so policies that
 allow them work without a special-case parser. `<partitions>` criteria are
 enforced against QAXON's default DDS partition `""` (a pattern that does not
 match `""` denies that direction); `<data_tags>` and unsupported metadata
-criteria are rejected fail-closed. Keystore files are content-fingerprinted and
-hot-reloaded every `QAXON_SECURITY_RELOAD_MS`; malformed/tampered updates make
-active policies deny until valid files return.
+criteria are rejected fail-closed. Keystore files are content-fingerprinted and hot-reloaded every
+`QAXON_SECURITY_RELOAD_MS`; malformed governance/permissions/signatures fail
+the whole keystore closed, while malformed/expired/mismatched cert/key material
+fails only the affected enclave closed so unrelated valid enclaves continue.
 
 `QAXON_TLS_CRL_FILE` and `QAXON_TLS_OCSP_RESPONSE_FILE` add revocation checks:
 CRLs must cover every non-root peer-chain certificate, and server-stapled OCSP
 responses are validated on both sides (`QAXON_TLS_REQUIRE_OCSP=1` requires the
-staple on clients). `qaxon_daemon` and `qaxon_broker` listener TLS credentials
-and broker TCP/TLS link configurations reload when these files or CA/cert/key
-change; malformed or removed reloads disable new handshakes fail-closed. Signed
-discovery HELLOs are mandatory in classic mode whenever TLS is configured, and
-unsigned/tampered HELLOs are rejected and audited.
+staple on clients). `qaxon_daemon` and `qaxon_broker` listener TLS credentials, broker TCP/TLS link
+configurations, and direct session/bulk TLS contexts reload when these files or
+CA/cert/key change; changed/rejected reloads close tracked active connections
+so peers re-authenticate, and malformed or removed reloads disable new
+handshakes fail-closed. Signed discovery HELLOs are mandatory in classic mode
+whenever TLS is configured, carry an OCSP staple when configured, and are capped
+at 16 KiB; unsigned/tampered/oversized HELLOs are rejected and audited.
+`QAXON_TLS_ONLINE_REVOCATION=1` adds lazily fetched CRL distribution-point and
+AIA OCSP checks with cache/fail-closed behavior.
 
 ### Local SHM encryption and audit
 

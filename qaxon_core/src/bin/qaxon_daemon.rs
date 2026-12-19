@@ -636,6 +636,29 @@ impl Drop for ActiveConnectionGuard {
     }
 }
 
+type ActivePeerConnections = Arc<Mutex<std::collections::HashMap<u64, quinn::Connection>>>;
+
+struct ActiveQuicConnectionGuard {
+    id: u64,
+    connections: ActivePeerConnections,
+}
+
+impl Drop for ActiveQuicConnectionGuard {
+    fn drop(&mut self) {
+        self.connections.lock().unwrap().remove(&self.id);
+    }
+}
+
+fn close_active_peer_connections(connections: &ActivePeerConnections, reason: &'static [u8]) {
+    let snapshot: Vec<quinn::Connection> = {
+        let connections = connections.lock().unwrap();
+        connections.values().cloned().collect()
+    };
+    for connection in snapshot {
+        connection.close((0u32).into(), reason);
+    }
+}
+
 impl PidFileLock {
     fn acquire(path: &str) -> Result<Self, String> {
         use std::io::Write;
@@ -2295,6 +2318,9 @@ fn main() {
     // Bound the number of concurrently served peer connections so a flood of
     // QUIC connections cannot pin unbounded tasks/streams in the daemon.
     let active_connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let active_peer_connections: ActivePeerConnections =
+        Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let peer_connections_thread = active_peer_connections.clone();
     std::thread::spawn(move || {
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime for daemon QUIC");
         let _guard = rt.enter();
@@ -2313,11 +2339,27 @@ fn main() {
             while r4.load(Ordering::SeqCst) {
                 if last_tls_reload.elapsed() >= Duration::from_secs(1) {
                     last_tls_reload = std::time::Instant::now();
-                    if let Err(error) = qaxon_core::security_config::reload_quic_server_tls(
+                    match qaxon_core::security_config::reload_quic_server_tls(
                         &daemon_endpoint,
                         &mut tls_reload_state,
                     ) {
-                        eprintln!("qaxon_daemon: TLS reload rejected: {error}");
+                        Ok(false) => {}
+                        Ok(true) => {
+                            // Force existing peers through a fresh handshake so
+                            // rotated or revoked credentials take effect on
+                            // already-established connections.
+                            close_active_peer_connections(
+                                &peer_connections_thread,
+                                b"TLS credentials reloaded",
+                            );
+                        }
+                        Err(error) => {
+                            eprintln!("qaxon_daemon: TLS reload rejected: {error}");
+                            close_active_peer_connections(
+                                &peer_connections_thread,
+                                b"TLS credentials rejected",
+                            );
+                        }
                     }
                 }
                 match tokio::time::timeout(Duration::from_secs(1), daemon_endpoint.accept()).await {
@@ -2328,6 +2370,7 @@ fn main() {
                         let tls_auth = tls_auth_accept;
                         let local_daemon_id = local_daemon_id_accept;
                         let active = active_connections.clone();
+                        let peer_connections = peer_connections_thread.clone();
                         tokio::spawn(async move {
                             let prev = active.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             if prev >= 64 {
@@ -2338,6 +2381,15 @@ fn main() {
                             match incoming.await {
                                 Ok(connection) => {
                                     eprintln!("qaxon_daemon: peer QUIC connection accepted");
+                                    let connection_id = connection.stable_id() as u64;
+                                    peer_connections
+                                        .lock()
+                                        .unwrap()
+                                        .insert(connection_id, connection.clone());
+                                    let _connection_guard = ActiveQuicConnectionGuard {
+                                        id: connection_id,
+                                        connections: peer_connections.clone(),
+                                    };
                                     let peer_identity = qaxon_core::security_config::peer_identity_from_connection(&connection);
                                     let authenticated_peer = if tls_auth {
                                         match peer_identity.as_ref() {

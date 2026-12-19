@@ -964,8 +964,18 @@ impl Session {
             let bulk = {
                 let mut slot = self.direct_bulk.lock().unwrap();
                 if slot.is_none() {
+                    // The remote broker authenticates this peer against the
+                    // host certificate-derived daemon id, not the session node
+                    // id. Use the live discovery segment's daemon id when
+                    // gateway mode is active.
+                    let local_daemon_id = self
+                        .daemon_shm
+                        .as_ref()
+                        .map(|shm| shm.header().daemon_id)
+                        .filter(|id| *id != 0)
+                        .unwrap_or(self.node_id);
                     *slot = crate::session::direct::DirectBulk::new(
-                        self.node_id,
+                        local_daemon_id,
                         self.domain_id,
                         config.transport,
                     )

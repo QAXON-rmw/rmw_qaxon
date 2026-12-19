@@ -4,12 +4,14 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use glob::Pattern;
 use openssl::asn1::Asn1Time;
 use openssl::hash::MessageDigest;
-use openssl::ocsp::{OcspCertId, OcspCertStatus, OcspFlag, OcspResponse, OcspResponseStatus};
+use openssl::ocsp::{
+    OcspCertId, OcspCertStatus, OcspFlag, OcspRequest, OcspResponse, OcspResponseStatus,
+};
 use openssl::pkcs7::{Pkcs7, Pkcs7Flags};
 use openssl::pkey::{PKey, Private};
 use openssl::sign::{Signer, Verifier};
@@ -208,6 +210,10 @@ pub struct TlsCredentials {
     pub ocsp_response: Vec<u8>,
     /// Reject peers that do not present a valid OCSP response.
     pub require_ocsp: bool,
+    /// Fetch CRLs/OCSP responses from certificate CRL distribution points and
+    /// AIA OCSP URLs, caching results and failing closed if no valid revocation
+    /// material can be obtained.
+    pub online_revocation: bool,
     /// SROS2 certificates carry the enclave in CN and no DNS SAN; permit a
     /// verified chain with a CN beginning `/` when normal name validation fails.
     pub allow_cn_fallback: bool,
@@ -249,6 +255,7 @@ impl TlsCredentials {
             .transpose()?
             .unwrap_or_default();
         let require_ocsp = env_flag("QAXON_TLS_REQUIRE_OCSP");
+        let online_revocation = env_flag("QAXON_TLS_ONLINE_REVOCATION");
 
         if let Some(ca_path) = ca_file {
             let cert_path = cert_file.ok_or_else(|| {
@@ -272,6 +279,7 @@ impl TlsCredentials {
                 crls,
                 ocsp_response,
                 require_ocsp,
+                online_revocation,
                 allow_cn_fallback: false,
                 pinned_only: false,
             };
@@ -328,6 +336,7 @@ impl TlsCredentials {
                 crls,
                 ocsp_response,
                 require_ocsp,
+                online_revocation,
                 allow_cn_fallback: true,
                 pinned_only: false,
             };
@@ -359,6 +368,7 @@ impl TlsCredentials {
                 crls,
                 ocsp_response,
                 require_ocsp,
+                online_revocation,
                 allow_cn_fallback: false,
                 pinned_only: true,
             };
@@ -372,9 +382,9 @@ impl TlsCredentials {
                     .into(),
             );
         }
-        if !crls.is_empty() || !ocsp_response.is_empty() || require_ocsp {
+        if !crls.is_empty() || !ocsp_response.is_empty() || require_ocsp || online_revocation {
             return Err(
-                "QAXON_TLS_CRL_FILE, QAXON_TLS_OCSP_RESPONSE_FILE, and QAXON_TLS_REQUIRE_OCSP require configured TLS trust material (QAXON_TLS_CA_FILE/CERT_FILE/KEY_FILE, QAXON_TLS_PINNED_SHA256, or ROS_SECURITY_KEYSTORE)"
+                "QAXON_TLS_CRL_FILE, QAXON_TLS_OCSP_RESPONSE_FILE, QAXON_TLS_REQUIRE_OCSP, and QAXON_TLS_ONLINE_REVOCATION require configured TLS trust material (QAXON_TLS_CA_FILE/CERT_FILE/KEY_FILE, QAXON_TLS_PINNED_SHA256, or ROS_SECURITY_KEYSTORE)"
                     .into(),
             );
         }
@@ -411,6 +421,7 @@ impl TlsCredentials {
             pins: self.pins.clone(),
             crls: self.crls.clone(),
             require_ocsp: self.require_ocsp,
+            online_revocation: self.online_revocation,
             allow_cn_fallback: self.allow_cn_fallback,
         }))
     }
@@ -439,6 +450,7 @@ impl TlsCredentials {
             provider,
             pins: self.pins.clone(),
             crls: self.crls.clone(),
+            online_revocation: self.online_revocation,
         }))
     }
 
@@ -824,6 +836,318 @@ fn validate_ocsp_response(
     Ok(())
 }
 
+const MAX_REVOCATION_RESPONSE_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone)]
+struct CachedRevocationFetch {
+    fetched: Instant,
+    result: Result<Vec<u8>, String>,
+}
+
+fn revocation_fetch_cache() -> &'static Mutex<HashMap<String, CachedRevocationFetch>> {
+    static CACHE: std::sync::OnceLock<Mutex<HashMap<String, CachedRevocationFetch>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn revocation_cache_ttl() -> Duration {
+    let secs = std::env::var("QAXON_TLS_REVOCATION_CACHE_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(300)
+        .clamp(0, 86_400);
+    Duration::from_secs(secs)
+}
+
+fn fetch_revocation_url(url: &str, request_body: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    let url = url.to_string();
+    let request_body = request_body.map(|body| body.to_vec());
+    let worker = std::thread::Builder::new()
+        .name("qaxon-revocation-fetch".into())
+        .spawn(move || -> Result<Vec<u8>, String> {
+            crate::quic_transport::install_quic_crypto();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| format!("create revocation fetch runtime: {error}"))?;
+            runtime.block_on(async move {
+                let client = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(5))
+                    .connect_timeout(Duration::from_secs(2))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .map_err(|error| format!("create revocation HTTP client: {error}"))?;
+                let response = if let Some(body) = request_body {
+                    client
+                        .post(&url)
+                        .header(reqwest::header::CONTENT_TYPE, "application/ocsp-request")
+                        .header(reqwest::header::ACCEPT, "application/ocsp-response")
+                        .body(body)
+                        .send()
+                        .await
+                } else {
+                    client
+                        .get(&url)
+                        .header(
+                            reqwest::header::ACCEPT,
+                            "application/pkix-crl, application/x-pem-file, */*",
+                        )
+                        .send()
+                        .await
+                }
+                .map_err(|error| format!("fetch {url}: {error}"))?;
+                let status = response.status();
+                if !status.is_success() {
+                    return Err(format!("fetch {url}: HTTP {status}"));
+                }
+                let bytes = response
+                    .bytes()
+                    .await
+                    .map_err(|error| format!("read revocation response {url}: {error}"))?;
+                if bytes.len() > MAX_REVOCATION_RESPONSE_BYTES {
+                    return Err(format!(
+                        "revocation response from {url} exceeds {MAX_REVOCATION_RESPONSE_BYTES} bytes"
+                    ));
+                }
+                Ok(bytes.to_vec())
+            })
+        })
+        .map_err(|error| format!("spawn revocation fetch worker: {error}"))?;
+    worker
+        .join()
+        .map_err(|_| "revocation fetch worker panicked".to_string())?
+}
+
+fn fetch_revocation_cached(url: &str, request_body: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    let ttl = revocation_cache_ttl();
+    let key = match request_body {
+        Some(body) => format!("ocsp:{}:{:02x?}", url, sha256_fingerprint(body)),
+        None => format!("crl:{url}"),
+    };
+    if !ttl.is_zero() {
+        let cache = revocation_fetch_cache().lock().unwrap();
+        if let Some(entry) = cache.get(&key) {
+            if entry.fetched.elapsed() < ttl {
+                return entry.result.clone();
+            }
+        }
+    }
+    let result = fetch_revocation_url(url, request_body);
+    if !ttl.is_zero() {
+        revocation_fetch_cache().lock().unwrap().insert(
+            key,
+            CachedRevocationFetch {
+                fetched: Instant::now(),
+                result: result.clone(),
+            },
+        );
+    }
+    result
+}
+
+fn parse_crl_bundle(bytes: &[u8], source: &str) -> Result<Vec<Vec<u8>>, String> {
+    let mut crls = Vec::new();
+    if bytes
+        .windows(b"-----BEGIN".len())
+        .any(|window| window == b"-----BEGIN")
+    {
+        for crl in CertificateRevocationListDer::pem_slice_iter(bytes) {
+            let crl = crl.map_err(|error| format!("parse CRL from {source}: {error}"))?;
+            X509Crl::from_der(crl.as_ref())
+                .map_err(|error| format!("parse CRL from {source}: {error}"))?;
+            crls.push(crl.as_ref().to_vec());
+        }
+    } else if !bytes.is_empty() {
+        X509Crl::from_der(bytes)
+            .map_err(|error| format!("parse DER CRL from {source}: {error}"))?;
+        crls.push(bytes.to_vec());
+    }
+    if crls.is_empty() {
+        return Err(format!(
+            "revocation response from {source} contains no CRLs"
+        ));
+    }
+    Ok(crls)
+}
+
+fn certificate_crl_urls(cert_der: &[u8]) -> Vec<String> {
+    let Ok(cert) = X509::from_der(cert_der) else {
+        return Vec::new();
+    };
+    let Some(points) = cert.crl_distribution_points() else {
+        return Vec::new();
+    };
+    let mut urls = Vec::new();
+    for point in points {
+        let Some(name) = point.distpoint() else {
+            continue;
+        };
+        let Some(fullname) = name.fullname() else {
+            continue;
+        };
+        for general_name in fullname {
+            let Some(uri) = general_name.uri() else {
+                continue;
+            };
+            if (uri.starts_with("http://") || uri.starts_with("https://"))
+                && !urls.iter().any(|existing| existing == uri)
+            {
+                urls.push(uri.to_string());
+            }
+        }
+    }
+    urls
+}
+
+fn online_crls_for_chain(
+    leaf_der: &[u8],
+    intermediates: &[Vec<u8>],
+) -> Result<Vec<Vec<u8>>, String> {
+    let mut urls = certificate_crl_urls(leaf_der);
+    for cert in intermediates {
+        for url in certificate_crl_urls(cert) {
+            if !urls.contains(&url) {
+                urls.push(url);
+            }
+        }
+    }
+    if urls.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut crls = Vec::new();
+    let mut errors = Vec::new();
+    for url in urls {
+        match fetch_revocation_cached(&url, None).and_then(|bytes| parse_crl_bundle(&bytes, &url)) {
+            Ok(mut fetched) => crls.append(&mut fetched),
+            Err(error) => errors.push(error),
+        }
+    }
+    if crls.is_empty() && !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+    Ok(crls)
+}
+
+fn issuer_for_certificate(
+    cert: &X509,
+    intermediates: &[Vec<u8>],
+    roots_der: &[Vec<u8>],
+) -> Result<X509, String> {
+    let issuer_name = x509_name_der(cert.issuer_name())?;
+    if issuer_name == x509_name_der(cert.subject_name())? {
+        return Ok(cert.clone());
+    }
+    for der in intermediates.iter().chain(roots_der.iter()) {
+        let candidate = X509::from_der(der)
+            .map_err(|error| format!("parse issuer certificate for OCSP: {error}"))?;
+        if x509_name_der(candidate.subject_name())? == issuer_name {
+            return Ok(candidate);
+        }
+    }
+    Err("no issuer certificate available for online OCSP request".into())
+}
+
+fn online_ocsp_for_cert(
+    leaf_der: &[u8],
+    intermediates: &[Vec<u8>],
+    roots_der: &[Vec<u8>],
+) -> Result<Option<Vec<u8>>, String> {
+    let leaf = X509::from_der(leaf_der)
+        .map_err(|error| format!("parse leaf certificate for OCSP: {error}"))?;
+    let urls: Vec<String> = match leaf.ocsp_responders() {
+        Ok(responders) => responders
+            .iter()
+            .map(|url| url.to_string())
+            .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    if urls.is_empty() {
+        return Ok(None);
+    }
+    let issuer = issuer_for_certificate(&leaf, intermediates, roots_der)?;
+    let mut request =
+        OcspRequest::new().map_err(|error| format!("create OCSP request: {error}"))?;
+    let cert_id = OcspCertId::from_cert(MessageDigest::sha1(), &leaf, &issuer)
+        .map_err(|error| format!("create OCSP certificate id: {error}"))?;
+    request
+        .add_id(cert_id)
+        .map_err(|error| format!("add OCSP certificate id: {error}"))?;
+    let request_der = request
+        .to_der()
+        .map_err(|error| format!("encode OCSP request: {error}"))?;
+    let mut errors = Vec::new();
+    for url in urls {
+        match fetch_revocation_cached(&url, Some(&request_der)) {
+            Ok(response) => {
+                match validate_ocsp_response(&response, leaf_der, intermediates, roots_der) {
+                    Ok(()) => return Ok(Some(response)),
+                    Err(error) => errors.push(format!("{url}: {error}")),
+                }
+            }
+            Err(error) => errors.push(format!("{url}: {error}")),
+        }
+    }
+    if errors.is_empty() {
+        Ok(None)
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+fn verify_revocation_material(
+    configured_crls: &[Vec<u8>],
+    online_revocation: bool,
+    require_ocsp: bool,
+    stapled_ocsp: &[u8],
+    leaf_der: &[u8],
+    intermediates: &[CertificateDer<'_>],
+    roots_der: &[Vec<u8>],
+) -> Result<(), String> {
+    if require_ocsp && stapled_ocsp.is_empty() {
+        return Err("peer did not present a required OCSP response".into());
+    }
+    let intermediate_ders: Vec<Vec<u8>> = intermediates
+        .iter()
+        .map(|cert| cert.as_ref().to_vec())
+        .collect();
+    let mut crls = configured_crls.to_vec();
+    let mut online_errors = Vec::new();
+    if online_revocation {
+        match online_crls_for_chain(leaf_der, &intermediate_ders) {
+            Ok(fetched) => crls.extend(fetched),
+            Err(error) => online_errors.push(format!("CRL fetch: {error}")),
+        }
+    }
+    let mut crl_ok = false;
+    if !crls.is_empty() {
+        check_crls_for_chain(leaf_der, intermediates, roots_der, &crls)?;
+        crl_ok = true;
+    }
+    let mut ocsp_ok = false;
+    if !stapled_ocsp.is_empty() {
+        validate_ocsp_response(stapled_ocsp, leaf_der, &intermediate_ders, roots_der)?;
+        ocsp_ok = true;
+    }
+    if online_revocation && !crl_ok && !ocsp_ok {
+        match online_ocsp_for_cert(leaf_der, &intermediate_ders, roots_der) {
+            Ok(Some(_)) => ocsp_ok = true,
+            Ok(None) => {}
+            Err(error) => online_errors.push(format!("OCSP fetch: {error}")),
+        }
+    }
+    if online_revocation && !crl_ok && !ocsp_ok {
+        let detail = if online_errors.is_empty() {
+            "no CRL distribution point or OCSP responder produced usable revocation material"
+                .to_string()
+        } else {
+            online_errors.join("; ")
+        };
+        return Err(format!("online revocation failed: {detail}"));
+    }
+    Ok(())
+}
+
 fn ensure_certificate_current(der: &[u8]) -> Result<(), String> {
     let cert = X509::from_der(der).map_err(|error| format!("parse certificate: {error}"))?;
     let now = Asn1Time::days_from_now(0).map_err(|error| format!("read current time: {error}"))?;
@@ -856,6 +1180,7 @@ struct QaxonServerVerifier {
     pins: Vec<[u8; 32]>,
     crls: Vec<Vec<u8>>,
     require_ocsp: bool,
+    online_revocation: bool,
     allow_cn_fallback: bool,
 }
 
@@ -982,24 +1307,15 @@ impl QaxonServerVerifier {
         intermediates: &[CertificateDer<'_>],
         ocsp_response: &[u8],
     ) -> Result<(), String> {
-        if !self.crls.is_empty() {
-            check_crls_for_chain(leaf_der, intermediates, &self.root_certs_der, &self.crls)?;
-        }
-        if !ocsp_response.is_empty() {
-            let intermediate_ders: Vec<Vec<u8>> = intermediates
-                .iter()
-                .map(|cert| cert.as_ref().to_vec())
-                .collect();
-            validate_ocsp_response(
-                ocsp_response,
-                leaf_der,
-                &intermediate_ders,
-                &self.root_certs_der,
-            )?;
-        } else if self.require_ocsp {
-            return Err("peer did not present a required OCSP response".into());
-        }
-        Ok(())
+        verify_revocation_material(
+            &self.crls,
+            self.online_revocation,
+            self.require_ocsp,
+            ocsp_response,
+            leaf_der,
+            intermediates,
+            &self.root_certs_der,
+        )
     }
 }
 
@@ -1010,6 +1326,7 @@ struct QaxonClientVerifier {
     provider: Arc<CryptoProvider>,
     pins: Vec<[u8; 32]>,
     crls: Vec<Vec<u8>>,
+    online_revocation: bool,
 }
 
 impl ClientCertVerifier for QaxonClientVerifier {
@@ -1060,15 +1377,16 @@ impl ClientCertVerifier for QaxonClientVerifier {
                 ClientCertVerified::assertion()
             }
         };
-        if !self.crls.is_empty() {
-            check_crls_for_chain(
-                end_entity.as_ref(),
-                intermediates,
-                &self.root_certs_der,
-                &self.crls,
-            )
-            .map_err(RustlsError::General)?;
-        }
+        verify_revocation_material(
+            &self.crls,
+            self.online_revocation,
+            false,
+            &[],
+            end_entity.as_ref(),
+            intermediates,
+            &self.root_certs_der,
+        )
+        .map_err(RustlsError::General)?;
         Ok(verified)
     }
 
@@ -1148,6 +1466,7 @@ pub fn tls_source_fingerprint(enclave_hint: Option<&str>) -> Result<Option<[u8; 
         "QAXON_TLS_CRL_FILE",
         "QAXON_TLS_OCSP_RESPONSE_FILE",
         "QAXON_TLS_REQUIRE_OCSP",
+        "QAXON_TLS_ONLINE_REVOCATION",
         "QAXON_TLS_ENCLAVE",
         "ROS_SECURITY_KEYSTORE",
         "ROS_SECURITY_ENCLAVE_OVERRIDE",
@@ -1250,7 +1569,14 @@ pub fn tls_hello_auth_payload(base: &[u8]) -> Result<Option<Vec<u8>>, String> {
         return Err("HELLO signature too large".into());
     }
     let mut payload = Vec::new();
-    payload.push(1u8); // TLS certificate + signature
+    // Kind 1 is the legacy certificate+signature envelope; kind 3 appends a
+    // DER OCSP staple after the signature so OCSP-required peers can enforce
+    // revocation on discovery HELLOs as well as TLS handshakes.
+    payload.push(if credentials.ocsp_response.is_empty() {
+        1u8
+    } else {
+        3u8
+    });
     payload.extend_from_slice(&(credentials.cert_chain.len() as u16).to_le_bytes());
     for cert in &credentials.cert_chain {
         let der = cert.as_ref();
@@ -1262,6 +1588,13 @@ pub fn tls_hello_auth_payload(base: &[u8]) -> Result<Option<Vec<u8>>, String> {
     }
     payload.extend_from_slice(&(signature.len() as u16).to_le_bytes());
     payload.extend_from_slice(&signature);
+    if !credentials.ocsp_response.is_empty() {
+        if credentials.ocsp_response.len() > u16::MAX as usize {
+            return Err("HELLO OCSP response too large".into());
+        }
+        payload.extend_from_slice(&(credentials.ocsp_response.len() as u16).to_le_bytes());
+        payload.extend_from_slice(&credentials.ocsp_response);
+    }
     if payload.len() > u16::MAX as usize {
         return Err("HELLO authentication payload too large".into());
     }
@@ -1274,6 +1607,7 @@ pub fn verify_tls_hello_auth(
     base: &[u8],
     certificate_chain: &[Vec<u8>],
     signature: &[u8],
+    ocsp_response: &[u8],
     expected_daemon_id: u64,
 ) -> Result<(), String> {
     let Some(credentials) = TlsCredentials::from_env(None)? else {
@@ -1309,14 +1643,15 @@ pub fn verify_tls_hello_auth(
         )
         .map_err(|error| format!("HELLO certificate chain rejected: {error:?}"))?;
     }
-    if !credentials.crls.is_empty() {
-        check_crls_for_chain(
-            leaf,
-            &intermediates,
-            &credentials.root_certs_der,
-            &credentials.crls,
-        )?;
-    }
+    verify_revocation_material(
+        &credentials.crls,
+        credentials.online_revocation,
+        credentials.require_ocsp,
+        ocsp_response,
+        leaf,
+        &intermediates,
+        &credentials.root_certs_der,
+    )?;
     let cert = X509::from_der(leaf).map_err(|error| format!("parse HELLO certificate: {error}"))?;
     let public_key = cert
         .public_key()
@@ -1933,6 +2268,10 @@ struct KeystoreState {
     governance: Governance,
     grants: HashMap<String, PermissionGrant>,
     enclave_files: HashMap<String, EnclaveArtifacts>,
+    /// Per-enclave certificate/key validation failures. These fail closed for
+    /// the affected enclave only so one stale or malformed unused enclave does
+    /// not prevent valid enclaves (or unrelated permissions) from operating.
+    enclave_errors: HashMap<String, String>,
     permissions_ca: Vec<Vec<u8>>,
     invalid_error: Option<String>,
 }
@@ -2217,8 +2556,24 @@ impl Keystore {
         }
         match load_keystore_state(&self.path) {
             Ok(state) => {
+                let errors: Vec<(String, String)> = state
+                    .enclave_errors
+                    .iter()
+                    .map(|(enclave, error)| (enclave.clone(), error.clone()))
+                    .collect();
                 *self.state.write().unwrap() = state;
                 *stored = Some(fingerprint);
+                if !errors.is_empty() {
+                    let mut errors = errors;
+                    errors.sort_by(|left, right| left.0.cmp(&right.0));
+                    let detail = errors
+                        .into_iter()
+                        .map(|(enclave, error)| format!("{enclave}: {error}"))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    audit_event("keystore_reload_rejected", &detail);
+                    return Err(detail);
+                }
                 Ok(())
             }
             Err(error) => {
@@ -2237,7 +2592,7 @@ impl Keystore {
         validate_enclave_name(enclave)?;
         let enclave = normalize_enclave(enclave);
         self.maybe_reload();
-        let (governance_ok, artifacts, permissions_ca, grant) = {
+        let (governance_ok, artifacts, permissions_ca, grant, enclave_error) = {
             let state = self.state.read().unwrap();
             if let Some(error) = state.invalid_error.as_ref() {
                 return Err(format!(
@@ -2252,17 +2607,22 @@ impl Keystore {
                 .get(&subject)
                 .or_else(|| state.grants.get(&enclave))
                 .cloned();
+            let enclave_error = state.enclave_errors.get(&enclave).cloned();
             (
                 governance_ok,
                 artifacts,
                 state.permissions_ca.clone(),
                 grant,
+                enclave_error,
             )
         };
         if !governance_ok {
             return Err(format!(
                 "governance.xml does not require authenticated join access control for ROS domain {domain_id}"
             ));
+        }
+        if let Some(error) = enclave_error {
+            return Err(format!("enclave {enclave} is fail-closed: {error}"));
         }
         let artifacts = artifacts.ok_or_else(|| {
             format!(
@@ -2367,6 +2727,9 @@ impl Keystore {
             return false;
         }
         let enclave = normalize_enclave(enclave);
+        if state.enclave_errors.contains_key(&enclave) {
+            return false;
+        }
         let subject = format!("CN={enclave}");
         let Some(grant) = state
             .grants
@@ -2392,8 +2755,38 @@ impl Keystore {
         self.maybe_reload();
         let enclave = normalize_enclave(enclave);
         let state = self.state.read().unwrap();
-        state.invalid_error.is_none() && state.enclave_files.contains_key(&enclave)
+        state.invalid_error.is_none()
+            && !state.enclave_errors.contains_key(&enclave)
+            && state.enclave_files.contains_key(&enclave)
     }
+}
+
+fn validate_enclave_key_material(
+    enclave: &str,
+    cert_path: &Path,
+    key_path: &Path,
+) -> Result<(), String> {
+    let cert_ders = load_pem_certificate_ders(cert_path, "enclave certificate")?;
+    let leaf_der = cert_ders
+        .first()
+        .ok_or_else(|| format!("enclave {enclave} has no certificate"))?;
+    ensure_certificate_current(leaf_der)
+        .map_err(|error| format!("enclave {enclave} certificate is invalid: {error}"))?;
+    let key_pem = read_private_key_bytes(key_path, "enclave private key")?;
+    let private_key = PKey::private_key_from_pem(&key_pem)
+        .map_err(|error| format!("parse private key {}: {error}", key_path.display()))?;
+    let certificate = X509::from_der(leaf_der)
+        .map_err(|error| format!("parse certificate {}: {error}", cert_path.display()))?;
+    let public_key = certificate
+        .public_key()
+        .map_err(|error| format!("read public key of {}: {error}", cert_path.display()))?;
+    if !private_key.public_eq(&public_key) {
+        return Err(format!(
+            "enclave {enclave} private key does not match {}",
+            cert_path.display()
+        ));
+    }
+    Ok(())
 }
 
 fn load_keystore_state(path: &Path) -> Result<KeystoreState, String> {
@@ -2413,6 +2806,7 @@ fn load_keystore_state(path: &Path) -> Result<KeystoreState, String> {
     let governance = load_governance(path, &permissions_ca)?;
     let mut grants = HashMap::new();
     let mut enclave_files = HashMap::new();
+    let mut enclave_errors = HashMap::new();
     let enclaves_root = path.join("enclaves");
     let mut stack = vec![enclaves_root.clone()];
     while let Some(dir) = stack.pop() {
@@ -2451,28 +2845,11 @@ fn load_keystore_state(path: &Path) -> Result<KeystoreState, String> {
                 permissions.display()
             ));
         }
-        // Validate certificate/key syntax and key-pair consistency at reload
-        // time so a malformed certificate or private-key update fails the
-        // keystore closed rather than silently leaving active policies usable.
-        let cert_ders = load_pem_certificate_ders(&cert_path, "enclave certificate")?;
-        let leaf_der = cert_ders
-            .first()
-            .ok_or_else(|| format!("enclave {enclave} has no certificate"))?;
-        ensure_certificate_current(leaf_der)
-            .map_err(|error| format!("enclave {enclave} certificate is invalid: {error}"))?;
-        let key_pem = read_private_key_bytes(&key_path, "enclave private key")?;
-        let private_key = PKey::private_key_from_pem(&key_pem)
-            .map_err(|error| format!("parse private key {}: {error}", key_path.display()))?;
-        let certificate = X509::from_der(leaf_der)
-            .map_err(|error| format!("parse certificate {}: {error}", cert_path.display()))?;
-        let public_key = certificate
-            .public_key()
-            .map_err(|error| format!("read public key of {}: {error}", cert_path.display()))?;
-        if !private_key.public_eq(&public_key) {
-            return Err(format!(
-                "enclave {enclave} private key does not match {}",
-                cert_path.display()
-            ));
+        // Record certificate/key problems per enclave. A stale or malformed
+        // unused enclave must not prevent unrelated valid enclaves from
+        // operating, while the affected enclave still fails closed.
+        if let Err(error) = validate_enclave_key_material(&enclave, &cert_path, &key_path) {
+            enclave_errors.insert(enclave.clone(), error);
         }
         let xml_bytes = std::fs::read(&permissions)
             .map_err(|error| format!("read permissions.xml {}: {error}", permissions.display()))?;
@@ -2521,6 +2898,7 @@ fn load_keystore_state(path: &Path) -> Result<KeystoreState, String> {
         governance,
         grants,
         enclave_files,
+        enclave_errors,
         permissions_ca,
         invalid_error: None,
     })
@@ -3258,6 +3636,33 @@ mod tests {
             "governance must restrict domain"
         );
         assert!(ks.has_enclave("/listener"));
+    }
+
+    #[test]
+    fn keystore_isolates_certificate_key_errors_per_enclave() {
+        let dir = temp_dir("per_enclave_error");
+        write_keystore(
+            &dir.0,
+            "",
+            &[("/talker", "rt/chatter"), ("/listener", "rt/chatter")],
+        );
+        std::fs::write(dir.0.join("enclaves/listener/cert.pem"), b"bad cert").unwrap();
+        let ks = Keystore::from_path(&dir.0).unwrap();
+        assert!(
+            ks.load_enclave("/listener", 0).is_err(),
+            "the broken enclave must fail closed"
+        );
+        let talker = ks
+            .load_enclave("/talker", 0)
+            .expect("unrelated valid enclave must remain usable");
+        assert!(talker.allows_topic("/chatter", AclDirection::Publish));
+        assert!(!ks.has_enclave("/listener"));
+        let _ = ks.refresh_now();
+        assert!(
+            ks.load_enclave("/listener", 0).is_err(),
+            "the broken enclave must remain fail-closed across reloads"
+        );
+        assert!(ks.load_enclave("/talker", 0).is_ok());
     }
 
     #[test]

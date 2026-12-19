@@ -311,11 +311,15 @@ variables are:
 | `QAXON_DAEMON_PEERS`              | automatic discovery            | Static `host:port` peers when multicast and mDNS are unavailable.                                                                                                                     |
 | `QAXON_MDNS`                      | `1`                            | Advertise/browse `_qaxon._udp.local.`; set `0` to disable.                                                                                                                            |
 | `QAXON_COMPRESSION`               | enabled                        | Set to `0` to disable remote zstd compression.                                                                                                                                        |
-| `QAXON_SHM_ENCRYPTION`            | `1`                            | AEAD-encrypt local SHM payload slots with a per-user or per-enclave key; set `0` only for diagnostics/benchmarks.                                                                     |
+| `QAXON_SHM_ENCRYPTION`            | `1`                            | AEAD-encrypt local SHM payload slots, creator metadata, and timestamps/source QoS/GIDs with a per-user or per-enclave key; set `0` only for diagnostics/benchmarks.                |
 | `QAXON_BROKER_QUEUE_MB`           | `64`                           | Per-queue byte budget for broker outbound queues, clamped to 1-4096 MiB.                                                                                                              |
 | `ROS_SECURITY_KEYSTORE`           | —                              | Standard SROS2 keystore root. Selects enclave credentials, signed permissions, SHM enclave keys, and broker authorization.                                                             |
 | `QAXON_TLS_CA_FILE`               | —                              | PEM CA bundle enabling mutual TLS. Requires `QAXON_TLS_CERT_FILE` and `QAXON_TLS_KEY_FILE`.                                                                                          |
 | `QAXON_TLS_PINNED_SHA256`         | —                              | Optional SHA-256 certificate pin(s); also enables pinned-only mutual TLS with cert/key and no CA.                                                                                     |
+| `QAXON_TLS_CRL_FILE`              | —                              | PEM/DER CRL bundle enforced over the non-root peer chain.                                                                                                                             |
+| `QAXON_TLS_OCSP_RESPONSE_FILE`    | —                              | DER OCSP response stapled by a server and validated by clients/HELLOs.                                                                                                               |
+| `QAXON_TLS_REQUIRE_OCSP`          | unset                          | `1` requires a valid stapled OCSP response (TLS handshakes and signed discovery HELLOs).                                                                                             |
+| `QAXON_TLS_ONLINE_REVOCATION`     | unset                          | `1` enables cached CRL-distribution-point/AIA OCSP fetching with fail-closed behavior.                                                                                                |
 
 See the [complete configuration reference](docs/reference/CONFIGURATION.md) for
 mTLS, SROS2, SHM encryption, QKD, network, memory and tuning options.
@@ -386,11 +390,12 @@ over the existing discovery segment, so live nodes and rings survive; deleting
 - A context with several nodes reports all local nodes (additional discovery
   identity slots) and per-endpoint owners; per-subscription QoS is tracked
   independently for multiple subscriptions on one topic in one session.
-- SROS2 permissions, CRL files, server-stapled OCSP responses, TLS/keystore
-  hot reload, and DDS `<partitions>` criteria against the default partition `""`
-  are enforced. Revocation is local/poll-based rather than online OCSP/CRL, live
-  connections are not torn down on reload, `<data_tags>` is rejected
-  fail-closed, and post-quantum certificate signatures are not implemented. See
+- SROS2 permissions, CRL files, server-stapled OCSP responses, opt-in online
+  CRL-distribution-point/AIA OCSP fetching, TLS/keystore hot reload with tracked
+  connection teardown, and DDS `<partitions>` criteria against the default
+  partition `""` are enforced. Delta CRLs/OCSP responder hosting, periodic
+  revalidation of untracked live connections, `<data_tags>`/named DDS partition
+  selection, and post-quantum certificate signatures are not implemented. See
   [Cryptography](docs/security/CRYPTOGRAPHY.md) for the exact behaviour and
   security boundaries.
 

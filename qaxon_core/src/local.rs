@@ -1417,7 +1417,11 @@ impl RingBuffer {
         for (index, word) in words.iter().enumerate() {
             bytes[index * 8..index * 8 + 8].copy_from_slice(&word.to_le_bytes());
         }
-        let aad = slot_meta_aad(seq, seq, &aead.key_id);
+        // Continuation fragments store the message's first sequence in
+        // `meta.seq`; the writer binds AAD to (slot_seq, message_seq), so read
+        // it from the structural field instead of assuming seq == start.
+        let message_seq = meta.seq.load(Ordering::Acquire);
+        let aad = slot_meta_aad(seq, message_seq, &aead.key_id);
         aead.key
             .open_in_place_separate_tag(
                 Nonce::assume_unique_for_key(nonce),
@@ -4613,6 +4617,12 @@ mod tests {
         }
         assert_eq!(pubsub.ring_buf.source_qos_at(seq), Some(source_qos));
         assert_eq!(pubsub.ring_buf.source_gid_at(seq), Some(source_gid));
+        let continuation = pubsub.ring_buf.open_slot_meta(seq + 1).unwrap();
+        assert_eq!(continuation[1], source_qos.deadline_ns);
+        assert_eq!(
+            continuation[4],
+            u64::from_le_bytes(source_gid[..8].try_into().unwrap())
+        );
         let saved_meta4 = {
             let meta = unsafe { &*pubsub.ring_buf.meta };
             meta.meta4.swap(0xdead_beef_cafe_f00d, Ordering::AcqRel)

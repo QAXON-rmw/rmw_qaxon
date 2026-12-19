@@ -312,12 +312,32 @@ impl HostLinkManager {
     }
 
     /// Reload the server TLS configuration when trust material files change.
+    /// Existing links are closed when the trust material changes (or a reload
+    /// is rejected) so peers must re-authenticate under the new credentials.
     pub fn reload_server_tls(&self) -> Result<bool, String> {
         let mut guard = self.last_tls_fingerprint.lock().unwrap();
         let mut state = *guard;
         let result = crate::security_config::reload_quic_server_tls(&self.endpoint, &mut state);
         *guard = state;
+        let changed = !matches!(result, Ok(false));
+        if changed {
+            self.close_all_links(b"TLS credentials changed");
+        }
         result
+    }
+
+    fn close_all_links(&self, reason: &'static [u8]) {
+        let links: Vec<Arc<HostLink>> = {
+            let links = self.links.lock().unwrap();
+            links.values().cloned().collect()
+        };
+        for link in links {
+            let stored = link.conn.lock().unwrap().take();
+            if let Some((conn, _)) = stored {
+                conn.close((0u32).into(), reason);
+            }
+            *link.reader_attached.lock().unwrap() = None;
+        }
     }
 
     fn link(&self, host: HostId) -> Arc<HostLink> {

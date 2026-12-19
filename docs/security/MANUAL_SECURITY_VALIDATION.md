@@ -250,15 +250,19 @@ export QAXON_TLS_CRL_FILE=/path/to/crl.pem
 export QAXON_TLS_OCSP_RESPONSE_FILE=/path/to/this-host.ocsp.der
 # Client-side requirement that servers staple a valid OCSP response
 export QAXON_TLS_REQUIRE_OCSP=1
+# Optional online CRL distribution-point / AIA OCSP fetching (cached)
+export QAXON_TLS_ONLINE_REVOCATION=1
+export QAXON_TLS_REVOCATION_CACHE_SECS=300
 ```
 
 CRL/OCSP failures, a missing required OCSP staple, or unsigned discovery HELLOs
 in an mTLS deployment must reject/ignore the peer and emit audit events. TLS
-listener files are content-fingerprinted and reloaded by `qaxon_daemon` and
-`qaxon_broker`; malformed/removed reloads fail closed for new handshakes.
-Keystore permissions/certificates reload similarly
-(`QAXON_SECURITY_RELOAD_MS`, default 250 ms) and malformed/tampered updates make
-active policies deny until restored.
+listener files are content-fingerprinted and reloaded by `qaxon_daemon`,
+`qaxon_broker`, and direct paths; changed/rejected reloads close tracked active
+connections so peers re-authenticate, and malformed/removed reloads fail closed
+for new handshakes. Keystore permissions/certificates reload similarly
+(`QAXON_SECURITY_RELOAD_MS`, default 250 ms); cert/key errors fail only the
+affected enclave while governance/permissions/signature errors fail globally.
 
 The Rust `security_tls` integration test exercises these handshakes in-process;
 the single-host script does not exercise cross-host broker connections because

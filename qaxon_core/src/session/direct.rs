@@ -13,7 +13,7 @@ use std::io::{IoSlice, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use quinn::{Endpoint, TokioRuntime};
 use rustls::StreamOwned;
@@ -38,8 +38,68 @@ const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const HELLO_CAP: usize = 64 * 1024;
 
-trait DirectStream: Read + Write + Send {}
-impl<T: Read + Write + Send> DirectStream for T {}
+trait DirectStream: Read + Write + Send {
+    fn peer_leaf(&self) -> Option<Vec<u8>> {
+        None
+    }
+}
+impl DirectStream for TcpStream {}
+
+struct TlsClientDirectStream(StreamOwned<rustls::ClientConnection, TcpStream>);
+
+impl Read for TlsClientDirectStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl Write for TlsClientDirectStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl DirectStream for TlsClientDirectStream {
+    fn peer_leaf(&self) -> Option<Vec<u8>> {
+        self.0
+            .conn
+            .peer_certificates()
+            .and_then(|certs| certs.first())
+            .map(|cert| cert.as_ref().to_vec())
+    }
+}
+
+struct TlsServerDirectStream(StreamOwned<rustls::ServerConnection, TcpStream>);
+
+impl Read for TlsServerDirectStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl Write for TlsServerDirectStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl DirectStream for TlsServerDirectStream {
+    fn peer_leaf(&self) -> Option<Vec<u8>> {
+        self.0
+            .conn
+            .peer_certificates()
+            .and_then(|certs| certs.first())
+            .map(|cert| cert.as_ref().to_vec())
+    }
+}
 
 /// What kind of direct delivery the caller is attempting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -200,6 +260,10 @@ impl DirectSessionConfig {
     }
 }
 
+fn tls_source_fingerprint() -> Result<Option<[u8; 32]>, String> {
+    crate::security_config::tls_source_fingerprint(None)
+}
+
 type PublisherCache = Mutex<HashMap<TopicHash, (u64, bool)>>;
 
 /// One remote subscriber session that can receive a topic directly.
@@ -294,7 +358,9 @@ pub struct DirectBulk {
     security_mode: SecurityMode,
     cipher: QuicCipher,
     registry: Arc<ShmBrokerHosts>,
-    tls_client: Option<Arc<rustls::ClientConfig>>,
+    tls_client: Mutex<Option<Arc<rustls::ClientConfig>>>,
+    tls_fingerprint: Mutex<Option<Option<[u8; 32]>>>,
+    tls_disabled: AtomicBool,
     connections: Mutex<HashMap<u64, Box<dyn DirectStream>>>,
     debug: bool,
 }
@@ -318,6 +384,11 @@ impl DirectBulk {
             ShmBrokerHosts::open_or_create(&broker_hosts_shm_name(), 256)
                 .map_err(|error| format!("open broker registry: {error}"))?,
         );
+        let initial_fingerprint = if transport == BrokerTransport::TcpTls {
+            Some(tls_source_fingerprint()?)
+        } else {
+            None
+        };
         let tls_client = if transport == BrokerTransport::TcpTls {
             Some(crate::quic_transport::configure_tcp_client_for_daemon(
                 None,
@@ -332,10 +403,56 @@ impl DirectBulk {
             security_mode,
             cipher,
             registry,
-            tls_client,
+            tls_client: Mutex::new(tls_client),
+            tls_fingerprint: Mutex::new(initial_fingerprint),
+            tls_disabled: AtomicBool::new(false),
             connections: Mutex::new(HashMap::new()),
             debug: std::env::var("QAXON_TCP_DEBUG").ok().as_deref() == Some("1"),
         })
+    }
+
+    fn refresh_tls(&self) -> Result<(), String> {
+        if self.transport != BrokerTransport::TcpTls {
+            return Ok(());
+        }
+        let current = tls_source_fingerprint()?;
+        let mut state = self.tls_fingerprint.lock().unwrap();
+        if *state == Some(current) {
+            if self.tls_disabled.load(Ordering::Acquire) {
+                return Err("direct TCP/TLS client configuration unavailable".into());
+            }
+            return Ok(());
+        }
+        let previous = *state;
+        *state = Some(current);
+        self.connections.lock().unwrap().clear();
+        match current {
+            Some(_) => match crate::quic_transport::configure_tcp_client_for_daemon(None) {
+                Ok(client) => {
+                    *self.tls_client.lock().unwrap() = Some(client);
+                    self.tls_disabled.store(false, Ordering::Release);
+                    Ok(())
+                }
+                Err(error) => {
+                    *self.tls_client.lock().unwrap() = None;
+                    self.tls_disabled.store(true, Ordering::Release);
+                    crate::security_config::audit_event("tls_reload_rejected", &error);
+                    Err(error)
+                }
+            },
+            None => {
+                if matches!(previous, Some(Some(_))) {
+                    *self.tls_client.lock().unwrap() = None;
+                    self.tls_disabled.store(true, Ordering::Release);
+                    let error = "TLS material removed at runtime; direct TCP connections disabled"
+                        .to_string();
+                    crate::security_config::audit_event("tls_reload_rejected", &error);
+                    Err(error)
+                } else {
+                    Ok(())
+                }
+            }
+        }
     }
 
     pub fn send(
@@ -357,6 +474,7 @@ impl DirectBulk {
         source_qos: Option<SourceQos>,
         source_gid: Option<[u8; 16]>,
     ) -> Result<(), String> {
+        self.refresh_tls()?;
         let wrapped = wrap_source_meta(data, source_qos, source_gid);
         let data: &[u8] = &wrapped;
         let debug = self.debug;
@@ -436,12 +554,18 @@ impl DirectBulk {
         write_hello(&mut *stream, &hello)?;
         let remote = read_hello(&mut *stream)?;
         if remote.gateway_version != GATEWAY_VERSION
+            || remote.daemon_id != host
             || remote.transport != self.transport
             || remote.security_mode != self.security_mode
             || remote.cipher != self.cipher
         {
             return Err("direct broker profile mismatch".to_string());
         }
+        crate::security_config::verify_peer_certificate_der(
+            stream.peer_leaf().as_deref(),
+            host,
+            "direct bulk server identity",
+        )?;
         Ok(stream)
     }
 
@@ -461,7 +585,11 @@ impl DirectBulk {
             let socket = socket2::SockRef::from(&stream);
             let _ = socket.set_send_buffer_size(4 * 1024 * 1024);
             let _ = socket.set_recv_buffer_size(4 * 1024 * 1024);
-            if let Some(client) = self.tls_client.as_ref() {
+            let tls_client = self.tls_client.lock().unwrap().clone();
+            if self.transport == BrokerTransport::TcpTls && tls_client.is_none() {
+                return Err("direct TCP/TLS client configuration unavailable".into());
+            }
+            if let Some(client) = tls_client.as_ref() {
                 let server_name = rustls_pki_types::ServerName::try_from(
                     crate::security_config::tls_server_name(),
                 )
@@ -471,7 +599,9 @@ impl DirectBulk {
                     Ok(connection) => connection,
                     Err(error) => return Err(format!("TLS client setup: {error}")),
                 };
-                return Ok(Box::new(StreamOwned::new(connection, stream)));
+                return Ok(Box::new(TlsClientDirectStream(StreamOwned::new(
+                    connection, stream,
+                ))));
             }
             return Ok(Box::new(stream));
         }
@@ -484,7 +614,9 @@ pub(crate) struct TcpDirectSessionSender {
     local_node_id: u64,
     domain_id: u32,
     config: DirectSessionConfig,
-    tls_client: Option<Arc<rustls::ClientConfig>>,
+    tls_client: Mutex<Option<Arc<rustls::ClientConfig>>>,
+    tls_fingerprint: Mutex<Option<Option<[u8; 32]>>>,
+    tls_disabled: AtomicBool,
     connections: Mutex<HashMap<u64, Box<dyn DirectStream>>>,
 }
 
@@ -502,13 +634,64 @@ impl TcpDirectSessionSender {
             return Err("session direct requires classic security".to_string());
         }
         crate::quic_transport::install_quic_crypto();
+        let initial_fingerprint = if config.transport == BrokerTransport::TcpTls {
+            Some(tls_source_fingerprint()?)
+        } else {
+            None
+        };
         Ok(Self {
             local_node_id,
             domain_id,
             config,
-            tls_client: config.tls_client()?,
+            tls_client: Mutex::new(config.tls_client()?),
+            tls_fingerprint: Mutex::new(initial_fingerprint),
+            tls_disabled: AtomicBool::new(false),
             connections: Mutex::new(HashMap::new()),
         })
+    }
+
+    fn refresh_tls(&self) -> Result<(), String> {
+        if self.config.transport != BrokerTransport::TcpTls {
+            return Ok(());
+        }
+        let current = tls_source_fingerprint()?;
+        let mut state = self.tls_fingerprint.lock().unwrap();
+        if *state == Some(current) {
+            if self.tls_disabled.load(Ordering::Acquire) {
+                return Err("direct TCP/TLS client configuration unavailable".into());
+            }
+            return Ok(());
+        }
+        let previous = *state;
+        *state = Some(current);
+        self.connections.lock().unwrap().clear();
+        match current {
+            Some(_) => match crate::quic_transport::configure_tcp_client_for_daemon(None) {
+                Ok(client) => {
+                    *self.tls_client.lock().unwrap() = Some(client);
+                    self.tls_disabled.store(false, Ordering::Release);
+                    Ok(())
+                }
+                Err(error) => {
+                    *self.tls_client.lock().unwrap() = None;
+                    self.tls_disabled.store(true, Ordering::Release);
+                    crate::security_config::audit_event("tls_reload_rejected", &error);
+                    Err(error)
+                }
+            },
+            None => {
+                if matches!(previous, Some(Some(_))) {
+                    *self.tls_client.lock().unwrap() = None;
+                    self.tls_disabled.store(true, Ordering::Release);
+                    let error = "TLS material removed at runtime; direct TCP connections disabled"
+                        .to_string();
+                    crate::security_config::audit_event("tls_reload_rejected", &error);
+                    Err(error)
+                } else {
+                    Ok(())
+                }
+            }
+        }
     }
 
     /// Deliver one frame to every peer. Returns `Ok` when at least one peer
@@ -522,6 +705,7 @@ impl TcpDirectSessionSender {
         source_qos: Option<SourceQos>,
         source_gid: Option<[u8; 16]>,
     ) -> Result<(), String> {
+        self.refresh_tls()?;
         let wrapped = wrap_source_meta(data, source_qos, source_gid);
         let data: &[u8] = &wrapped;
         let mut delivered = 0usize;
@@ -553,6 +737,7 @@ impl TcpDirectSessionSender {
         source_qos: Option<SourceQos>,
         source_gid: Option<[u8; 16]>,
     ) -> Result<(), String> {
+        self.refresh_tls()?;
         let wrapped = wrap_source_meta(data, source_qos, source_gid);
         let data: &[u8] = &wrapped;
         for peer in peers {
@@ -612,7 +797,11 @@ impl TcpDirectSessionSender {
             let socket = socket2::SockRef::from(&stream);
             let _ = socket.set_send_buffer_size(4 * 1024 * 1024);
             let _ = socket.set_recv_buffer_size(4 * 1024 * 1024);
-            let mut stream: Box<dyn DirectStream> = if let Some(client) = self.tls_client.as_ref() {
+            let tls_client = self.tls_client.lock().unwrap().clone();
+            if self.config.transport == BrokerTransport::TcpTls && tls_client.is_none() {
+                return Err("direct TCP/TLS client configuration unavailable".into());
+            }
+            let mut stream: Box<dyn DirectStream> = if let Some(client) = tls_client.as_ref() {
                 let server_name = rustls_pki_types::ServerName::try_from(
                     crate::security_config::tls_server_name(),
                 )
@@ -620,7 +809,7 @@ impl TcpDirectSessionSender {
                 .to_owned();
                 let connection = rustls::ClientConnection::new(client.clone(), server_name)
                     .map_err(|error| format!("TLS client setup: {error}"))?;
-                Box::new(StreamOwned::new(connection, stream))
+                Box::new(TlsClientDirectStream(StreamOwned::new(connection, stream)))
             } else {
                 Box::new(stream)
             };
@@ -644,6 +833,11 @@ impl TcpDirectSessionSender {
             {
                 return Err(format!("direct session {} profile mismatch", peer.node_id));
             }
+            crate::security_config::verify_peer_certificate_der(
+                stream.peer_leaf().as_deref(),
+                peer.host,
+                "direct session server identity",
+            )?;
             return Ok(stream);
         }
         Err(last)
@@ -662,6 +856,9 @@ pub(crate) struct QuicDirectSessionSender {
     config: DirectSessionConfig,
     endpoint: Endpoint,
     runtime: Option<Runtime>,
+    client_config: Mutex<quinn::ClientConfig>,
+    tls_fingerprint: Mutex<Option<Option<[u8; 32]>>>,
+    tls_disabled: AtomicBool,
     connections: Mutex<HashMap<u64, quinn::Connection>>,
     streams: Mutex<HashMap<u64, quinn::SendStream>>,
     connect_lock: Mutex<()>,
@@ -690,17 +887,17 @@ impl QuicDirectSessionSender {
             .enable_all()
             .build()
             .map_err(|error| error.to_string())?;
+        let client_config = config.quic_client()?;
+        let initial_fingerprint = Some(tls_source_fingerprint()?);
         let endpoint = {
             let _guard = runtime.enter();
-            let mut endpoint = Endpoint::new(
+            Endpoint::new(
                 crate::quic_transport::endpoint_config(),
                 None,
                 socket,
                 Arc::new(TokioRuntime),
             )
-            .map_err(|error| format!("create session direct QUIC endpoint: {error}"))?;
-            endpoint.set_default_client_config(config.quic_client()?);
-            endpoint
+            .map_err(|error| format!("create session direct QUIC endpoint: {error}"))?
         };
         Ok(Self {
             local_node_id,
@@ -708,11 +905,57 @@ impl QuicDirectSessionSender {
             config,
             endpoint,
             runtime: Some(runtime),
+            client_config: Mutex::new(client_config),
+            tls_fingerprint: Mutex::new(initial_fingerprint),
+            tls_disabled: AtomicBool::new(false),
             connections: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
             connect_lock: Mutex::new(()),
             send_lock: Mutex::new(()),
         })
+    }
+
+    fn refresh_tls(&self) -> Result<(), String> {
+        let current = tls_source_fingerprint()?;
+        let mut state = self.tls_fingerprint.lock().unwrap();
+        if *state == Some(current) {
+            if self.tls_disabled.load(Ordering::Acquire) {
+                return Err("direct QUIC client configuration unavailable".into());
+            }
+            return Ok(());
+        }
+        let previous = *state;
+        *state = Some(current);
+        self.streams.lock().unwrap().clear();
+        let connections = std::mem::take(&mut *self.connections.lock().unwrap());
+        for (_, connection) in connections {
+            connection.close(0u32.into(), b"TLS credentials changed");
+        }
+        match current {
+            Some(_) => match self.config.quic_client() {
+                Ok(client) => {
+                    *self.client_config.lock().unwrap() = client;
+                    self.tls_disabled.store(false, Ordering::Release);
+                    Ok(())
+                }
+                Err(error) => {
+                    self.tls_disabled.store(true, Ordering::Release);
+                    crate::security_config::audit_event("tls_reload_rejected", &error);
+                    Err(error)
+                }
+            },
+            None => {
+                if matches!(previous, Some(Some(_))) {
+                    self.tls_disabled.store(true, Ordering::Release);
+                    let error = "TLS material removed at runtime; direct QUIC connections disabled"
+                        .to_string();
+                    crate::security_config::audit_event("tls_reload_rejected", &error);
+                    Err(error)
+                } else {
+                    Ok(())
+                }
+            }
+        }
     }
 
     /// Deliver one frame to every peer. Returns `Ok` when at least one peer
@@ -731,6 +974,7 @@ impl QuicDirectSessionSender {
         // Sends on one session are serialized so the caller can drive the
         // current connection state and the stream map without interleaving.
         let _guard = self.send_lock.lock().unwrap();
+        self.refresh_tls()?;
         let mut delivered = 0usize;
         let mut last_error = "no direct session peer".to_string();
         for peer in peers {
@@ -763,6 +1007,7 @@ impl QuicDirectSessionSender {
         let wrapped = wrap_source_meta(data, source_qos, source_gid);
         let data: &[u8] = &wrapped;
         let _guard = self.send_lock.lock().unwrap();
+        self.refresh_tls()?;
         let mut prepared = Vec::with_capacity(peers.len());
         for peer in peers {
             match self.connection(peer) {
@@ -899,12 +1144,20 @@ impl QuicDirectSessionSender {
             transport: self.config.transport,
             bulk: false,
         };
+        let client_config = self.client_config.lock().unwrap().clone();
+        if self.tls_disabled.load(Ordering::Acquire) {
+            return Err("direct QUIC client configuration unavailable".into());
+        }
         let mut last = "no session address".to_string();
         for addr in addrs {
             let result = runtime.block_on(async {
                 let connecting = self
                     .endpoint
-                    .connect(addr, &crate::security_config::tls_server_name())
+                    .connect_with(
+                        client_config.clone(),
+                        addr,
+                        &crate::security_config::tls_server_name(),
+                    )
                     .map_err(|error| format!("connect {addr}: {error}"))?;
                 let connection = tokio::time::timeout(CONNECT_TIMEOUT, connecting)
                     .await
@@ -931,7 +1184,18 @@ impl QuicDirectSessionSender {
                     Ok(())
                 };
                 match tokio::time::timeout(CONNECT_TIMEOUT, handshake).await {
-                    Ok(Ok(())) => Ok(connection),
+                    Ok(Ok(())) => {
+                        if let Err(error) = crate::security_config::verify_quic_peer_identity(
+                            &connection,
+                            peer.host,
+                            "direct session server identity",
+                        ) {
+                            connection.close(0u32.into(), b"peer identity mismatch");
+                            Err(error)
+                        } else {
+                            Ok(connection)
+                        }
+                    }
                     Ok(Err(error)) => {
                         connection.close(0u32.into(), b"handshake rejected");
                         Err(error)
@@ -1049,6 +1313,11 @@ impl TcpDirectListener {
             .map_err(|error| error.to_string())?
             .port();
         let tls_server = config.tls_server()?;
+        let initial_tls_fingerprint = if config.transport == BrokerTransport::TcpTls {
+            Some(tls_source_fingerprint()?)
+        } else {
+            None
+        };
         let local_hello = BrokerHello {
             gateway_version: GATEWAY_VERSION,
             daemon_id: local_node_id,
@@ -1074,6 +1343,7 @@ impl TcpDirectListener {
                         listener,
                         config,
                         tls_server,
+                        initial_tls_fingerprint,
                         local_hello,
                         domain_id,
                         subscriptions,
@@ -1261,6 +1531,30 @@ impl Drop for QuicDirectListener {
     }
 }
 
+struct DirectQuicConnectionGuard {
+    id: u64,
+    connections: Arc<Mutex<HashMap<u64, quinn::Connection>>>,
+}
+
+impl Drop for DirectQuicConnectionGuard {
+    fn drop(&mut self) {
+        self.connections.lock().unwrap().remove(&self.id);
+    }
+}
+
+fn close_direct_quic_connections(
+    connections: &Arc<Mutex<HashMap<u64, quinn::Connection>>>,
+    reason: &'static [u8],
+) {
+    let snapshot: Vec<quinn::Connection> = {
+        let connections = connections.lock().unwrap();
+        connections.values().cloned().collect()
+    };
+    for connection in snapshot {
+        connection.close((0u32).into(), reason);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn quic_direct_accept_loop(
     endpoint: Endpoint,
@@ -1272,7 +1566,24 @@ async fn quic_direct_accept_loop(
     shm: Option<Arc<crate::daemon::discovery_shm::ShmDiscovery>>,
     publisher_cache: Option<Arc<PublisherCache>>,
 ) {
+    let active_connections: Arc<Mutex<HashMap<u64, quinn::Connection>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let mut tls_fingerprint = Some(tls_source_fingerprint().unwrap_or(None));
+    let mut last_tls_check = Instant::now();
     while !stop.load(Ordering::Acquire) {
+        if last_tls_check.elapsed() >= Duration::from_secs(1) {
+            last_tls_check = Instant::now();
+            match crate::security_config::reload_quic_server_tls(&endpoint, &mut tls_fingerprint) {
+                Ok(false) => {}
+                Ok(true) => {
+                    close_direct_quic_connections(&active_connections, b"TLS credentials reloaded")
+                }
+                Err(error) => {
+                    tracing::warn!("session direct QUIC TLS reload rejected: {error}");
+                    close_direct_quic_connections(&active_connections, b"TLS credentials rejected");
+                }
+            }
+        }
         let incoming = tokio::select! {
             _ = tokio::time::sleep(Duration::from_millis(20)) => continue,
             incoming = endpoint.accept() => incoming,
@@ -1284,10 +1595,20 @@ async fn quic_direct_accept_loop(
         let subscriptions = subscriptions.clone();
         let shm = shm.clone();
         let publisher_cache = publisher_cache.clone();
+        let active_connections = active_connections.clone();
         tokio::spawn(async move {
             let connection = match tokio::time::timeout(CONNECT_TIMEOUT, incoming).await {
                 Ok(Ok(connection)) => connection,
                 _ => return,
+            };
+            let connection_id = connection.stable_id() as u64;
+            active_connections
+                .lock()
+                .unwrap()
+                .insert(connection_id, connection.clone());
+            let _connection_guard = DirectQuicConnectionGuard {
+                id: connection_id,
+                connections: active_connections,
             };
             handle_quic_direct_connection(
                 connection,
@@ -1326,6 +1647,26 @@ async fn handle_quic_direct_connection(
             || !remote.domains.contains(&domain_id)
         {
             return Err("direct session profile mismatch".to_string());
+        }
+        if crate::security_config::tls_configured() {
+            let expected_host = shm.as_deref().and_then(|shm| {
+                shm.node_table()
+                    .iter()
+                    .find(|entry| {
+                        entry.state.load(Ordering::Acquire) == 2
+                            && entry.node_id == remote.daemon_id
+                            && entry.domain_id == domain_id
+                            && entry.daemon_origin != 0
+                    })
+                    .map(|entry| entry.daemon_origin)
+            });
+            let expected_host = expected_host
+                .ok_or_else(|| "direct session peer host identity is unknown".to_string())?;
+            crate::security_config::verify_quic_peer_identity(
+                &connection,
+                expected_host,
+                "direct session client identity",
+            )?;
         }
         write_hello_async(&mut send, &local_hello).await?;
         send.finish()
@@ -1574,7 +1915,8 @@ async fn read_hello_async(stream: &mut quinn::RecvStream) -> Result<BrokerHello,
 fn direct_accept_loop(
     listener: TcpListener,
     config: DirectSessionConfig,
-    tls_server: Option<Arc<rustls::ServerConfig>>,
+    mut tls_server: Option<Arc<rustls::ServerConfig>>,
+    mut tls_fingerprint: Option<Option<[u8; 32]>>,
     local_hello: BrokerHello,
     domain_id: u32,
     subscriptions: Arc<Mutex<HashMap<TopicHash, Arc<LocalPubSub>>>>,
@@ -1584,7 +1926,39 @@ fn direct_accept_loop(
     shm: Option<Arc<crate::daemon::discovery_shm::ShmDiscovery>>,
     publisher_cache: Option<Arc<PublisherCache>>,
 ) {
+    let mut last_tls_check = Instant::now();
     while !stop.load(Ordering::Acquire) {
+        if config.transport == BrokerTransport::TcpTls
+            && last_tls_check.elapsed() >= Duration::from_secs(1)
+        {
+            last_tls_check = Instant::now();
+            let current = tls_source_fingerprint().unwrap_or(None);
+            if tls_fingerprint != Some(current) {
+                let previous = tls_fingerprint;
+                tls_fingerprint = Some(current);
+                match current {
+                    Some(_) => match crate::quic_transport::configure_tcp_server_from_env() {
+                        Ok(server) => tls_server = Some(server),
+                        Err(error) => {
+                            tls_server = None;
+                            crate::security_config::audit_event("tls_reload_rejected", &error);
+                        }
+                    },
+                    None => {
+                        if matches!(previous, Some(Some(_))) {
+                            tls_server = None;
+                            crate::security_config::audit_event(
+                                "tls_reload_rejected",
+                                "TLS material removed at runtime; direct session listener disabled",
+                            );
+                        }
+                    }
+                }
+                for (_, socket) in sockets.lock().unwrap().drain() {
+                    let _ = socket.shutdown(std::net::Shutdown::Both);
+                }
+            }
+        }
         match listener.accept() {
             Ok((stream, _)) => {
                 let _ = stream.set_nodelay(true);
@@ -1683,12 +2057,15 @@ fn handle_direct_connection(
     publisher_cache: Option<Arc<PublisherCache>>,
 ) {
     let _socket_guard = DirectSocketGuard { id, sockets };
+    if config.transport == BrokerTransport::TcpTls && tls_server.is_none() {
+        return;
+    }
     let mut stream: Box<dyn DirectStream> = if let Some(server) = tls_server {
         let connection = match rustls::ServerConnection::new(server) {
             Ok(connection) => connection,
             Err(_) => return,
         };
-        Box::new(StreamOwned::new(connection, stream))
+        Box::new(TlsServerDirectStream(StreamOwned::new(connection, stream)))
     } else {
         Box::new(stream)
     };
@@ -1703,6 +2080,31 @@ fn handle_direct_connection(
         || !remote.domains.contains(&domain_id)
     {
         return;
+    }
+    if crate::security_config::tls_configured() {
+        let expected_host = shm.as_deref().and_then(|shm| {
+            shm.node_table()
+                .iter()
+                .find(|entry| {
+                    entry.state.load(Ordering::Acquire) == 2
+                        && entry.node_id == remote.daemon_id
+                        && entry.domain_id == domain_id
+                        && entry.daemon_origin != 0
+                })
+                .map(|entry| entry.daemon_origin)
+        });
+        let Some(expected_host) = expected_host else {
+            return;
+        };
+        if crate::security_config::verify_peer_certificate_der(
+            stream.peer_leaf().as_deref(),
+            expected_host,
+            "direct session client identity",
+        )
+        .is_err()
+        {
+            return;
+        }
     }
     if write_hello(&mut *stream, &local_hello).is_err() {
         return;
@@ -2033,6 +2435,8 @@ mod tests {
         interruptions: usize,
     }
 
+    impl DirectStream for ChunkWriter {}
+
     impl Read for ChunkWriter {
         fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
             Ok(0)
@@ -2090,6 +2494,8 @@ mod tests {
             Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
         }
     }
+
+    impl DirectStream for FailingWriter {}
 
     impl Write for FailingWriter {
         fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
@@ -2152,7 +2558,9 @@ mod tests {
             security_mode: SecurityMode::Classic,
             cipher: QuicCipher::Aes256Gcm,
             registry,
-            tls_client: None,
+            tls_client: Mutex::new(None),
+            tls_fingerprint: Mutex::new(None),
+            tls_disabled: AtomicBool::new(false),
             connections: Mutex::new(connections),
             debug: false,
         };

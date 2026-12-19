@@ -48,7 +48,9 @@ Explicit configuration:
 | `QAXON_TLS_PINNED_SHA256` | One or more `sha256:<64 hex>` leaf-certificate fingerprint pins. |
 | `QAXON_TLS_CRL_FILE` | PEM bundle or single DER CRL checked against every non-root certificate in the peer chain. |
 | `QAXON_TLS_OCSP_RESPONSE_FILE` | DER-encoded OCSP response stapled by a server for its own leaf certificate. |
-| `QAXON_TLS_REQUIRE_OCSP` | When `1`/`true`/`yes`/`on`, clients reject servers that do not staple a currently valid `GOOD` OCSP response. |
+| `QAXON_TLS_REQUIRE_OCSP` | When `1`/`true`/`yes`/`on`, clients reject servers that do not staple a currently valid `GOOD` OCSP response; signed discovery HELLOs must also carry and validate a staple. |
+| `QAXON_TLS_ONLINE_REVOCATION` | When `1`, fetch CRLs from certificate CRL distribution points and OCSP responses from AIA OCSP URLs (lazily, cached, fail-closed if no valid revocation material is obtained). |
+| `QAXON_TLS_REVOCATION_CACHE_SECS` | Online CRL/OCSP cache lifetime (default `300`, `0` disables caching). |
 | `QAXON_STRICT_KEY_PERMISSIONS` | When `1`, private key files with any group/other permission bits are rejected instead of warning. |
 
 Behavior:
@@ -88,16 +90,27 @@ Behavior:
   for verification. Pinned-only configurations without an issuer chain fail
   closed if CRL/OCSP checking is requested. TLS 1.3 does not staple OCSP for
   client certificates, so `QAXON_TLS_REQUIRE_OCSP` applies to server
-  authentication while client certificates are checked with CRLs.
+  authentication while client certificates are checked with CRLs or online OCSP
+  on the verifier side.
+- `QAXON_TLS_ONLINE_REVOCATION=1` extends revocation beyond preconfigured local
+  files: the verifier extracts HTTP(S) CRL distribution points and OCSP AIA URLs
+  from the peer chain, fetches them with bounded timeouts/response sizes
+  (caching results for `QAXON_TLS_REVOCATION_CACHE_SECS`), and validates the
+  response with the same chain/issuer rules. If no valid CRL or OCSP material
+  can be obtained, the handshake fails closed. Certificate-controlled URLs are
+  contacted by this opt-in mode, so restrict egress or prefer HTTPS/private PKI
+  endpoints.
 - Private key files are opened with `O_NOFOLLOW`, must be owned by the current
   Unix user (or be read by root), and world-writable files are rejected.
   Group/world-readable keys emit an `insecure_key_permissions` audit warning;
   `QAXON_STRICT_KEY_PERMISSIONS=1` enforces mode `0600` (or stricter).
 - `qaxon_daemon` and `qaxon_broker` reload listener TLS credentials (CA, cert,
-  key, CRLs, OCSP staple) when the configured files change, and broker TCP/TLS
-  links reload their server/client configuration as well. Malformed or removed
-  reloads disable new handshakes fail-closed and emit `tls_reload_rejected`.
-  Existing established connections are not torn down by a reload.
+  key, CRLs, OCSP staple, online-revocation settings) when the configured files
+  change, and broker TCP/TLS links plus direct session/bulk paths reload their
+  TLS configuration as well. On a changed or rejected reload, tracked active
+  connections are closed so peers must re-authenticate under the reloaded
+  credentials; malformed or removed reloads disable new handshakes fail-closed
+  and emit `tls_reload_rejected`.
 
 ## SROS2 keystore, governance, and permissions
 
@@ -144,9 +157,11 @@ Validation is fail-closed:
   fail-closed rather than ignored.
 - Permission policies, certificates, keys, governance, and public CA files are
   watched with a content fingerprint (`QAXON_SECURITY_RELOAD_MS`, default 250
-  ms). A valid change hot-reloads active `EnclavePolicy` handles; a malformed,
-  missing, or tampered reload sets the keystore fail-closed and emits
-  `keystore_reload_rejected` until the files become valid again.
+  ms). A valid change hot-reloads active `EnclavePolicy` handles. Malformed
+  governance/permissions/signatures fail the whole keystore closed; malformed,
+  expired, or mismatched cert/key material is isolated per enclave so unrelated
+  valid enclaves keep working while the affected enclave fails closed and emits
+  `keystore_reload_rejected` until fixed.
 
 Enforcement points:
 
@@ -226,14 +241,16 @@ Properties and limits:
 
 UDP discovery HELLOs keep the legacy base packet and optionally append an
 authentication envelope (`QXHAUTH1` trailer). With TLS credentials configured,
-the sender signs the base HELLO with its certificate key and includes its chain;
-receivers verify the signature, certificate validity, chain/pins, CRL, and
-fingerprint-derived daemon id before accepting the HELLO. Unsigned or tampered
-HELLOs are rejected and audited when mTLS is configured. In QKD mode, once an
-active session exists, the sender attaches per-target HMAC-SHA256 tags computed
-with the QKD session key; bootstrap HELLOs before the PSK exists remain
-unsigned hints and are authenticated by the QUIC PSK handshake. Zero-config
-classic mode remains explicitly unauthenticated.
+the sender signs the base HELLO with its certificate key and includes its chain
+and, when configured, an OCSP staple; receivers verify the signature,
+certificate validity, chain/pins, CRL/OCSP, and fingerprint-derived daemon id
+before accepting the HELLO. Unsigned or tampered HELLOs are rejected and
+audited when mTLS is configured. In QKD mode, once an active session exists,
+the sender attaches per-target HMAC-SHA256 tags computed with the QKD session
+key; bootstrap HELLOs before the PSK exists remain unsigned hints and are
+authenticated by the QUIC PSK handshake. Zero-config classic mode remains
+explicitly unauthenticated. Authenticated HELLO packets are capped at 16 KiB;
+oversized envelopes are rejected/audited instead of being truncated.
 
 Graph sync uses versioned `QXSYNC02` frames carrying frame kind, domain id,
 sender daemon id, monotonic sequence number, and the node payload. On each
@@ -333,12 +350,13 @@ Connection setup rejects:
 
 ## Residual limitations and claims not supported
 
-- Revocation is enforced from locally configured CRL files and server-stapled
-  OCSP responses; QAXON does not perform online OCSP/CRL fetching, delta-CRL
-  handling, or listen for revocation push updates. Existing established
-  connections are not torn down when a reload changes trust material; new
-  handshakes enforce the reloaded configuration. Pinned-only mode without an
-  issuer chain cannot validate CRL/OCSP and fails closed if they are configured.
+- Revocation supports configured CRL files, server-stapled OCSP, and opt-in
+  online CRL distribution-point/AIA OCSP fetching. Delta CRLs, OCSP responder
+  service hosting, and push revocation notifications are not implemented.
+  Pinned-only mode without an issuer chain cannot validate CRL/OCSP and fails
+  closed if configured. Reloading TLS material closes tracked active
+  connections; there is no periodic revalidation of an established connection
+  when a certificate simply expires or a CRL changes on an untracked peer.
 - TLS/keystore hot reload polls file content periodically; there is no
   filesystem notification, and the daemon/broker host identity is process-wide,
   so use a stable host certificate for daemon/broker processes.
@@ -357,12 +375,17 @@ Connection setup rejects:
   X25519 + ML-KEM-768, but authentication uses classical certificates/pins.
 - QKD session keys and bootstrap identity rely on the KME/SAE profile; the
   bundled QuKayDee beta profiles are test fixtures rather than production IAM.
+  QKD key-announcement/ACK/error control datagrams and pre-session bootstrap
+  HELLOs are unauthenticated hints (spoofable for retries/DoS, not key
+  forgery); only the later QUIC PSK handshake authenticates the session.
+- QKD `psk_ke` has no independent Diffie-Hellman forward secrecy, and no
+  automatic certificate enrollment, HSM/TPM key backing, or tamper-evident
+  remote audit anchoring is implemented.
 - Optional `QAXON_DIRECT_SESSION`/`QAXON_DIRECT_SERVICE`/legacy direct-bulk
-  paths validate peer certificate chains and server names when TLS is
-  configured, but bind direct session endpoints to their advertised session
-  node ids rather than the certificate fingerprint-derived host daemon id. They
-  are off by default; keep them disabled for deployments requiring per-host
-  identity pinning.
+  paths validate peer certificates and bind TLS peers to certificate
+  fingerprint-derived host daemon IDs in addition to their session node IDs;
+  direct-bulk identifies the local session by the host daemon ID so it matches
+  broker certificate authentication. They remain off by default.
 - Daemon and broker share a process-host identity derived from the certificate
   selected by `QAXON_TLS_ENCLAVE`/`ROS_SECURITY_ENCLAVE_OVERRIDE` (or explicit
   `QAXON_TLS_*`). If a host runs multiple enclave processes, start or inherit
@@ -390,10 +413,12 @@ Connection setup rejects:
 - `security_tls` integration tests perform real QUIC and TCP/TLS handshakes for
   valid mTLS, wrong CA, wrong server name, expired certificates, missing client
   certificates, pinned-only success, pin mismatch, expired pins, CRL
-  valid/revoked/expired/unrelated cases, stapled/required OCSP, runtime TLS
-  CA/certificate hot reload with fail-closed malformed reload, signed discovery
-  HELLO verification/rejection, and broker-link certificate identity
-  matching/mismatch.
+  valid/revoked/expired/unrelated cases, stapled/required OCSP, online CRL/OCSP
+  fetching, runtime TLS CA/certificate hot reload with active-link teardown and
+  fail-closed malformed reload, signed discovery HELLO verification/OCSP
+  enforcement, and broker-link certificate identity matching/mismatch.
+- `peer_discovery` tests cover authenticated HELLO size limits and QKD
+  session-key HMAC authentication/rejection.
 - `peer_sync` tests cover `QXSYNC02` origin binding, sequence replay rejection,
   legacy frame rejection, and state isolation.
 - `.github/scripts/security_test.sh` generates a real `ros2 security` keystore,

@@ -152,7 +152,7 @@ one path.
 | `session/service.rs`   | Service request/response routing, client/server reference counting, response ownership per client.                                                                                                                                                                                                                                                                                                                 |
 | `session/subscribe.rs` | Subscription take path, queue draining, QoS-aware delivery.                                                                                                                                                                                                                                                                                                                                                        |
 | `session/publish.rs`   | Publish path: local ring write, broker wake signal, direct TCP/QUIC publish for topics with no local subscriber, and legacy remote fan-out of serialized payloads.                                                                                                                                                                                                                                                 |
-| `session/direct.rs`    | Optional direct TCP and QUIC paths: publisher-to-remote-broker large frames, and an opt-in publisher-to-subscriber-session listener (`QAXON_DIRECT_SESSION`) that also carries service request/response envelopes (`QAXON_DIRECT_SERVICE`). QUIC reuses one unidirectional stream per peer and direction for successive frames; both transports use cached route selection and fall back to the broker on failure. |
+| `session/direct.rs`    | Optional direct TCP and QUIC paths: publisher-to-remote-broker large frames, and an opt-in publisher-to-subscriber-session listener (`QAXON_DIRECT_SESSION`) that also carries service request/response envelopes (`QAXON_DIRECT_SERVICE`). QUIC reuses one unidirectional stream per peer and direction for successive frames; both transports use cached route selection, reload TLS settings, bind authenticated peers to certificate-derived host IDs when TLS is configured, and fall back to the broker on failure. |
 | `session/routing.rs`   | Daemon match synchronization, gateway direct-host lookup, and legacy per-process QUIC route tables. In gateway mode the legacy tables remain for graph introspection; no QUIC endpoint is created.                                                                                                                                                                                                                 |
 | `session/events.rs`    | Session-level event plumbing.                                                                                                                                                                                                                                                                                                                                                                                      |
 | `qos.rs`               | QoS profile representation, policy defaults, and publisher/subscription compatibility checks.                                                                                                                                                                                                                                                                                                                      |
@@ -260,7 +260,7 @@ restore it.
 
 | File                       | Responsibility                                                                                                           |
 | -------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| `security_config.rs`       | mTLS credential loading/verifiers, pinned identity, CRL/OCSP verification, TLS/keystore hot reload, signed discovery HELLO verification, certificate fingerprint/validity helpers, SROS2 keystore + CMS-signed governance/permissions/partition enforcement, SHM per-enclave key derivation/discovery, private-key permission checks, peer identity checks, audit events. |
+| `security_config.rs`       | mTLS credential loading/verifiers, pinned identity, CRL/OCSP verification plus opt-in cached online CRL-distribution-point/AIA OCSP fetch, TLS/keystore hot reload and connection-teardown signalling, signed discovery HELLO verification, certificate fingerprint/validity helpers, SROS2 keystore + CMS-signed governance/permissions/partition enforcement with per-enclave cert/key error isolation, SHM per-enclave key derivation/discovery, private-key permission checks, peer identity checks, audit events. |
 | `security.rs`              | ACL engine, audit logging helpers, runtime validation, the `AXQKD001` message envelope, and QKD crypto helpers.         |
 | `qkd.rs`                   | ETSI GS QKD 014 KME client, daemon-pair key negotiation messages, and the user-only SHM key store.                       |
 | `security_mode.rs`         | Strict `classic` / `qkd` mode parsing and ChaCha20/AES-256 traffic cipher selection.                                     |
@@ -643,9 +643,11 @@ wait set.
   creator/slot metadata are encrypted by default, but structural ring header
   fields and ring/topic names remain plaintext, and same-UID processes can read
   keystore keys and map rings; use OS separation for hard isolation. CRL/OCSP
-  revocation is enforced from configured local/stapled material and TLS
-  listeners hot-reload trust files; existing connections are not torn down on
-  revocation and there is no online OCSP/CRL fetch. See
+  revocation supports configured local files, stapled OCSP, and opt-in online
+  distribution-point/AIA fetching; TLS listeners and direct/broker paths
+  hot-reload trust files and close tracked connections on change, but delta CRLs,
+  responder hosting, push updates, and periodic revalidation of untracked live
+  connections remain unimplemented. See
   [`CRYPTOGRAPHY.md`](../security/CRYPTOGRAPHY.md).
 - A daemon crash is recovered without restarting ROS nodes, but deleting the
   discovery segment (`/dev/shm/qaxon_*`) while nodes are live still leaves
@@ -671,10 +673,11 @@ wait set.
   and peer graph sync, returned by `rmw_get_node_names_with_enclaves`, and
   enforced with a keystore at endpoint creation, graph queries, broker relay
   planning, service paths, and SHM ring creator/attacher checks. Signed keystore
-  artifacts are verified with OpenSSL CMS, content-fingerprinted for fail-closed
-  hot reload, and checked for CRL/stapled-OCSP revocation. DDS `<partitions>`
-  criteria are enforced against the default partition `""`; `<data_tags>` is
-  rejected fail-closed.
+  artifacts are verified with OpenSSL CMS, content-fingerprinted for hot reload
+  (cert/key errors isolated per enclave; governance/permissions/signatures fail
+  globally), and checked for CRL/stapled/online-OCSP revocation. DDS
+  `<partitions>` criteria are enforced against the default partition `""`;
+  `<data_tags>` is rejected fail-closed.
 - Multiple service servers with the same name in one session share the request
   ring but claim each request through unique server tokens, so each request is
   handled by exactly one server.
@@ -705,7 +708,7 @@ In `qaxon_core/tests/`, run with
 | `daemon_integration.rs`                    | Daemon startup, XML-RPC graph queries, SHM registration                                        |
 | `remote_integration.rs`                    | Session APIs, compression, content filtering, counters                                         |
 | `security_env.rs`                          | SHM metadata encryption, per-enclave key discovery, encryption opt-out/key mismatch, key-file hardening, audit log |
-| `security_tls.rs`                          | Real QUIC/TCP handshakes: mTLS, pinned-only, CRL/OCSP, TLS hot reload, signed HELLO, broker identity |
+| `security_tls.rs`                          | Real QUIC/TCP handshakes: mTLS, pinned-only, CRL/OCSP, online CRL/OCSP fetch, TLS hot reload + active-link teardown, signed HELLO/OCSP, broker identity |
 | `quic_integration.rs`                      | Legacy per-process QUIC connect, streams, service calls, shutdown                              |
 | `topic_stall_recovery.rs`                  | A stalled QUIC stream times out and the pipeline reconnects                                    |
 | `qkd_quic_psk.rs`                          | Real QUIC external-PSK round trips with both traffic ciphers and fail-closed behavior          |

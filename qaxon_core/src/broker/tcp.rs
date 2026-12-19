@@ -212,6 +212,8 @@ impl TcpLinkManager {
     }
 
     /// Reload TCP/TLS server and client credentials when trust files change.
+    /// Existing connections are closed only when the TLS configuration actually
+    /// changes (or a reload is rejected).
     pub fn reload_tls(&self) -> Result<bool, String> {
         if self.config.transport == crate::broker::transport::BrokerTransport::TcpPlain {
             return Ok(false);
@@ -223,7 +225,7 @@ impl TcpLinkManager {
             return Ok(false);
         }
         *guard = Some(current);
-        match current {
+        let result = match current {
             Some(_) => {
                 match crate::quic_transport::configure_tcp_server_from_env().and_then(|server| {
                     crate::quic_transport::configure_tcp_client_for_daemon(Some(0))
@@ -253,6 +255,27 @@ impl TcpLinkManager {
                 } else {
                     Ok(false)
                 }
+            }
+        };
+        if !matches!(result, Ok(false)) {
+            self.close_all_links();
+        }
+        result
+    }
+
+    fn close_all_links(&self) {
+        let links: Vec<Arc<TcpLink>> = {
+            let links = self.links.lock().unwrap();
+            links.values().cloned().collect()
+        };
+        for link in links {
+            let conn = link.conn.lock().unwrap().take();
+            if let Some((conn, _)) = conn {
+                Self::close_connection(&conn);
+            }
+            let bulk = std::mem::take(&mut *link.bulk.lock().unwrap());
+            for conn in bulk {
+                Self::close_connection(&conn);
             }
         }
     }
@@ -384,6 +407,10 @@ impl TcpLinkManager {
                 let mut writer = conn.writer.lock().await;
                 let _ = writer.shutdown().await;
             });
+        } else {
+            unsafe {
+                libc::shutdown(conn.fd, libc::SHUT_RDWR);
+            }
         }
     }
 

@@ -3,6 +3,9 @@
 //! The test mutates process-wide `QAXON_TLS_*` variables while building each
 //! rustls/quinn configuration; all scenarios run sequentially in one test.
 
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -15,7 +18,7 @@ use openssl::pkey::{PKey, Private};
 use openssl::x509::extension::{
     BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectAlternativeName,
 };
-use openssl::x509::{X509Builder, X509NameBuilder, X509};
+use openssl::x509::{X509Builder, X509Extension, X509NameBuilder, X509};
 use qaxon_core::broker::link::{BrokerConfig, HostLinkManager};
 use qaxon_core::broker::transport::BrokerTransport;
 use qaxon_core::daemon::peer_discovery::{
@@ -99,6 +102,29 @@ fn make_leaf(
     not_before_days: i64,
     not_after_days: i64,
 ) -> (PKey<Private>, X509) {
+    make_leaf_with_urls(
+        ca_key,
+        ca_cert,
+        cn,
+        san,
+        not_before_days,
+        not_after_days,
+        None,
+        None,
+    )
+}
+
+#[allow(deprecated, clippy::too_many_arguments)]
+fn make_leaf_with_urls(
+    ca_key: &PKey<Private>,
+    ca_cert: &X509,
+    cn: &str,
+    san: &str,
+    not_before_days: i64,
+    not_after_days: i64,
+    crl_url: Option<&str>,
+    ocsp_url: Option<&str>,
+) -> (PKey<Private>, X509) {
     let key = new_key();
     let mut name = X509NameBuilder::new().unwrap();
     name.append_entry_by_text("CN", cn).unwrap();
@@ -142,6 +168,26 @@ fn make_leaf(
         .build(&builder.x509v3_context(Some(ca_cert), None))
         .unwrap();
     builder.append_extension(san_ext).unwrap();
+    if let Some(url) = crl_url {
+        let ext = X509Extension::new(
+            None,
+            Some(&builder.x509v3_context(Some(ca_cert), None)),
+            "crlDistributionPoints",
+            &format!("URI:{url}"),
+        )
+        .unwrap();
+        builder.append_extension(ext).unwrap();
+    }
+    if let Some(url) = ocsp_url {
+        let ext = X509Extension::new(
+            None,
+            Some(&builder.x509v3_context(Some(ca_cert), None)),
+            "authorityInfoAccess",
+            &format!("OCSP;URI:{url}"),
+        )
+        .unwrap();
+        builder.append_extension(ext).unwrap();
+    }
     builder.sign(ca_key, MessageDigest::sha256()).unwrap();
     (key, builder.build())
 }
@@ -171,6 +217,8 @@ const TLS_ENV: &[&str] = &[
     "QAXON_TLS_CRL_FILE",
     "QAXON_TLS_OCSP_RESPONSE_FILE",
     "QAXON_TLS_REQUIRE_OCSP",
+    "QAXON_TLS_ONLINE_REVOCATION",
+    "QAXON_TLS_REVOCATION_CACHE_SECS",
     "ROS_SECURITY_KEYSTORE",
     "QAXON_TLS_ENCLAVE",
 ];
@@ -198,6 +246,16 @@ fn apply_env_with_revocation(
     ocsp: Option<&Path>,
     require_ocsp: bool,
 ) {
+    apply_env_full(side, crl, ocsp, require_ocsp, false);
+}
+
+fn apply_env_full(
+    side: &Side<'_>,
+    crl: Option<&Path>,
+    ocsp: Option<&Path>,
+    require_ocsp: bool,
+    online_revocation: bool,
+) {
     clear_tls_env();
     if let Some(ca) = side.ca {
         std::env::set_var("QAXON_TLS_CA_FILE", ca);
@@ -218,6 +276,9 @@ fn apply_env_with_revocation(
     }
     if require_ocsp {
         std::env::set_var("QAXON_TLS_REQUIRE_OCSP", "1");
+    }
+    if online_revocation {
+        std::env::set_var("QAXON_TLS_ONLINE_REVOCATION", "1");
     }
 }
 
@@ -240,6 +301,21 @@ fn build_quic_client_revocation(
 ) -> Result<quinn::ClientConfig, String> {
     apply_env_with_revocation(side, crl, None, require_ocsp);
     let config = qaxon_core::quic_transport::configure_client_for_daemon(None);
+    clear_tls_env();
+    config
+}
+
+fn build_quic_client_online(side: &Side<'_>) -> Result<quinn::ClientConfig, String> {
+    apply_env_full(side, None, None, false, true);
+    let config = qaxon_core::quic_transport::configure_client_for_daemon(None);
+    clear_tls_env();
+    config
+}
+
+fn build_quic_server_online(side: &Side<'_>) -> Result<quinn::ServerConfig, String> {
+    apply_env_with_revocation(side, None, None, false);
+    let (cert, key) = qaxon_core::quic_transport::generate_self_signed_certs();
+    let config = qaxon_core::quic_transport::configure_server(cert, key);
     clear_tls_env();
     config
 }
@@ -592,6 +668,56 @@ async fn tcp_accepts(
     client_ok && server_ok
 }
 
+type RevocationRoutes = Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>>;
+
+fn spawn_revocation_http_server() -> (String, RevocationRoutes) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let routes: RevocationRoutes = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let routes_thread = routes.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                break;
+            };
+            let routes = routes_thread.clone();
+            std::thread::spawn(move || {
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 4096];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            request.extend_from_slice(&buffer[..n]);
+                            if request.len() > 64 * 1024 {
+                                return;
+                            }
+                        }
+                    }
+                }
+                let request_line = String::from_utf8_lossy(&request);
+                let path = request_line
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let body = routes.lock().unwrap().get(path).cloned();
+                let (status, body) = match body {
+                    Some(body) => ("200 OK", body),
+                    None => ("404 Not Found", Vec::new()),
+                };
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&body);
+            });
+        }
+    });
+    (format!("http://{addr}"), routes)
+}
+
 #[test]
 fn mtls_quic_and_tcp_positive_and_negative_cases() {
     qaxon_core::quic_transport::install_quic_crypto();
@@ -927,6 +1053,140 @@ fn mtls_quic_and_tcp_positive_and_negative_cases() {
         "a server without an OCSP staple must fail when the client requires OCSP"
     );
 
+    // Online revocation: fetch CRL distribution points and AIA OCSP responses.
+    let (http_base, routes) = spawn_revocation_http_server();
+    let client_online = build_quic_client_online(&client_valid).unwrap();
+
+    let crl_url = format!("{http_base}/crl");
+    let (online_key, online_cert) = make_leaf_with_urls(
+        &ca1_key,
+        &ca1_cert,
+        "qaxon-online-crl",
+        "qaxon",
+        -1,
+        30,
+        Some(&crl_url),
+        None,
+    );
+    let online_files = write_cert_pair(root, "online_crl", &online_key, &online_cert);
+    let online_valid_crl = write_crl_file(
+        root,
+        "online_valid",
+        &ca1_cert_path,
+        &ca1_key_path,
+        &online_cert,
+        false,
+        false,
+    );
+    routes
+        .lock()
+        .unwrap()
+        .insert("/crl".into(), std::fs::read(&online_valid_crl).unwrap());
+    let online_crl_side = Side {
+        ca: Some(&ca1_path),
+        files: &online_files,
+        pin: None,
+        server_name: None,
+    };
+    let server_online_crl = build_quic_server_online(&online_crl_side).unwrap();
+    assert!(
+        runtime.block_on(quic_accepts(
+            server_online_crl,
+            client_online.clone(),
+            "qaxon"
+        )),
+        "online CRL distribution-point fetch must accept a non-revoked chain"
+    );
+
+    let revoked_url = format!("{http_base}/crl_revoked");
+    let (revoked_key, revoked_cert) = make_leaf_with_urls(
+        &ca1_key,
+        &ca1_cert,
+        "qaxon-online-revoked",
+        "qaxon",
+        -1,
+        30,
+        Some(&revoked_url),
+        None,
+    );
+    let revoked_files = write_cert_pair(root, "online_revoked_srv", &revoked_key, &revoked_cert);
+    let online_revoked_crl = write_crl_file(
+        root,
+        "online_revoked",
+        &ca1_cert_path,
+        &ca1_key_path,
+        &revoked_cert,
+        true,
+        false,
+    );
+    routes.lock().unwrap().insert(
+        "/crl_revoked".into(),
+        std::fs::read(&online_revoked_crl).unwrap(),
+    );
+    let online_revoked_side = Side {
+        ca: Some(&ca1_path),
+        files: &revoked_files,
+        pin: None,
+        server_name: None,
+    };
+    let server_online_revoked = build_quic_server_online(&online_revoked_side).unwrap();
+    assert!(
+        !runtime.block_on(quic_accepts(
+            server_online_revoked,
+            client_online.clone(),
+            "qaxon"
+        )),
+        "online CRL fetch must reject a revoked certificate"
+    );
+
+    let ocsp_url = format!("{http_base}/ocsp");
+    let (ocsp_online_key, ocsp_online_cert) = make_leaf_with_urls(
+        &ca1_key,
+        &ca1_cert,
+        "qaxon-online-ocsp",
+        "qaxon",
+        -1,
+        30,
+        None,
+        Some(&ocsp_url),
+    );
+    let ocsp_online_files =
+        write_cert_pair(root, "online_ocsp_srv", &ocsp_online_key, &ocsp_online_cert);
+    let online_ocsp_response = write_ocsp_file(
+        root,
+        "online_ocsp",
+        &ca1_cert_path,
+        &ca1_key_path,
+        &ocsp_online_files.cert,
+        &ocsp_online_cert,
+        false,
+    );
+    routes.lock().unwrap().insert(
+        "/ocsp".into(),
+        std::fs::read(&online_ocsp_response).unwrap(),
+    );
+    let online_ocsp_side = Side {
+        ca: Some(&ca1_path),
+        files: &ocsp_online_files,
+        pin: None,
+        server_name: None,
+    };
+    let server_online_ocsp = build_quic_server_online(&online_ocsp_side).unwrap();
+    assert!(
+        runtime.block_on(quic_accepts(
+            server_online_ocsp,
+            client_online.clone(),
+            "qaxon"
+        )),
+        "online AIA OCSP fetch must accept a GOOD certificate"
+    );
+
+    let server_no_material = build_quic_server_revocation(&server_valid, None, None).unwrap();
+    assert!(
+        !runtime.block_on(quic_accepts(server_no_material, client_online, "qaxon")),
+        "online revocation mode must fail closed without CRL/OCSP material"
+    );
+
     clear_tls_env();
     let _ = pinned_other;
 
@@ -941,6 +1201,13 @@ fn mtls_quic_and_tcp_positive_and_negative_cases() {
         &client_valid,
         server_id,
         client_id,
+    ));
+    runtime.block_on(broker_reload_closes_active_link(
+        &server_valid,
+        &client_valid,
+        server_id,
+        client_id,
+        &valid_crl,
     ));
 
     // Authenticated UDP discovery HELLO: a TLS-signed HELLO verifies the chain,
@@ -972,6 +1239,23 @@ fn mtls_quic_and_tcp_positive_and_negative_cases() {
     assert_eq!(
         verify_hello_packet(&signed_hello, &verifier).unwrap(),
         hello
+    );
+    clear_tls_env();
+
+    // OCSP-required HELLOs carry and validate the signer's staple; a verifier
+    // with QAXON_TLS_REQUIRE_OCSP=1 rejects a signed HELLO without one.
+    apply_env_with_revocation(&server_valid, Some(&valid_crl), Some(&good_ocsp), true);
+    let ocsp_signed_hello = encode_hello_daemon_authenticated(&hello);
+    assert_eq!(
+        verify_hello_packet(&ocsp_signed_hello, &verifier).unwrap(),
+        hello
+    );
+    clear_tls_env();
+    apply_env_with_revocation(&server_valid, Some(&valid_crl), None, true);
+    let no_ocsp_signed_hello = encode_hello_daemon_authenticated(&hello);
+    assert!(
+        verify_hello_packet(&no_ocsp_signed_hello, &verifier).is_err(),
+        "an OCSP-required verifier must reject a signed HELLO without a staple"
     );
     clear_tls_env();
 
@@ -1159,6 +1443,52 @@ async fn broker_identity_checks(
         "broker certificate identity mismatch must be rejected"
     );
     assert!(!dialer_manager.is_connected(server_id));
+}
+
+async fn broker_reload_closes_active_link(
+    server_side: &Side<'_>,
+    client_side: &Side<'_>,
+    server_id: u64,
+    client_id: u64,
+    crl_path: &Path,
+) {
+    let server_manager = broker_manager(broker_endpoint(build_quic_server(server_side)), server_id);
+    server_manager.spawn_accept();
+    let server_addr = server_manager.local_addr().unwrap();
+    let client_manager = broker_manager(broker_endpoint(build_quic_server(client_side)), client_id);
+    apply_env(client_side);
+    let connected = client_manager
+        .ensure_connected(
+            server_id,
+            vec![format!("127.0.0.1:{}", server_addr.port()).parse().unwrap()],
+        )
+        .await;
+    clear_tls_env();
+    assert!(connected.is_ok(), "initial broker link must connect");
+    assert!(server_manager.is_connected(client_id));
+    assert!(client_manager.is_connected(server_id));
+
+    apply_env_with_revocation(server_side, Some(crl_path), None, false);
+    let reloaded = server_manager.reload_server_tls();
+    clear_tls_env();
+    assert!(
+        reloaded.unwrap(),
+        "installing a CRL must trigger a TLS reload"
+    );
+    assert!(
+        !server_manager.is_connected(client_id),
+        "a TLS reload must close existing inbound broker links"
+    );
+    for _ in 0..100 {
+        if !client_manager.is_connected(server_id) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        !client_manager.is_connected(server_id),
+        "the peer must observe the closed link"
+    );
 }
 
 fn broker_endpoint(server: quinn::ServerConfig) -> quinn::Endpoint {

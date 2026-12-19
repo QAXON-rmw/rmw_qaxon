@@ -30,13 +30,17 @@ shared-memory protection. The exact claims and residual limits are documented in
   issuer-signed CRLs over the full non-root chain with expiry/revocation checks.
   Servers staple a validated DER OCSP response from
   `QAXON_TLS_OCSP_RESPONSE_FILE`; clients validate it and can require it with
-  `QAXON_TLS_REQUIRE_OCSP=1`. `qaxon_daemon` and `qaxon_broker` listeners reload
-  TLS trust material when files change, and TCP/TLS broker links reload stored
-  server/client configs; malformed/removed reloads fail closed. Keystore
-  governance, permissions, certificates, and names are content-fingerprinted
-  and hot-reloaded (fail closed on malformed/tampered updates). Private keys are
-  checked for ownership, symlink, and mode issues; `QAXON_STRICT_KEY_PERMISSIONS`
-  enforces `0600`.
+  `QAXON_TLS_REQUIRE_OCSP=1` (including signed discovery HELLOs).
+  `QAXON_TLS_ONLINE_REVOCATION=1` fetches CRL distribution points and AIA OCSP
+  responses with bounded/cached HTTP(S) requests and fails closed without valid
+  material. `qaxon_daemon`, `qaxon_broker`, broker TCP/TLS links, and direct
+  session/bulk TLS contexts reload trust material; changed/rejected reloads
+  close tracked connections and force re-authentication, and malformed/removed
+  reloads fail closed. Keystore governance, permissions, certificates, and names
+  are content-fingerprinted and hot-reloaded; cert/key errors are isolated per
+  enclave while governance/permission/signature errors fail globally. Private
+  keys are checked for ownership, symlink, and mode issues;
+  `QAXON_STRICT_KEY_PERMISSIONS` enforces `0600`.
 - **SROS2 keystore and permissions.** Standard `ros2 security` keystores are
   loaded per enclave. `governance.xml`/`governance.p7s` and
   `permissions.xml`/`permissions.p7s` are verified with OpenSSL CMS against the
@@ -72,10 +76,10 @@ shared-memory protection. The exact claims and residual limits are documented in
   Daemon/broker certificate identity on a host is process-wide; use a stable host
   certificate/enclave for those processes when a host runs nodes in multiple
   enclaves.
-- **Revocation is local and does not disconnect live sessions.** QAXON checks
-  configured CRL files and stapled OCSP responses at handshake time; it does not
-  perform online OCSP/CRL fetching, delta CRLs, or terminate established
-  connections when a CRL later revokes a peer. Pinned-only mode without an
+- **Remaining revocation limits.** Online CRL distribution-point/AIA OCSP
+  fetching is opt-in and cached; delta CRLs, OCSP responder hosting, push
+  revocation updates, and periodic revalidation of an established connection
+  without a trust-file reload remain unimplemented. Pinned-only mode without an
   issuer chain cannot validate CRL/OCSP and fails closed.
 - **Hard same-UID enclave isolation.** Same-UID processes can read keystore keys,
   map rings, and override the enclave selector; metadata is encrypted and key
@@ -83,8 +87,9 @@ shared-memory protection. The exact claims and residual limits are documented in
   require separate OS users or sandboxes.
 - **DDS-Security coverage.** Standard ROS topics, services, action topics, and
   `""` partition criteria are enforced. `<data_tags>` and metadata-only policy
-  extensions are rejected fail-closed, and full DDS governance protection-kind
-  enforcement is not implemented.
+  extensions are rejected fail-closed; named partition selection and full DDS
+  governance protection-kind enforcement remain unimplemented because ROS does
+  not expose those attributes to endpoints.
 - **Post-quantum signatures.** Key establishment is hybrid X25519+ML-KEM-768 in
   classic mode; certificate signatures remain classical (typically ECDSA
   P-256). Add ML-DSA or a composite signature scheme if post-quantum

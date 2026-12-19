@@ -10,6 +10,10 @@ use crate::security_mode::SecurityMode;
 pub const DAEMON_MULTICAST_ADDR: &str = "239.255.0.2";
 pub const DAEMON_HELLO_INTERVAL_MS: u64 = 500;
 pub const DAEMON_MULTICAST_PORT: u16 = 7403;
+/// Maximum authenticated UDP HELLO packet size. The sender enforces this bound
+/// and the receiver allocates a matching buffer so a valid unsigned base HELLO
+/// can never be silently truncated by a larger certificate-chain envelope.
+pub const MAX_HELLO_PACKET_LEN: usize = 16 * 1024;
 
 /// Daemon-to-daemon HELLO/control multicast port; `QAXON_DAEMON_MULTICAST_PORT`
 /// overrides the default. Tests use this to keep a spawned daemon from
@@ -65,6 +69,7 @@ pub struct QkdControlMessage {
 pub const HELLO_AUTH_MAGIC: &[u8; 8] = b"QXHAUTH1";
 const HELLO_AUTH_TLS: u8 = 1;
 const HELLO_AUTH_QKD: u8 = 2;
+const HELLO_AUTH_TLS_OCSP: u8 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QkdHelloAuthEntry {
@@ -79,6 +84,7 @@ pub enum HelloAuth {
     Tls {
         certificate_chain: Vec<Vec<u8>>,
         signature: Vec<u8>,
+        ocsp_response: Vec<u8>,
     },
     Qkd {
         entries: Vec<QkdHelloAuthEntry>,
@@ -101,11 +107,24 @@ pub struct HelloAuthVerifier {
     pub require_tls_auth: bool,
 }
 
-fn wrap_hello_auth(mut base: Vec<u8>, payload: &[u8]) -> Vec<u8> {
+fn wrap_hello_auth(mut base: Vec<u8>, payload: &[u8]) -> Result<Vec<u8>, String> {
+    if payload.len() > u16::MAX as usize {
+        return Err("HELLO authentication payload exceeds u16 length".into());
+    }
+    let total = base
+        .len()
+        .checked_add(payload.len())
+        .and_then(|len| len.checked_add(2 + HELLO_AUTH_MAGIC.len()))
+        .ok_or_else(|| "HELLO authentication packet length overflow".to_string())?;
+    if total > MAX_HELLO_PACKET_LEN {
+        return Err(format!(
+            "authenticated HELLO packet is {total} bytes; limit is {MAX_HELLO_PACKET_LEN}"
+        ));
+    }
     base.extend_from_slice(payload);
     base.extend_from_slice(&(payload.len() as u16).to_le_bytes());
     base.extend_from_slice(HELLO_AUTH_MAGIC);
-    base
+    Ok(base)
 }
 
 fn qkd_hello_auth_payload(base: &[u8]) -> Option<Vec<u8>> {
@@ -150,13 +169,19 @@ fn qkd_hello_auth_payload(base: &[u8]) -> Option<Vec<u8>> {
 pub fn encode_hello_daemon_authenticated(hello: &HelloDaemon) -> Vec<u8> {
     let base = encode_hello_daemon(hello);
     match crate::security_config::tls_hello_auth_payload(&base) {
-        Ok(Some(payload)) => return wrap_hello_auth(base, &payload),
+        Ok(Some(payload)) => match wrap_hello_auth(base.clone(), &payload) {
+            Ok(packet) => return packet,
+            Err(error) => crate::security_config::audit_event("hello_auth_failed", &error),
+        },
         Ok(None) => {}
         Err(error) => crate::security_config::audit_event("hello_auth_failed", &error),
     }
     if hello.security_mode == SecurityMode::Qkd {
         if let Some(payload) = qkd_hello_auth_payload(&base) {
-            return wrap_hello_auth(base, &payload);
+            match wrap_hello_auth(base.clone(), &payload) {
+                Ok(packet) => return packet,
+                Err(error) => crate::security_config::audit_event("hello_auth_failed", &error),
+            }
         }
     }
     base
@@ -190,10 +215,12 @@ fn verify_hello_auth(
         HelloAuth::Tls {
             certificate_chain,
             signature,
+            ocsp_response,
         } => crate::security_config::verify_tls_hello_auth(
             base,
             certificate_chain,
             signature,
+            ocsp_response,
             decoded.hello.daemon_id,
         ),
         HelloAuth::Qkd { entries } => {
@@ -352,7 +379,7 @@ fn decode_hello_daemon_base(buf: &[u8]) -> Result<HelloDaemon, &'static str> {
 fn parse_hello_auth(payload: &[u8]) -> Result<HelloAuth, &'static str> {
     let (kind, mut off) = payload.split_first().ok_or("empty HELLO auth payload")?;
     match *kind {
-        HELLO_AUTH_TLS => {
+        HELLO_AUTH_TLS | HELLO_AUTH_TLS_OCSP => {
             if off.len() < 2 {
                 return Err("truncated HELLO TLS auth");
             }
@@ -377,14 +404,33 @@ fn parse_hello_auth(payload: &[u8]) -> Result<HelloAuth, &'static str> {
             if off.len() < 2 {
                 return Err("truncated HELLO signature length");
             }
-            let len = u16::from_le_bytes(off[..2].try_into().unwrap()) as usize;
+            let signature_len = u16::from_le_bytes(off[..2].try_into().unwrap()) as usize;
             off = &off[2..];
-            if off.len() != len {
+            if off.len() < signature_len {
                 return Err("truncated HELLO signature");
             }
+            let signature = off[..signature_len].to_vec();
+            off = &off[signature_len..];
+            let ocsp_response = if *kind == HELLO_AUTH_TLS_OCSP {
+                if off.len() < 2 {
+                    return Err("truncated HELLO OCSP length");
+                }
+                let ocsp_len = u16::from_le_bytes(off[..2].try_into().unwrap()) as usize;
+                off = &off[2..];
+                if ocsp_len == 0 || off.len() != ocsp_len {
+                    return Err("truncated HELLO OCSP response");
+                }
+                off.to_vec()
+            } else {
+                if !off.is_empty() {
+                    return Err("trailing HELLO TLS auth data");
+                }
+                Vec::new()
+            };
             Ok(HelloAuth::Tls {
                 certificate_chain,
-                signature: off.to_vec(),
+                signature,
+                ocsp_response,
             })
         }
         HELLO_AUTH_QKD => {
@@ -515,7 +561,7 @@ pub fn start_daemon_multicast_listener_authenticated(
     socket.set_read_timeout(Some(Duration::from_secs(1)))?;
 
     std::thread::spawn(move || {
-        let mut buf = [0u8; 8192];
+        let mut buf = [0u8; MAX_HELLO_PACKET_LEN];
         loop {
             match socket.recv_from(&mut buf) {
                 Ok((n, src)) => {
@@ -708,6 +754,71 @@ pub fn bind_per_interface_sockets() -> Vec<UdpSocket> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qkd_hello_hmac_authenticates_active_session() {
+        use crate::qkd::{QkdKeyMaterial, QkdKeyStore};
+        let _ = QkdKeyStore::destroy();
+        let store = QkdKeyStore::create("sae-local").unwrap();
+        let material = QkdKeyMaterial {
+            key_id: "key-hello".into(),
+            key: [0x5a; 32],
+        };
+        store.put(0x2222, "sae-peer", &material, true).unwrap();
+        store
+            .put(0x1111, "sae-local-peer", &material, true)
+            .unwrap();
+        let hello = HelloDaemon {
+            daemon_id: 0x1111,
+            quic_port: 7402,
+            domains: vec![0],
+            generation: 1,
+            qkd_sae_id: Some("sae-local".into()),
+            security_mode: SecurityMode::Qkd,
+            gateway_version: 7,
+            broker_port: 0,
+            bulk_port: 0,
+            transport: BrokerTransport::Quic,
+        };
+        let packet = encode_hello_daemon_authenticated(&hello);
+        let decoded = decode_hello_daemon_auth(&packet).unwrap();
+        assert!(matches!(decoded.auth, HelloAuth::Qkd { .. }));
+        let verifier = HelloAuthVerifier {
+            local_daemon_id: 0x2222,
+            security_mode: SecurityMode::Qkd,
+            require_tls_auth: false,
+        };
+        assert_eq!(verify_hello_packet(&packet, &verifier).unwrap(), hello);
+        let mut tampered = packet.clone();
+        tampered[10] ^= 0x01;
+        assert!(verify_hello_packet(&tampered, &verifier).is_err());
+        let unsigned = encode_hello_daemon(&hello);
+        assert!(
+            verify_hello_packet(&unsigned, &verifier).is_err(),
+            "unsigned HELLO must be rejected once an active QKD session exists"
+        );
+        let _ = QkdKeyStore::destroy();
+    }
+
+    #[test]
+    fn authenticated_hello_rejects_packets_above_receive_limit() {
+        let base = encode_hello_daemon(&HelloDaemon {
+            daemon_id: 1,
+            quic_port: 7402,
+            domains: vec![0],
+            generation: 1,
+            qkd_sae_id: None,
+            security_mode: SecurityMode::Classic,
+            gateway_version: 7,
+            broker_port: 0,
+            bulk_port: 0,
+            transport: BrokerTransport::Quic,
+        });
+        let payload = vec![0u8; MAX_HELLO_PACKET_LEN];
+        assert!(wrap_hello_auth(base.clone(), &payload).is_err());
+        let fits = vec![0u8; 16];
+        assert!(wrap_hello_auth(base, &fits).is_ok());
+    }
 
     #[test]
     fn test_hello_daemon_encode_decode() {
