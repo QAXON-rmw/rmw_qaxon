@@ -40,7 +40,9 @@ shared-memory protection. The exact claims and residual limits are documented in
   are content-fingerprinted and hot-reloaded; cert/key errors are isolated per
   enclave while governance/permission/signature errors fail globally. Private
   keys are checked for ownership, symlink, and mode issues;
-  `QAXON_STRICT_KEY_PERMISSIONS` enforces `0600`.
+  `QAXON_STRICT_KEY_PERMISSIONS` enforces `0600`; encrypted PKCS#8 keys are
+  supported through a passphrase file/environment, and keystore CN validation is
+  enforced during session and daemon/broker TLS credential loading.
 - **SROS2 keystore and permissions.** Standard `ros2 security` keystores are
   loaded per enclave. `governance.xml`/`governance.p7s` and
   `permissions.xml`/`permissions.p7s` are verified with OpenSSL CMS against the

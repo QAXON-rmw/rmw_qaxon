@@ -65,7 +65,9 @@ AES-256-GCM with a per-user or per-enclave key. See
   delta CRLs, responder hosting, and push updates are absent. Changed TLS
   material closes tracked connections and forces re-authentication, but an
   established untracked connection or a certificate that simply expires is not
-  periodically revalidated and file watching remains poll-based.
+  periodically revalidated and file watching remains poll-based. Encrypted
+  private-key files are supported, but no HSM/TPM key backing or automatic
+  enrollment/renewal is implemented.
 - **Same-UID SHM isolation is not a cryptographic enclave boundary.** Keystore
   key files are readable by processes running as the same Unix user, and those
   processes can map rings or override the enclave selector. Metadata encryption

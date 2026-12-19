@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -15,6 +16,7 @@ use openssl::ec::{EcGroup, EcKey};
 use openssl::hash::MessageDigest;
 use openssl::nid::Nid;
 use openssl::pkey::{PKey, Private};
+use openssl::symm::Cipher;
 use openssl::x509::extension::{
     BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectAlternativeName,
 };
@@ -22,7 +24,8 @@ use openssl::x509::{X509Builder, X509Extension, X509NameBuilder, X509};
 use qaxon_core::broker::link::{BrokerConfig, HostLinkManager};
 use qaxon_core::broker::transport::BrokerTransport;
 use qaxon_core::daemon::peer_discovery::{
-    encode_hello_daemon_authenticated, verify_hello_packet, HelloAuthVerifier, HelloDaemon,
+    decode_hello_daemon_auth, encode_hello_daemon_authenticated, verify_hello_packet, HelloAuth,
+    HelloAuthVerifier, HelloDaemon,
 };
 use qaxon_core::security_config::{
     daemon_id_from_certificate_fingerprint, reload_quic_server_tls, sha256_fingerprint,
@@ -219,6 +222,9 @@ const TLS_ENV: &[&str] = &[
     "QAXON_TLS_REQUIRE_OCSP",
     "QAXON_TLS_ONLINE_REVOCATION",
     "QAXON_TLS_REVOCATION_CACHE_SECS",
+    "QAXON_TLS_HELLO_LEGACY_COMPAT",
+    "QAXON_TLS_KEY_PASSPHRASE",
+    "QAXON_TLS_KEY_PASSPHRASE_FILE",
     "ROS_SECURITY_KEYSTORE",
     "QAXON_TLS_ENCLAVE",
 ];
@@ -781,6 +787,92 @@ fn mtls_quic_and_tcp_positive_and_negative_cases() {
     );
     clear_tls_env();
 
+    // Encrypted PKCS#8 private keys require the configured passphrase file
+    // and still yield a usable mTLS credential.
+    let encrypted_key_path = root.join("srv_encrypted.key.pem");
+    std::fs::write(
+        &encrypted_key_path,
+        srv_key
+            .private_key_to_pem_pkcs8_passphrase(Cipher::aes_256_cbc(), b"test-key-pass")
+            .unwrap(),
+    )
+    .unwrap();
+    let passphrase_path = root.join("key_passphrase");
+    std::fs::write(&passphrase_path, b"test-key-pass\n").unwrap();
+    std::fs::set_permissions(&passphrase_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    clear_tls_env();
+    std::env::set_var("QAXON_TLS_CA_FILE", &ca1_path);
+    std::env::set_var("QAXON_TLS_CERT_FILE", &srv.cert);
+    std::env::set_var("QAXON_TLS_KEY_FILE", &encrypted_key_path);
+    std::env::set_var("QAXON_TLS_KEY_PASSPHRASE_FILE", &passphrase_path);
+    assert!(TlsCredentials::from_env(None).is_ok());
+    let (ephemeral_cert, ephemeral_key) = qaxon_core::quic_transport::generate_self_signed_certs();
+    let encrypted_server_cfg =
+        qaxon_core::quic_transport::configure_server(ephemeral_cert, ephemeral_key).unwrap();
+    clear_tls_env();
+    let encrypted_client_cfg = build_quic_client(&client_valid);
+    assert!(
+        runtime.block_on(quic_accepts(
+            encrypted_server_cfg,
+            encrypted_client_cfg,
+            "qaxon"
+        )),
+        "encrypted PKCS#8 TLS key with passphrase file must work"
+    );
+    std::fs::write(&passphrase_path, b"wrong-passphrase\n").unwrap();
+    clear_tls_env();
+    std::env::set_var("QAXON_TLS_CA_FILE", &ca1_path);
+    std::env::set_var("QAXON_TLS_CERT_FILE", &srv.cert);
+    std::env::set_var("QAXON_TLS_KEY_FILE", &encrypted_key_path);
+    std::env::set_var("QAXON_TLS_KEY_PASSPHRASE_FILE", &passphrase_path);
+    assert!(
+        TlsCredentials::from_env(None).is_err(),
+        "an encrypted key with the wrong passphrase must fail closed"
+    );
+    clear_tls_env();
+
+    // Keystore TLS credentials must reject a certificate whose CN does not
+    // match the selected enclave.
+    let keystore_root = root.join("tls_keystore");
+    std::fs::create_dir_all(keystore_root.join("public")).unwrap();
+    std::fs::create_dir_all(keystore_root.join("enclaves/talker")).unwrap();
+    std::fs::write(
+        keystore_root.join("public/identity_ca.cert.pem"),
+        ca1_cert.to_pem().unwrap(),
+    )
+    .unwrap();
+    let wrong_cn = make_leaf(&ca1_key, &ca1_cert, "/other", "qaxon", -1, 30);
+    std::fs::write(
+        keystore_root.join("enclaves/talker/cert.pem"),
+        wrong_cn.1.to_pem().unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        keystore_root.join("enclaves/talker/key.pem"),
+        wrong_cn.0.private_key_to_pem_pkcs8().unwrap(),
+    )
+    .unwrap();
+    clear_tls_env();
+    std::env::set_var("ROS_SECURITY_KEYSTORE", &keystore_root);
+    std::env::set_var("QAXON_TLS_ENCLAVE", "/talker");
+    assert!(
+        TlsCredentials::from_env(None).is_err(),
+        "keystore certificate CN must match the selected enclave"
+    );
+    let right_cn = make_leaf(&ca1_key, &ca1_cert, "/talker", "qaxon", -1, 30);
+    std::fs::write(
+        keystore_root.join("enclaves/talker/cert.pem"),
+        right_cn.1.to_pem().unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        keystore_root.join("enclaves/talker/key.pem"),
+        right_cn.0.private_key_to_pem_pkcs8().unwrap(),
+    )
+    .unwrap();
+    assert!(TlsCredentials::from_env(None).is_ok());
+    clear_tls_env();
+
     // Valid mTLS + hybrid QUIC round trip.
     let server_cfg = build_quic_server(&server_valid);
     let client_cfg = build_quic_client(&client_valid);
@@ -1256,6 +1348,30 @@ fn mtls_quic_and_tcp_positive_and_negative_cases() {
     assert!(
         verify_hello_packet(&no_ocsp_signed_hello, &verifier).is_err(),
         "an OCSP-required verifier must reject a signed HELLO without a staple"
+    );
+    clear_tls_env();
+
+    // Legacy compatibility mode emits the kind-1 signed HELLO so older peers
+    // that do not understand kind-3 OCSP trailers can still discover this node.
+    apply_env_with_revocation(&server_valid, Some(&valid_crl), Some(&good_ocsp), false);
+    std::env::set_var("QAXON_TLS_HELLO_LEGACY_COMPAT", "1");
+    let legacy_signed_hello = encode_hello_daemon_authenticated(&hello);
+    let decoded_legacy = decode_hello_daemon_auth(&legacy_signed_hello).unwrap();
+    assert!(matches!(
+        decoded_legacy.auth,
+        HelloAuth::Tls { ref ocsp_response, .. } if ocsp_response.is_empty()
+    ));
+    assert_eq!(
+        verify_hello_packet(&legacy_signed_hello, &verifier).unwrap(),
+        hello
+    );
+    clear_tls_env();
+    apply_env_with_revocation(&server_valid, Some(&valid_crl), Some(&good_ocsp), true);
+    std::env::set_var("QAXON_TLS_HELLO_LEGACY_COMPAT", "1");
+    let legacy_required_hello = encode_hello_daemon_authenticated(&hello);
+    assert!(
+        verify_hello_packet(&legacy_required_hello, &verifier).is_err(),
+        "legacy compatibility mode cannot satisfy a verifier requiring OCSP"
     );
     clear_tls_env();
 

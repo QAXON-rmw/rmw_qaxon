@@ -75,7 +75,10 @@ set changes.
 | `QAXON_TLS_CRL_FILE` | — | PEM bundle or DER CRL enforced in every TLS verifier (CA, SROS2 CN-fallback, and pinned-only paths). Every non-root peer-chain certificate must be covered by a currently valid issuer-signed CRL; revoked/expired/missing/unrelated CRLs fail closed. |
 | `QAXON_TLS_OCSP_RESPONSE_FILE` | — | DER OCSP response stapled by a TLS server for its own leaf certificate. Validated at startup (signature, `GOOD` status, `thisUpdate`/`nextUpdate`) and checked by clients during handshakes. |
 | `QAXON_TLS_REQUIRE_OCSP` | unset | `1`/`true`/`yes`/`on` makes TLS clients reject servers that do not staple a valid OCSP response; signed discovery HELLOs must also carry and validate a staple. |
-| `QAXON_TLS_ONLINE_REVOCATION` | unset | `1` fetches CRLs/OCSP from certificate HTTP(S) distribution points and AIA responder URLs (bounded, cached, fail-closed if neither yields valid revocation material). Certificate-controlled URLs are contacted, so restrict egress. |
+| `QAXON_TLS_ONLINE_REVOCATION` | unset | `1` fetches CRLs/OCSP from certificate HTTP(S) distribution points and AIA responder URLs (bounded, cached, SHA-1/SHA-256 OCSP CertIDs, fail-closed if neither yields valid revocation material). Certificate-controlled URLs are contacted, so restrict egress. |
+| `QAXON_TLS_KEY_PASSPHRASE_FILE` | — | File containing the passphrase for encrypted PKCS#8 private keys (`cert.pem`/`key.pem` or explicit TLS key). Opened with owner/symlink/mode checks; use mode `0600`. |
+| `QAXON_TLS_KEY_PASSPHRASE` | — | Inline passphrase fallback for encrypted private keys; prefer `QAXON_TLS_KEY_PASSPHRASE_FILE` to keep secrets out of the environment. |
+| `QAXON_TLS_HELLO_LEGACY_COMPAT` | unset | `1` emits legacy kind-1 signed discovery HELLOs without the OCSP trailer for mixed-version fleets; peers requiring OCSP in HELLOs will reject them. |
 | `QAXON_TLS_REVOCATION_CACHE_SECS` | `300` | Cache lifetime for online CRL/OCSP fetches in seconds (`0` disables caching). |
 | `QAXON_STRICT_KEY_PERMISSIONS` | unset | `1` rejects private key files with any group/other permission bits (mode stricter than `0600`); without it, such files emit `insecure_key_permissions`. |
 | `QAXON_SECURITY_RELOAD_MS` | `250` | Poll interval in milliseconds (`0`-`60000`) for content-fingerprinting SROS2 keystore files in active policies. `qaxon_daemon`/`qaxon_broker` listeners and direct session/bulk paths also check TLS files roughly once per second. Malformed or removed files fail closed until valid. |
@@ -158,7 +161,11 @@ handshakes fail-closed. Signed discovery HELLOs are mandatory in classic mode
 whenever TLS is configured, carry an OCSP staple when configured, and are capped
 at 16 KiB; unsigned/tampered/oversized HELLOs are rejected and audited.
 `QAXON_TLS_ONLINE_REVOCATION=1` adds lazily fetched CRL distribution-point and
-AIA OCSP checks with cache/fail-closed behavior.
+AIA OCSP checks with cache/fail-closed behavior. Encrypted PKCS#8 private keys
+are supported via `QAXON_TLS_KEY_PASSPHRASE_FILE` or
+`QAXON_TLS_KEY_PASSPHRASE`. Keystore certificates must have a CN matching the
+selected enclave path (and a matching private key) in both session policy
+loading and TLS credential loading.
 
 ### Local SHM encryption and audit
 

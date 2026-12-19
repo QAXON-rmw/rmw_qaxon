@@ -320,6 +320,8 @@ variables are:
 | `QAXON_TLS_OCSP_RESPONSE_FILE`    | —                              | DER OCSP response stapled by a server and validated by clients/HELLOs.                                                                                                               |
 | `QAXON_TLS_REQUIRE_OCSP`          | unset                          | `1` requires a valid stapled OCSP response (TLS handshakes and signed discovery HELLOs).                                                                                             |
 | `QAXON_TLS_ONLINE_REVOCATION`     | unset                          | `1` enables cached CRL-distribution-point/AIA OCSP fetching with fail-closed behavior.                                                                                                |
+| `QAXON_TLS_KEY_PASSPHRASE_FILE`   | —                              | Passphrase file for encrypted PKCS#8 private keys (preferred over inline passphrase).                                                                                                 |
+| `QAXON_TLS_HELLO_LEGACY_COMPAT`   | unset                          | `1` emits legacy kind-1 signed HELLOs for mixed-version fleets without OCSP trailers.                                                                                                 |
 
 See the [complete configuration reference](docs/reference/CONFIGURATION.md) for
 mTLS, SROS2, SHM encryption, QKD, network, memory and tuning options.
@@ -395,7 +397,8 @@ over the existing discovery segment, so live nodes and rings survive; deleting
   connection teardown, and DDS `<partitions>` criteria against the default
   partition `""` are enforced. Delta CRLs/OCSP responder hosting, periodic
   revalidation of untracked live connections, `<data_tags>`/named DDS partition
-  selection, and post-quantum certificate signatures are not implemented. See
+  selection, HSM/TPM-backed keys, automatic enrollment, and post-quantum
+  certificate signatures are not implemented. See
   [Cryptography](docs/security/CRYPTOGRAPHY.md) for the exact behaviour and
   security boundaries.
 

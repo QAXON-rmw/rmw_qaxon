@@ -30,7 +30,8 @@ use rustls::{
 };
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{
-    CertificateDer, CertificateRevocationListDer, PrivateKeyDer, ServerName, UnixTime,
+    CertificateDer, CertificateRevocationListDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName,
+    UnixTime,
 };
 
 use crate::types::AclDirection;
@@ -323,7 +324,31 @@ impl TlsCredentials {
             })?;
             let (roots, root_certs_der) = load_root_store(&ca_path)?;
             let cert_chain = load_cert_chain(&cert_path)?;
-            let signing_key = Some(load_signing_key(&key_path)?);
+            let leaf = cert_chain
+                .first()
+                .ok_or_else(|| format!("enclave {enclave} has no certificate"))?;
+            ensure_certificate_current(leaf.as_ref())
+                .map_err(|error| format!("enclave {enclave} certificate is invalid: {error}"))?;
+            let common_name = certificate_common_name(leaf.as_ref())
+                .ok_or_else(|| format!("enclave {enclave} certificate has no Common Name"))?;
+            if normalize_enclave(&common_name) != normalize_enclave(&enclave) {
+                return Err(format!(
+                    "enclave certificate CN '{common_name}' does not match requested enclave {enclave}"
+                ));
+            }
+            let signing_key_value = load_signing_key(&key_path)?;
+            let certificate = X509::from_der(leaf.as_ref())
+                .map_err(|error| format!("parse certificate {}: {error}", cert_path.display()))?;
+            let public_key = certificate
+                .public_key()
+                .map_err(|error| format!("read public key of {}: {error}", cert_path.display()))?;
+            if !signing_key_value.public_eq(&public_key) {
+                return Err(format!(
+                    "enclave {enclave} private key does not match {}",
+                    cert_path.display()
+                ));
+            }
+            let signing_key = Some(signing_key_value);
             let key = load_private_key(&key_path)?;
             let credentials = Self {
                 roots: Arc::new(roots),
@@ -556,6 +581,55 @@ fn read_private_key_bytes(path: &Path, label: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+fn read_key_passphrase() -> Result<Option<Vec<u8>>, String> {
+    if let Some(path) = env_nonempty("QAXON_TLS_KEY_PASSPHRASE_FILE") {
+        let bytes = read_private_key_bytes(Path::new(&path), "key passphrase file")?;
+        let bytes = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+        let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+        if bytes.is_empty() {
+            return Err("key passphrase file is empty".into());
+        }
+        return Ok(Some(bytes.to_vec()));
+    }
+    if let Some(passphrase) = env_nonempty("QAXON_TLS_KEY_PASSPHRASE") {
+        return Ok(Some(passphrase.into_bytes()));
+    }
+    Ok(None)
+}
+
+fn is_encrypted_private_key_pem(bytes: &[u8]) -> bool {
+    let encrypted_pkcs8 = b"-----BEGIN ENCRYPTED PRIVATE KEY-----";
+    let legacy_headers = b"Proc-Type: 4,ENCRYPTED";
+    (bytes.len() >= encrypted_pkcs8.len()
+        && bytes
+            .windows(encrypted_pkcs8.len())
+            .any(|window| window == encrypted_pkcs8))
+        || (bytes.len() >= legacy_headers.len()
+            && bytes
+                .windows(legacy_headers.len())
+                .any(|window| window == legacy_headers))
+}
+
+fn parse_private_key_pkey(bytes: &[u8], path: &Path) -> Result<PKey<Private>, String> {
+    let passphrase = read_key_passphrase()?;
+    PKey::private_key_from_pem_callback(bytes, |buf| {
+        let Some(passphrase) = passphrase.as_deref() else {
+            return Ok(0);
+        };
+        if passphrase.len() > buf.len() {
+            return Ok(0);
+        }
+        buf[..passphrase.len()].copy_from_slice(passphrase);
+        Ok(passphrase.len())
+    })
+    .map_err(|error| {
+        format!(
+            "parse private key {}: {error}; encrypted keys require QAXON_TLS_KEY_PASSPHRASE_FILE or QAXON_TLS_KEY_PASSPHRASE",
+            path.display()
+        )
+    })
+}
+
 fn load_root_store(path: &Path) -> Result<(RootCertStore, Vec<Vec<u8>>), String> {
     let bytes = std::fs::read(path)
         .map_err(|error| format!("read CA bundle {}: {error}", path.display()))?;
@@ -614,8 +688,7 @@ fn load_ocsp_response(path: &Path) -> Result<Vec<u8>, String> {
 
 fn load_signing_key(path: &Path) -> Result<PKey<Private>, String> {
     let bytes = read_private_key_bytes(path, "private key")?;
-    PKey::private_key_from_pem(&bytes)
-        .map_err(|error| format!("parse private key {}: {error}", path.display()))
+    parse_private_key_pkey(&bytes, path)
 }
 
 fn load_cert_chain(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
@@ -636,8 +709,11 @@ fn load_cert_chain(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> 
 
 fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>, String> {
     let bytes = read_private_key_bytes(path, "private key")?;
-    PrivateKeyDer::from_pem_slice(&bytes)
-        .map_err(|error| format!("parse private key {}: {error}", path.display()))
+    let pkey = parse_private_key_pkey(&bytes, path)?;
+    let der = pkey
+        .private_key_to_pkcs8()
+        .map_err(|error| format!("encode private key {} as PKCS#8: {error}", path.display()))?;
+    Ok(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der)))
 }
 
 fn x509_name_der(name: &X509NameRef) -> Result<Vec<u8>, String> {
@@ -1066,26 +1142,28 @@ fn online_ocsp_for_cert(
         return Ok(None);
     }
     let issuer = issuer_for_certificate(&leaf, intermediates, roots_der)?;
-    let mut request =
-        OcspRequest::new().map_err(|error| format!("create OCSP request: {error}"))?;
-    let cert_id = OcspCertId::from_cert(MessageDigest::sha1(), &leaf, &issuer)
-        .map_err(|error| format!("create OCSP certificate id: {error}"))?;
-    request
-        .add_id(cert_id)
-        .map_err(|error| format!("add OCSP certificate id: {error}"))?;
-    let request_der = request
-        .to_der()
-        .map_err(|error| format!("encode OCSP request: {error}"))?;
     let mut errors = Vec::new();
-    for url in urls {
-        match fetch_revocation_cached(&url, Some(&request_der)) {
-            Ok(response) => {
-                match validate_ocsp_response(&response, leaf_der, intermediates, roots_der) {
-                    Ok(()) => return Ok(Some(response)),
-                    Err(error) => errors.push(format!("{url}: {error}")),
+    for digest in [MessageDigest::sha1(), MessageDigest::sha256()] {
+        let mut request =
+            OcspRequest::new().map_err(|error| format!("create OCSP request: {error}"))?;
+        let cert_id = OcspCertId::from_cert(digest, &leaf, &issuer)
+            .map_err(|error| format!("create OCSP certificate id: {error}"))?;
+        request
+            .add_id(cert_id)
+            .map_err(|error| format!("add OCSP certificate id: {error}"))?;
+        let request_der = request
+            .to_der()
+            .map_err(|error| format!("encode OCSP request: {error}"))?;
+        for url in &urls {
+            match fetch_revocation_cached(url, Some(&request_der)) {
+                Ok(response) => {
+                    match validate_ocsp_response(&response, leaf_der, intermediates, roots_der) {
+                        Ok(()) => return Ok(Some(response)),
+                        Err(error) => errors.push(format!("{url}: {error}")),
+                    }
                 }
+                Err(error) => errors.push(format!("{url}: {error}")),
             }
-            Err(error) => errors.push(format!("{url}: {error}")),
         }
     }
     if errors.is_empty() {
@@ -1467,6 +1545,9 @@ pub fn tls_source_fingerprint(enclave_hint: Option<&str>) -> Result<Option<[u8; 
         "QAXON_TLS_OCSP_RESPONSE_FILE",
         "QAXON_TLS_REQUIRE_OCSP",
         "QAXON_TLS_ONLINE_REVOCATION",
+        "QAXON_TLS_HELLO_LEGACY_COMPAT",
+        "QAXON_TLS_KEY_PASSPHRASE",
+        "QAXON_TLS_KEY_PASSPHRASE_FILE",
         "QAXON_TLS_ENCLAVE",
         "ROS_SECURITY_KEYSTORE",
         "ROS_SECURITY_ENCLAVE_OVERRIDE",
@@ -1517,6 +1598,9 @@ pub fn tls_source_fingerprint(enclave_hint: Option<&str>) -> Result<Option<[u8; 
         add_file(&mut context, Path::new(&path));
     }
     if let Some(path) = env_nonempty("QAXON_TLS_OCSP_RESPONSE_FILE") {
+        add_file(&mut context, Path::new(&path));
+    }
+    if let Some(path) = env_nonempty("QAXON_TLS_KEY_PASSPHRASE_FILE") {
         add_file(&mut context, Path::new(&path));
     }
     if let Some(keystore) = env_nonempty("ROS_SECURITY_KEYSTORE") {
@@ -1572,11 +1656,11 @@ pub fn tls_hello_auth_payload(base: &[u8]) -> Result<Option<Vec<u8>>, String> {
     // Kind 1 is the legacy certificate+signature envelope; kind 3 appends a
     // DER OCSP staple after the signature so OCSP-required peers can enforce
     // revocation on discovery HELLOs as well as TLS handshakes.
-    payload.push(if credentials.ocsp_response.is_empty() {
-        1u8
-    } else {
-        3u8
-    });
+    // QAXON_TLS_HELLO_LEGACY_COMPAT=1 keeps kind 1 for mixed-version fleets
+    // whose older peers reject the newer kind-3 envelope.
+    let include_ocsp =
+        !credentials.ocsp_response.is_empty() && !env_flag("QAXON_TLS_HELLO_LEGACY_COMPAT");
+    payload.push(if include_ocsp { 3u8 } else { 1u8 });
     payload.extend_from_slice(&(credentials.cert_chain.len() as u16).to_le_bytes());
     for cert in &credentials.cert_chain {
         let der = cert.as_ref();
@@ -1588,7 +1672,7 @@ pub fn tls_hello_auth_payload(base: &[u8]) -> Result<Option<Vec<u8>>, String> {
     }
     payload.extend_from_slice(&(signature.len() as u16).to_le_bytes());
     payload.extend_from_slice(&signature);
-    if !credentials.ocsp_response.is_empty() {
+    if include_ocsp {
         if credentials.ocsp_response.len() > u16::MAX as usize {
             return Err("HELLO OCSP response too large".into());
         }
@@ -2003,8 +2087,18 @@ fn derive_enclave_shm_key(
     let normalized = normalize_enclave(enclave);
     let path = enclave_dir(keystore, &normalized).join("key.pem");
     let pem = read_private_key_bytes(&path, "enclave SHM key")?;
+    // Preserve the historical derivation seed for unencrypted SROS2 key files;
+    // encrypted keys use their decrypted PKCS#8 bytes as the seed instead of
+    // the public ciphertext.
+    let seed = if is_encrypted_private_key_pem(&pem) {
+        parse_private_key_pkey(&pem, &path)?
+            .private_key_to_pkcs8()
+            .map_err(|error| format!("encode encrypted enclave key {}: {error}", path.display()))?
+    } else {
+        pem
+    };
     let context = format!("enclave:{normalized}:{algorithm}");
-    let key = hkdf_sha256(&pem, b"QAXON-SHM-v1-salt", context.as_bytes())?;
+    let key = hkdf_sha256(&seed, b"QAXON-SHM-v1-salt", context.as_bytes())?;
     let key_id = key_id_for(&context, &key);
     Ok(ShmKeyMaterial { key, key_id })
 }
@@ -2668,12 +2762,7 @@ impl Keystore {
             ));
         }
         let key_pem = read_private_key_bytes(&artifacts.key_path, "enclave private key")?;
-        let private_key = PKey::private_key_from_pem(&key_pem).map_err(|error| {
-            format!(
-                "parse private key {}: {error}",
-                artifacts.key_path.display()
-            )
-        })?;
+        let private_key = parse_private_key_pkey(&key_pem, &artifacts.key_path)?;
         let certificate = X509::from_der(leaf.as_ref()).map_err(|error| {
             format!(
                 "parse certificate {}: {error}",
@@ -2773,10 +2862,16 @@ fn validate_enclave_key_material(
     ensure_certificate_current(leaf_der)
         .map_err(|error| format!("enclave {enclave} certificate is invalid: {error}"))?;
     let key_pem = read_private_key_bytes(key_path, "enclave private key")?;
-    let private_key = PKey::private_key_from_pem(&key_pem)
-        .map_err(|error| format!("parse private key {}: {error}", key_path.display()))?;
+    let private_key = parse_private_key_pkey(&key_pem, key_path)?;
     let certificate = X509::from_der(leaf_der)
         .map_err(|error| format!("parse certificate {}: {error}", cert_path.display()))?;
+    let common_name = certificate_common_name(leaf_der)
+        .ok_or_else(|| format!("enclave {enclave} certificate has no Common Name"))?;
+    if normalize_enclave(&common_name) != normalize_enclave(enclave) {
+        return Err(format!(
+            "enclave certificate CN '{common_name}' does not match requested enclave {enclave}"
+        ));
+    }
     let public_key = certificate
         .public_key()
         .map_err(|error| format!("read public key of {}: {error}", cert_path.display()))?;
@@ -3830,7 +3925,22 @@ mod tests {
             !policy.allows_topic("/other", AclDirection::Publish),
             "a malformed certificate reload must fail closed for active policies"
         );
-        std::fs::write(&cert_path, cert_original).unwrap();
+        std::fs::write(&cert_path, &cert_original).unwrap();
+        ks.refresh_now().unwrap();
+        assert!(policy.allows_topic("/other", AclDirection::Publish));
+
+        let key_path = dir.0.join("enclaves/talker/key.pem");
+        let key_original = std::fs::read(&key_path).unwrap();
+        let (other_key, other_cert) = make_cert("/other", false, -1, 3650);
+        std::fs::write(&cert_path, other_cert.to_pem().unwrap()).unwrap();
+        std::fs::write(&key_path, other_key.private_key_to_pem_pkcs8().unwrap()).unwrap();
+        assert!(
+            ks.refresh_now().is_err(),
+            "a certificate whose CN names another enclave must fail closed on reload"
+        );
+        assert!(!policy.allows_topic("/other", AclDirection::Publish));
+        std::fs::write(&cert_path, &cert_original).unwrap();
+        std::fs::write(&key_path, key_original).unwrap();
         ks.refresh_now().unwrap();
         assert!(policy.allows_topic("/other", AclDirection::Publish));
     }

@@ -51,6 +51,8 @@ Explicit configuration:
 | `QAXON_TLS_REQUIRE_OCSP` | When `1`/`true`/`yes`/`on`, clients reject servers that do not staple a currently valid `GOOD` OCSP response; signed discovery HELLOs must also carry and validate a staple. |
 | `QAXON_TLS_ONLINE_REVOCATION` | When `1`, fetch CRLs from certificate CRL distribution points and OCSP responses from AIA OCSP URLs (lazily, cached, fail-closed if no valid revocation material is obtained). |
 | `QAXON_TLS_REVOCATION_CACHE_SECS` | Online CRL/OCSP cache lifetime (default `300`, `0` disables caching). |
+| `QAXON_TLS_KEY_PASSPHRASE_FILE` / `QAXON_TLS_KEY_PASSPHRASE` | Passphrase source for encrypted PKCS#8 private keys. The file form is checked like private-key files and is preferred. |
+| `QAXON_TLS_HELLO_LEGACY_COMPAT` | `1` emits legacy kind-1 signed HELLOs without an OCSP trailer for mixed-version fleets; incompatible with peers requiring OCSP in HELLOs. |
 | `QAXON_STRICT_KEY_PERMISSIONS` | When `1`, private key files with any group/other permission bits are rejected instead of warning. |
 
 Behavior:
@@ -96,14 +98,17 @@ Behavior:
   files: the verifier extracts HTTP(S) CRL distribution points and OCSP AIA URLs
   from the peer chain, fetches them with bounded timeouts/response sizes
   (caching results for `QAXON_TLS_REVOCATION_CACHE_SECS`), and validates the
-  response with the same chain/issuer rules. If no valid CRL or OCSP material
-  can be obtained, the handshake fails closed. Certificate-controlled URLs are
-  contacted by this opt-in mode, so restrict egress or prefer HTTPS/private PKI
-  endpoints.
+  response with the same chain/issuer rules. OCSP requests try SHA-1 and then
+  SHA-256 CertIDs. If no valid CRL or OCSP material can be obtained, the
+  handshake fails closed. Certificate-controlled URLs are contacted by this
+  opt-in mode, so restrict egress or prefer HTTPS/private PKI endpoints.
 - Private key files are opened with `O_NOFOLLOW`, must be owned by the current
   Unix user (or be read by root), and world-writable files are rejected.
   Group/world-readable keys emit an `insecure_key_permissions` audit warning;
   `QAXON_STRICT_KEY_PERMISSIONS=1` enforces mode `0600` (or stricter).
+  Encrypted PKCS#8 keys are decrypted with `QAXON_TLS_KEY_PASSPHRASE_FILE` or
+  `QAXON_TLS_KEY_PASSPHRASE`; encrypted keystore keys derive SHM keys from
+  decrypted PKCS#8 material rather than the public ciphertext.
 - `qaxon_daemon` and `qaxon_broker` reload listener TLS credentials (CA, cert,
   key, CRLs, OCSP staple, online-revocation settings) when the configured files
   change, and broker TCP/TLS links plus direct session/bulk paths reload their
@@ -159,9 +164,9 @@ Validation is fail-closed:
   watched with a content fingerprint (`QAXON_SECURITY_RELOAD_MS`, default 250
   ms). A valid change hot-reloads active `EnclavePolicy` handles. Malformed
   governance/permissions/signatures fail the whole keystore closed; malformed,
-  expired, or mismatched cert/key material is isolated per enclave so unrelated
-  valid enclaves keep working while the affected enclave fails closed and emits
-  `keystore_reload_rejected` until fixed.
+  expired, CN-mismatched, or mismatched cert/key material is isolated per
+  enclave so unrelated valid enclaves keep working while the affected enclave
+  fails closed and emits `keystore_reload_rejected` until fixed.
 
 Enforcement points:
 
@@ -251,6 +256,9 @@ key; bootstrap HELLOs before the PSK exists remain unsigned hints and are
 authenticated by the QUIC PSK handshake. Zero-config classic mode remains
 explicitly unauthenticated. Authenticated HELLO packets are capped at 16 KiB;
 oversized envelopes are rejected/audited instead of being truncated.
+`QAXON_TLS_HELLO_LEGACY_COMPAT=1` can emit the legacy kind-1 signed envelope
+for mixed-version peers that do not understand the kind-3 OCSP trailer, at the
+cost of not carrying an OCSP staple in HELLOs.
 
 Graph sync uses versioned `QXSYNC02` frames carrying frame kind, domain id,
 sender daemon id, monotonic sequence number, and the node payload. On each
@@ -380,7 +388,8 @@ Connection setup rejects:
   forgery); only the later QUIC PSK handshake authenticates the session.
 - QKD `psk_ke` has no independent Diffie-Hellman forward secrecy, and no
   automatic certificate enrollment, HSM/TPM key backing, or tamper-evident
-  remote audit anchoring is implemented.
+  remote audit anchoring is implemented; encrypted PKCS#8 key files are
+  supported, but keys are still files on disk rather than HSM/TPM-backed.
 - Optional `QAXON_DIRECT_SESSION`/`QAXON_DIRECT_SERVICE`/legacy direct-bulk
   paths validate peer certificates and bind TLS peers to certificate
   fingerprint-derived host daemon IDs in addition to their session node IDs;
