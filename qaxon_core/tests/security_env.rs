@@ -427,10 +427,59 @@ fn shm_encryption_opt_out_key_hardening_and_audit_log() {
         qaxon_core::qkd::encode_qkd_control(8, b"\x51payload").is_err(),
         "encoding with an unpinned local sender id must fail closed"
     );
+    // Production controls: per-sender keys satisfy HMAC control auth, while
+    // shared keys and unauthenticated opt-outs are simulator-only.
+    std::env::set_var("QAXON_QKD_REQUIRE_PRODUCTION", "1");
+    assert!(
+        qaxon_core::qkd::validate_control_auth_config().is_ok(),
+        "per-sender control keys must satisfy production controls"
+    );
+    assert!(qaxon_core::qkd::validate_control_auth_config_for_profile(false).is_ok());
     std::env::remove_var("QAXON_QKD_CONTROL_PEER_KEYS_FILE");
+    std::env::set_var("QAXON_QKD_CONTROL_KEY_FILE", &qkd_control_key);
+    std::env::set_var("QAXON_QKD_CONTROL_ALLOWED_SENDERS", "7,9");
+    assert!(
+        qaxon_core::qkd::validate_control_auth_config().is_err(),
+        "shared HMAC keys must be rejected in production"
+    );
+    assert!(
+        qaxon_core::qkd::encode_qkd_control(7, b"\x51payload").is_err(),
+        "production shared HMAC control encoding must fail closed"
+    );
+    std::env::set_var("QAXON_QKD_ALLOW_UNAUTHENTICATED_CONTROL", "1");
+    assert!(
+        qaxon_core::qkd::validate_control_auth_config().is_err()
+            && qaxon_core::qkd::decode_qkd_control(b"raw-unsigned").is_err(),
+        "unauthenticated control must be rejected under production controls"
+    );
+    std::env::remove_var("QAXON_QKD_REQUIRE_PRODUCTION");
+    assert!(
+        qaxon_core::qkd::validate_control_auth_config_for_profile(true).is_ok(),
+        "beta/insecure-HTTP simulator profile may use shared HMAC keys"
+    );
+    assert_eq!(
+        qaxon_core::qkd::decode_qkd_control(b"raw-unsigned").unwrap(),
+        (b"raw-unsigned".to_vec(), 0)
+    );
+    // Persistent replay storage is enabled by default even without an explicit
+    // QAXON_QKD_CONTROL_REPLAY_FILE.
     std::env::remove_var("QAXON_QKD_CONTROL_REPLAY_FILE");
     std::env::remove_var("QAXON_QKD_CONTROL_ALLOWED_SENDERS");
     std::env::remove_var("QAXON_QKD_CONTROL_KEY_FILE");
+    std::env::set_var("QAXON_QKD_CONTROL_PEER_KEYS_FILE", &peer_keys);
+    std::env::remove_var("QAXON_QKD_ALLOW_UNAUTHENTICATED_CONTROL");
+    qaxon_core::qkd::clear_qkd_control_replay_cache();
+    let default_replay_control =
+        qaxon_core::qkd::encode_qkd_control(7, b"\x51default-replay").unwrap();
+    assert!(qaxon_core::qkd::decode_qkd_control(&default_replay_control).is_ok());
+    qaxon_core::qkd::clear_qkd_control_replay_cache();
+    assert!(
+        qaxon_core::qkd::decode_qkd_control(&default_replay_control)
+            .unwrap_err()
+            .contains("replay"),
+        "default persistent replay file must reject replayed control datagrams across cache clears"
+    );
+    std::env::remove_var("QAXON_QKD_CONTROL_PEER_KEYS_FILE");
     std::env::set_var("QAXON_QKD_ALLOW_UNAUTHENTICATED_CONTROL", "1");
     assert_eq!(
         qaxon_core::qkd::decode_qkd_control(b"raw-unsigned").unwrap(),

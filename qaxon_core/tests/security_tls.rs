@@ -2420,6 +2420,10 @@ fn mtls_quic_and_tcp_positive_and_negative_cases() {
     std::env::set_var("QAXON_REVOCATION_PUSH_FILE", &push_file);
     let applied = apply_revocation_push(&good_push, Some(push_sender_id)).unwrap();
     assert_eq!(applied.kind, 1);
+    assert_eq!(
+        applied.request_id,
+        qaxon_core::security_config::revocation_push_request_id(&good_push).unwrap()
+    );
     clear_tls_env();
     let push_server = build_quic_server(&server_valid);
     let push_client = build_quic_client(&client_valid);
@@ -2428,23 +2432,61 @@ fn mtls_quic_and_tcp_positive_and_negative_cases() {
         "a valid pushed CRL must allow a clean handshake"
     );
     clear_pushed_revocations();
+    // File-backed pushes are authenticated again when loaded; supply the same
+    // TLS trust profile that verified the original network push.
+    let file_server = build_quic_server(&server_valid);
+    let file_client = build_quic_client(&client_valid);
+    apply_env(&server_valid);
+    std::env::set_var("QAXON_REVOCATION_PUSH_FILE", &push_file);
+    let file_clean_ok = runtime.block_on(quic_accepts(file_server, file_client, "qaxon"));
+    clear_tls_env();
     assert!(
-        runtime.block_on(quic_accepts(
-            build_quic_server(&server_valid),
-            build_quic_client(&client_valid),
-            "qaxon"
-        )),
-        "the push file must keep the clean CRL effective after clearing in-memory state"
+        file_clean_ok,
+        "the authenticated push file must keep the clean CRL effective after clearing in-memory state"
     );
+    // Tampering with the durable push file must fail closed.
+    let mut tampered_file = std::fs::read(&push_file).unwrap();
+    let tampered_last = tampered_file.len() - 1;
+    tampered_file[tampered_last] ^= 0x01;
+    std::fs::write(&push_file, &tampered_file).unwrap();
+    let tamper_server = build_quic_server(&server_valid);
+    let tamper_client = build_quic_client(&client_valid);
+    apply_env(&server_valid);
+    std::env::set_var("QAXON_REVOCATION_PUSH_FILE", &push_file);
+    let tampered_file_ok = runtime.block_on(quic_accepts(tamper_server, tamper_client, "qaxon"));
+    clear_tls_env();
+    assert!(
+        !tampered_file_ok,
+        "a tampered durable revocation push file must fail the handshake closed"
+    );
+    // Legacy unauthenticated file format versions are rejected.
+    std::fs::write(&push_file, b"QXRPF001\x00\x00").unwrap();
+    let legacy_file_server = build_quic_server(&server_valid);
+    let legacy_file_client = build_quic_client(&client_valid);
+    apply_env(&server_valid);
+    std::env::set_var("QAXON_REVOCATION_PUSH_FILE", &push_file);
+    let legacy_file_ok = runtime.block_on(quic_accepts(
+        legacy_file_server,
+        legacy_file_client,
+        "qaxon",
+    ));
+    clear_tls_env();
+    assert!(
+        !legacy_file_ok,
+        "legacy unauthenticated push files must be rejected fail-closed"
+    );
+    let _ = std::fs::remove_file(&push_file);
     apply_env(&server_valid);
     apply_revocation_push(&revoked_push, Some(push_sender_id)).unwrap();
     clear_tls_env();
+    let revoked_server = build_quic_server(&server_valid);
+    let revoked_client = build_quic_client(&client_valid);
+    apply_env(&server_valid);
+    std::env::set_var("QAXON_REVOCATION_PUSH_FILE", &push_file);
+    let revoked_file_ok = runtime.block_on(quic_accepts(revoked_server, revoked_client, "qaxon"));
+    clear_tls_env();
     assert!(
-        !runtime.block_on(quic_accepts(
-            build_quic_server(&server_valid),
-            build_quic_client(&client_valid),
-            "qaxon"
-        )),
+        !revoked_file_ok,
         "a pushed CRL revoking the server must reject the handshake via the push file"
     );
     clear_pushed_revocations();
@@ -2694,6 +2736,44 @@ fn mtls_quic_and_tcp_positive_and_negative_cases() {
     assert!(
         verify_revocation_push(&pq_push_tampered, Some(server_id)).is_err(),
         "tampered composite revocation push must be rejected"
+    );
+    // Large composite pushes split into chunks that retain the ML-DSA trailer.
+    let pq_large_payload: Vec<u8> = (0..70_000).map(|i| (i % 251) as u8).collect();
+    let pq_large_push = encode_revocation_push(server_id, 1, &pq_large_payload).unwrap();
+    let pq_chunks =
+        qaxon_core::security_config::split_revocation_push_packets(&pq_large_push).unwrap();
+    assert!(pq_chunks.len() > 1);
+    let mut pq_reassembled = Vec::new();
+    for chunk_packet in &pq_chunks {
+        let chunk_len = u16::from_le_bytes([chunk_packet[33], chunk_packet[34]]) as usize;
+        assert_eq!(
+            chunk_packet[35 + chunk_len],
+            3,
+            "PQ-configured push chunks must carry the composite TLS auth kind"
+        );
+        let chunk = qaxon_core::security_config::verify_revocation_push_chunk(
+            chunk_packet,
+            Some(server_id),
+        )
+        .unwrap();
+        assert_eq!(chunk.offset as usize, pq_reassembled.len());
+        pq_reassembled.extend_from_slice(&chunk.data);
+    }
+    assert_eq!(pq_reassembled, pq_large_push);
+    assert!(
+        verify_revocation_push(&pq_reassembled, Some(server_id)).is_ok(),
+        "reassembled composite push chunks must verify"
+    );
+    let mut pq_chunk_tampered = pq_chunks[0].clone();
+    let pq_chunk_last = pq_chunk_tampered.len() - 1;
+    pq_chunk_tampered[pq_chunk_last] ^= 0x40;
+    assert!(
+        qaxon_core::security_config::verify_revocation_push_chunk(
+            &pq_chunk_tampered,
+            Some(server_id)
+        )
+        .is_err(),
+        "tampered composite ML-DSA push chunk trailer must be rejected"
     );
     clear_tls_env();
     let _ = pq_pub_cli;
@@ -3107,6 +3187,41 @@ fn mtls_quic_and_tcp_positive_and_negative_cases() {
             .into_iter()
             .collect::<std::collections::BTreeSet<_>>(),
         [7u64, 9].into_iter().collect()
+    );
+    // Request ids bind ACKs to one push instance: an ACK for the first packet
+    // cannot acknowledge a second packet carrying the same payload.
+    let verified_push = verify_revocation_push(&hmac_push, Some(7)).unwrap();
+    let second_push = encode_revocation_push(7, 1, b"payload").unwrap();
+    let second_verified = verify_revocation_push(&second_push, Some(7)).unwrap();
+    assert_ne!(verified_push.request_id, second_verified.request_id);
+    qaxon_core::security_config::clear_revocation_push_acks();
+    let request_ack = qaxon_core::security_config::encode_revocation_push_ack_with_request_id(
+        9,
+        1,
+        verified_push.timestamp,
+        qaxon_core::security_config::sha256_fingerprint(&verified_push.payload),
+        verified_push.request_id,
+    )
+    .unwrap();
+    let verified_request_ack =
+        qaxon_core::security_config::verify_revocation_push_ack(&request_ack, Some(9)).unwrap();
+    assert_eq!(verified_request_ack.request_id, verified_push.request_id);
+    qaxon_core::security_config::record_revocation_push_ack(&verified_request_ack);
+    assert!(
+        qaxon_core::security_config::revocation_push_was_acked_by_request(
+            &verified_push.request_id
+        )
+    );
+    assert!(
+        !qaxon_core::security_config::revocation_push_was_acked_by_request(
+            &second_verified.request_id
+        )
+    );
+    assert!(
+        !qaxon_core::security_config::revocation_push_was_acked_by_all_request(
+            &second_verified.request_id,
+            &[9]
+        )
     );
     // Large revocation pushes are split into individually authenticated
     // chunks that reassemble to the original signed packet.

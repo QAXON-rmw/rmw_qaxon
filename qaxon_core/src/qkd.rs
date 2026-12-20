@@ -57,6 +57,18 @@ pub const MSG_QKD_KEY_ANNOUNCE: u8 = 0x51;
 pub const MSG_QKD_KEY_ACK: u8 = 0x52;
 pub const MSG_QKD_KEY_ERROR: u8 = 0x53;
 
+static QKD_PRODUCTION_CONTROLS_REQUIRED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn set_qkd_production_controls_required(required: bool) {
+    QKD_PRODUCTION_CONTROLS_REQUIRED.store(required, Ordering::Release);
+}
+
+fn qkd_production_controls_required() -> bool {
+    env_bool("QAXON_QKD_REQUIRE_PRODUCTION", false)
+        || QKD_PRODUCTION_CONTROLS_REQUIRED.load(Ordering::Acquire)
+}
+
 #[derive(Debug, Clone)]
 pub struct QkdConfig {
     pub kme_base_url: Url,
@@ -66,18 +78,24 @@ pub struct QkdConfig {
     pub client_private_key: Option<PathBuf>,
     pub request_timeout: Duration,
     pub allow_insecure_http: bool,
+    /// True only for the bundled QuKayDee beta simulator profile or explicit
+    /// insecure-HTTP test configuration. Production profiles require
+    /// persistent replay storage and per-sender/ TLS control authentication.
+    pub simulator_only: bool,
 }
 
 impl QkdConfig {
     pub fn from_env() -> Result<Self, String> {
-        if EXPLICIT_QKD_ENV
+        let config = if EXPLICIT_QKD_ENV
             .iter()
             .any(|name| std::env::var_os(name).is_some())
         {
-            Self::from_explicit_env()
+            Self::from_explicit_env()?
         } else {
-            Self::from_beta_profile()
-        }
+            Self::from_beta_profile()?
+        };
+        set_qkd_production_controls_required(!config.simulator_only);
+        Ok(config)
     }
 
     fn from_explicit_env() -> Result<Self, String> {
@@ -91,6 +109,11 @@ impl QkdConfig {
         if kme_base_url.scheme() != "https" && !allow_insecure_http {
             return Err(
                 "QAXON_QKD_KME_BASE_URL must use https (set QAXON_QKD_ALLOW_INSECURE_HTTP=1 only for local tests)".into()
+            );
+        }
+        if allow_insecure_http && env_bool("QAXON_QKD_REQUIRE_PRODUCTION", false) {
+            return Err(
+                "QAXON_QKD_REQUIRE_PRODUCTION=1 rejects QAXON_QKD_ALLOW_INSECURE_HTTP simulator configuration".into(),
             );
         }
 
@@ -111,6 +134,8 @@ impl QkdConfig {
             validate_sae_credentials(ca_certificate.as_deref(), cert, key, &local_sae_id, true)?;
         }
 
+        let simulator_only = allow_insecure_http;
+        set_qkd_production_controls_required(!simulator_only);
         Ok(Self {
             kme_base_url,
             local_sae_id,
@@ -119,6 +144,7 @@ impl QkdConfig {
             client_private_key,
             request_timeout: qkd_request_timeout(),
             allow_insecure_http,
+            simulator_only,
         })
     }
 
@@ -188,6 +214,7 @@ impl QkdConfig {
             "qaxon_qkd: using bundled beta simulator SAE profile for {sae_id}; not production identity provisioning"
         );
 
+        set_qkd_production_controls_required(false);
         Ok(Self {
             kme_base_url,
             local_sae_id: sae_id,
@@ -196,6 +223,7 @@ impl QkdConfig {
             client_private_key: Some(client_private_key),
             request_timeout: qkd_request_timeout(),
             allow_insecure_http: false,
+            simulator_only: true,
         })
     }
 
@@ -275,6 +303,7 @@ impl QkdConfig {
             &local_sae_id,
             true,
         )?;
+        set_qkd_production_controls_required(true);
         Ok(Self {
             kme_base_url,
             local_sae_id,
@@ -283,6 +312,7 @@ impl QkdConfig {
             client_private_key: Some(client_private_key),
             request_timeout: qkd_request_timeout(),
             allow_insecure_http: false,
+            simulator_only: false,
         })
     }
 }
@@ -705,6 +735,116 @@ struct KeyRecord {
     key: String,
 }
 
+static QKD_CREDENTIAL_GENERATION: AtomicU64 = AtomicU64::new(0);
+static QKD_CREDENTIAL_WATCH_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn qkd_credential_watch_paths() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
+    static PATHS: std::sync::OnceLock<Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    PATHS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+fn register_qkd_credential_paths(paths: &[Option<PathBuf>]) {
+    {
+        let mut watched = qkd_credential_watch_paths().lock().unwrap();
+        for path in paths.iter().flatten() {
+            watched.insert(path.clone());
+        }
+    }
+    ensure_qkd_credential_watcher();
+}
+
+fn add_qkd_watch_dir(
+    inotify: &nix::sys::inotify::Inotify,
+    dir: &Path,
+    watches: &mut HashMap<nix::sys::inotify::WatchDescriptor, PathBuf>,
+) {
+    use nix::sys::inotify::AddWatchFlags;
+    if !dir.is_dir() {
+        return;
+    }
+    let flags = AddWatchFlags::IN_CREATE
+        | AddWatchFlags::IN_DELETE
+        | AddWatchFlags::IN_MODIFY
+        | AddWatchFlags::IN_ATTRIB
+        | AddWatchFlags::IN_CLOSE_WRITE
+        | AddWatchFlags::IN_MOVED_FROM
+        | AddWatchFlags::IN_MOVED_TO;
+    if let Ok(descriptor) = inotify.add_watch(dir, flags) {
+        watches.insert(descriptor, dir.to_path_buf());
+    }
+}
+
+fn ensure_qkd_credential_watcher() {
+    if QKD_CREDENTIAL_WATCH_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("qaxon-qkd-credential-watch".into())
+        .spawn(move || {
+            use nix::errno::Errno;
+            use nix::sys::inotify::{InitFlags, Inotify};
+            let Ok(inotify) = Inotify::init(InitFlags::IN_NONBLOCK | InitFlags::IN_CLOEXEC) else {
+                return;
+            };
+            let mut watches: HashMap<nix::sys::inotify::WatchDescriptor, PathBuf> = HashMap::new();
+            let mut watched_dirs: std::collections::HashSet<PathBuf> =
+                std::collections::HashSet::new();
+            let mut last_scan = std::time::Instant::now()
+                .checked_sub(Duration::from_secs(60))
+                .unwrap_or_else(std::time::Instant::now);
+            loop {
+                if last_scan.elapsed() >= Duration::from_millis(50) {
+                    last_scan = std::time::Instant::now();
+                    let paths: Vec<PathBuf> = qkd_credential_watch_paths()
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .cloned()
+                        .collect();
+                    for path in paths {
+                        let Some(parent) = path.parent() else {
+                            continue;
+                        };
+                        let parent = if parent.as_os_str().is_empty() {
+                            Path::new(".")
+                        } else {
+                            parent
+                        };
+                        if parent.is_dir() && watched_dirs.insert(parent.to_path_buf()) {
+                            add_qkd_watch_dir(&inotify, parent, &mut watches);
+                        }
+                    }
+                }
+                match inotify.read_events() {
+                    Ok(events) => {
+                        if !events.is_empty() {
+                            QKD_CREDENTIAL_GENERATION.fetch_add(1, Ordering::Release);
+                            // Consume trailing events so a batch triggers once.
+                            while let Ok(more) = inotify.read_events() {
+                                if more.is_empty() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(Errno::EAGAIN) => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+}
+
+/// Monotonic generation counter bumped by the QKD credential inotify watcher
+/// when a registered CA/SAE certificate or key file changes.
+pub fn qkd_credential_change_generation() -> u64 {
+    ensure_qkd_credential_watcher();
+    QKD_CREDENTIAL_GENERATION.load(Ordering::Acquire)
+}
+
 #[derive(Clone)]
 struct QkdClientSource {
     base_url: Url,
@@ -823,7 +963,7 @@ pub struct EtsiQkdClient {
     client: Arc<std::sync::RwLock<Client>>,
     source: Arc<QkdClientSource>,
     fingerprint: Arc<Mutex<[u8; 32]>>,
-    last_check: Arc<Mutex<std::time::Instant>>,
+    credential_generation: Arc<AtomicU64>,
     base_url: Url,
     request_gate: Arc<tokio::sync::Semaphore>,
 }
@@ -839,27 +979,29 @@ impl EtsiQkdClient {
             request_timeout: config.request_timeout,
             allow_insecure_http: config.allow_insecure_http,
         });
+        register_qkd_credential_paths(&[
+            config.ca_certificate.clone(),
+            config.client_certificate.clone(),
+            config.client_private_key.clone(),
+        ]);
         let fingerprint = source.fingerprint()?;
         let client = source.build_client()?;
         Ok(Self {
             client: Arc::new(std::sync::RwLock::new(client)),
             source,
             fingerprint: Arc::new(Mutex::new(fingerprint)),
-            last_check: Arc::new(Mutex::new(std::time::Instant::now())),
+            credential_generation: Arc::new(AtomicU64::new(qkd_credential_change_generation())),
             base_url: config.kme_base_url.clone(),
             request_gate: Arc::new(tokio::sync::Semaphore::new(qkd_max_in_flight())),
         })
     }
 
-    /// Reload CA/SAE certificate/key material when it changes on disk. Invalid
-    /// replacements fail closed for KME operations until fixed.
+    /// Reload CA/SAE certificate/key material when the inotify watcher reports
+    /// a file change. Invalid replacements fail closed for KME operations until
+    /// fixed.
     fn current_client(&self) -> Result<Client, String> {
-        let should_check = {
-            let last = self.last_check.lock().unwrap();
-            last.elapsed() >= Duration::from_secs(1)
-        };
-        if should_check {
-            *self.last_check.lock().unwrap() = std::time::Instant::now();
+        let generation = qkd_credential_change_generation();
+        if generation != self.credential_generation.load(Ordering::Acquire) {
             let fingerprint = self.source.fingerprint()?;
             let mut stored = self.fingerprint.lock().unwrap();
             if fingerprint != *stored {
@@ -867,6 +1009,8 @@ impl EtsiQkdClient {
                 *self.client.write().unwrap() = client;
                 *stored = fingerprint;
             }
+            self.credential_generation
+                .store(generation, Ordering::Release);
         }
         Ok(self.client.read().unwrap().clone())
     }
@@ -1982,6 +2126,7 @@ pub struct QkdDaemonManager {
     client: EtsiQkdClient,
     store: QkdKeyStore,
     local_sae_id: String,
+    simulator_only: bool,
     write_lock: Mutex<()>,
 }
 
@@ -2010,12 +2155,17 @@ impl QkdDaemonManager {
             client,
             store,
             local_sae_id: config.local_sae_id,
+            simulator_only: config.simulator_only,
             write_lock: Mutex::new(()),
         })
     }
 
     pub fn local_sae_id(&self) -> &str {
         &self.local_sae_id
+    }
+
+    pub fn simulator_only(&self) -> bool {
+        self.simulator_only
     }
 
     pub async fn prepare_outbound(
@@ -2188,6 +2338,12 @@ fn qkd_control_key_for_sender(sender: u64) -> Result<Option<Vec<u8>>, String> {
             .map(Some)
             .ok_or_else(|| format!("no QKD control peer key pinned for daemon {sender}"));
     }
+    if qkd_production_controls_required() && qkd_control_key()?.is_some() {
+        return Err(
+            "production QKD control HMAC authentication requires per-sender QAXON_QKD_CONTROL_PEER_KEYS_FILE; a shared QAXON_QKD_CONTROL_KEY_FILE is simulator-only"
+                .into(),
+        );
+    }
     qkd_control_key()
 }
 
@@ -2224,6 +2380,7 @@ fn qkd_control_allowed_senders() -> Result<Option<Vec<u64>>, String> {
 
 fn qkd_control_allow_unauthenticated() -> bool {
     env_bool("QAXON_QKD_ALLOW_UNAUTHENTICATED_CONTROL", false)
+        && !qkd_production_controls_required()
 }
 
 fn qkd_control_max_skew_secs() -> u64 {
@@ -2253,12 +2410,47 @@ pub fn clear_qkd_control_replay_cache() {
     qkd_control_replay_cache().lock().unwrap().clear();
 }
 
+fn default_qkd_control_replay_file() -> PathBuf {
+    let uid = unsafe { libc::geteuid() };
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+        let runtime_dir = PathBuf::from(runtime_dir);
+        if runtime_dir.is_dir() {
+            return runtime_dir.join(format!("qaxon-qkd-control-replay-{uid}"));
+        }
+    }
+    std::env::temp_dir()
+        .join(format!("qaxon-qkd-{uid}"))
+        .join("control-replay")
+}
+
 fn qkd_control_replay_file() -> Option<PathBuf> {
-    std::env::var("QAXON_QKD_CONTROL_REPLAY_FILE")
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
+    if let Ok(value) = std::env::var("QAXON_QKD_CONTROL_REPLAY_FILE") {
+        let value = value.trim();
+        if !value.is_empty() {
+            return Some(PathBuf::from(value));
+        }
+    }
+    Some(default_qkd_control_replay_file())
+}
+
+fn ensure_qkd_replay_parent(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    if !parent.exists() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .map_err(|error| {
+                format!(
+                    "create QKD replay file directory {}: {error}",
+                    parent.display()
+                )
+            })?;
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
+    crate::hardening::verify_private_parent(path, "QKD replay file")?;
+    Ok(())
 }
 
 fn hex_nonce(nonce: &[u8; QKD_CONTROL_NONCE_LEN]) -> String {
@@ -2278,15 +2470,7 @@ fn record_qkd_control_nonce_persistent(
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|error| {
-            format!(
-                "create QKD replay file directory {}: {error}",
-                parent.display()
-            )
-        })?;
-    }
-    crate::hardening::verify_private_parent(path, "QKD replay file")?;
+    ensure_qkd_replay_parent(path)?;
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .read(true)
@@ -2397,9 +2581,28 @@ fn record_qkd_control_nonce(sender: u64, nonce: [u8; QKD_CONTROL_NONCE_LEN]) -> 
 }
 
 /// Validate that this QKD process has authentication material for pre-session
-/// control datagrams (TLS certificate signature, shared control key, or an
-/// explicit simulator-only opt-out). Called at daemon startup.
+/// control datagrams (TLS certificate signature, per-sender control keys, or
+/// an explicit simulator-only opt-out). Called at daemon startup. This helper
+/// applies production controls unconditionally; profile-aware startup uses
+/// [`validate_control_auth_config_for_profile`].
 pub fn validate_control_auth_config() -> Result<(), String> {
+    validate_control_auth_config_inner(false)
+}
+
+/// Validate QKD control authentication and production operational controls at
+/// daemon startup. Beta/insecure-HTTP simulator profiles may use the shared
+/// HMAC key plus allow-list, while production profiles require either TLS
+/// control authentication or per-sender `QAXON_QKD_CONTROL_PEER_KEYS_FILE`
+/// keys, persistent replay storage, and reject unauthenticated opt-outs.
+pub fn validate_control_auth_config_for_profile(simulator_only: bool) -> Result<(), String> {
+    validate_control_auth_config_inner(simulator_only)
+}
+
+fn validate_control_auth_config_inner(simulator_only: bool) -> Result<(), String> {
+    let production = !simulator_only || env_bool("QAXON_QKD_REQUIRE_PRODUCTION", false);
+    let replay_file = qkd_control_replay_file()
+        .ok_or_else(|| "QKD control persistent replay storage is unavailable".to_string())?;
+    ensure_qkd_replay_parent(&replay_file)?;
     if crate::security_config::tls_hello_auth_payload(b"qaxon-qkd-control-probe")?.is_some() {
         return Ok(());
     }
@@ -2407,6 +2610,12 @@ pub fn validate_control_auth_config() -> Result<(), String> {
         return Ok(());
     }
     if qkd_control_key()?.is_some() {
+        if production {
+            return Err(
+                "production QKD control HMAC authentication requires per-sender QAXON_QKD_CONTROL_PEER_KEYS_FILE; shared QAXON_QKD_CONTROL_KEY_FILE is simulator-only"
+                    .into(),
+            );
+        }
         if qkd_control_allowed_senders()?.is_none() {
             return Err(
                 "QKD control HMAC authentication requires QAXON_QKD_CONTROL_ALLOWED_SENDERS or QAXON_QKD_CONTROL_PEER_KEYS_FILE so peer identities cannot be spoofed".into(),
@@ -2415,11 +2624,16 @@ pub fn validate_control_auth_config() -> Result<(), String> {
         return Ok(());
     }
     if qkd_control_allow_unauthenticated() {
+        if production {
+            return Err(
+                "QAXON_QKD_ALLOW_UNAUTHENTICATED_CONTROL is a simulator-only opt-out and is rejected in production"
+                    .into(),
+            );
+        }
         return Ok(());
     }
     Err(
-        "QKD pre-session control datagrams require TLS credentials, QAXON_QKD_CONTROL_KEY_FILE (+ QAXON_QKD_CONTROL_ALLOWED_SENDERS), or explicit QAXON_QKD_ALLOW_UNAUTHENTICATED_CONTROL=1 for simulator tests"
-            .into(),
+        "QKD pre-session control datagrams require TLS credentials, per-sender QAXON_QKD_CONTROL_PEER_KEYS_FILE, or simulator-only QAXON_QKD_CONTROL_KEY_FILE (+ QAXON_QKD_CONTROL_ALLOWED_SENDERS); unauthenticated control requires an explicit simulator opt-out".into(),
     )
 }
 
@@ -2772,6 +2986,10 @@ mod tests {
         )
         .unwrap();
         let config = QkdConfig::from_beta_profile_dir(&output).unwrap();
+        assert!(
+            !config.simulator_only,
+            "production profile must not be simulator-only"
+        );
         assert_eq!(config.local_sae_id, "sae-prod-1");
         assert_eq!(
             config.kme_base_url.as_str(),
@@ -2841,6 +3059,10 @@ mod tests {
         }
 
         let config = QkdConfig::from_beta_profile_dir(&profile_dir).unwrap();
+        assert!(
+            config.simulator_only,
+            "beta profile must be marked simulator-only"
+        );
         assert_eq!(config.local_sae_id, "sae-2");
         assert_eq!(
             config.kme_base_url.as_str(),
@@ -3256,6 +3478,7 @@ mod tests {
                 client_private_key: None,
                 request_timeout: Duration::from_secs(2),
                 allow_insecure_http: true,
+                simulator_only: true,
             }),
         )
         .unwrap()
@@ -3289,6 +3512,7 @@ mod tests {
             client: test_client(base_url),
             store: QkdKeyStore::create_named(&name, "sae-local").unwrap(),
             local_sae_id: "sae-local".into(),
+            simulator_only: true,
             write_lock: Mutex::new(()),
         };
 
@@ -3317,12 +3541,14 @@ mod tests {
             client: test_client(alice_url),
             store: QkdKeyStore::create_named(&alice_name, "sae-alice").unwrap(),
             local_sae_id: "sae-alice".into(),
+            simulator_only: true,
             write_lock: Mutex::new(()),
         };
         let bob = QkdDaemonManager {
             client: test_client(bob_url),
             store: QkdKeyStore::create_named(&bob_name, "sae-bob").unwrap(),
             local_sae_id: "sae-bob".into(),
+            simulator_only: true,
             write_lock: Mutex::new(()),
         };
 
@@ -3372,6 +3598,7 @@ mod tests {
             client: test_client(Url::parse(&format!("http://{addr}/api/v1/keys")).unwrap()),
             store: QkdKeyStore::create_named(&name, "sae-local").unwrap(),
             local_sae_id: "sae-local".into(),
+            simulator_only: true,
             write_lock: Mutex::new(()),
         };
 

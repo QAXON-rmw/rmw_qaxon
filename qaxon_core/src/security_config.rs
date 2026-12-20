@@ -2589,9 +2589,10 @@ pub const MSG_REVOCATION_PUSH_ACK: u8 = 0x55;
 /// UDP control datagram kind carrying one authenticated chunk of a large push.
 pub const MSG_REVOCATION_PUSH_CHUNK: u8 = 0x56;
 
-const REVOCATION_PUSH_HEADER_LEN: usize = 1 + 8 + 1 + 8 + 4;
-const REVOCATION_PUSH_ACK_LEN: usize = 1 + 8 + 1 + 8 + 32;
+const REVOCATION_PUSH_HEADER_LEN: usize = 1 + 8 + 1 + 8 + 4 + 16;
+const REVOCATION_PUSH_ACK_LEN: usize = 1 + 8 + 1 + 8 + 32 + 16;
 const REVOCATION_PUSH_CHUNK_HEADER_LEN: usize = 1 + 8 + 16 + 4 + 4 + 2;
+const REVOCATION_PUSH_REQUEST_ID_OFFSET: usize = 1 + 8 + 1 + 8 + 4;
 const REVOCATION_PUSH_CHUNK_SIZE: usize = 16_000;
 /// Maximum encoded push packet size that fits safely in one IPv4 UDP
 /// datagram without IP fragmentation (65507-byte maximum minus headroom).
@@ -2599,7 +2600,7 @@ pub const MAX_REVOCATION_PUSH_DATAGRAM: usize = 60_000;
 /// Maximum full revocation push message (including auth trailers) accepted for
 /// chunked UDP transfer.
 pub const MAX_REVOCATION_PUSH_MESSAGE: usize = 4 * 1024 * 1024;
-const REVOCATION_PUSH_FILE_MAGIC: &[u8; 8] = b"QXRPF001";
+const REVOCATION_PUSH_FILE_MAGIC: &[u8; 8] = b"QXRPF002";
 const REVOCATION_PUSH_CRL: u8 = 1;
 const REVOCATION_PUSH_OCSP: u8 = 2;
 const REVOCATION_PUSH_AUTH_TLS: u8 = 1;
@@ -2611,6 +2612,7 @@ const MAX_REVOCATION_PUSH_AUTH: usize = 32 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedRevocationPush {
     pub sender_daemon_id: u64,
+    pub request_id: [u8; 16],
     pub kind: u8,
     pub timestamp: u64,
     pub payload: Vec<u8>,
@@ -2768,6 +2770,33 @@ fn parse_tls_auth_envelope(payload: &[u8]) -> Result<(Vec<Vec<u8>>, Vec<u8>, Vec
     Ok((chain, signature, ocsp))
 }
 
+fn generate_revocation_push_request_id() -> Result<[u8; 16], String> {
+    let rng = ring::rand::SystemRandom::new();
+    let mut request_id = [0u8; 16];
+    for _ in 0..4 {
+        rng.fill(&mut request_id)
+            .map_err(|_| "generate revocation push request id".to_string())?;
+        if request_id.iter().any(|byte| *byte != 0) {
+            return Ok(request_id);
+        }
+    }
+    Err("generate non-zero revocation push request id".into())
+}
+
+/// Return the 128-bit request id of an encoded revocation push packet.
+pub fn revocation_push_request_id(packet: &[u8]) -> Result<[u8; 16], String> {
+    if packet.len() < REVOCATION_PUSH_HEADER_LEN + 2 || packet[0] != MSG_REVOCATION_PUSH {
+        return Err("invalid revocation push packet".into());
+    }
+    let mut request_id = [0u8; 16];
+    request_id
+        .copy_from_slice(&packet[REVOCATION_PUSH_REQUEST_ID_OFFSET..REVOCATION_PUSH_HEADER_LEN]);
+    if request_id.iter().all(|byte| *byte == 0) {
+        return Err("revocation push has no request id".into());
+    }
+    Ok(request_id)
+}
+
 /// Build an authenticated revocation push packet. Prefers a TLS
 /// certificate signature; falls back to HMAC-SHA256 when
 /// `QAXON_REVOCATION_PUSH_KEY_FILE` is configured. Returns an error when no
@@ -2787,12 +2816,14 @@ pub fn encode_revocation_push(
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0);
+    let request_id = generate_revocation_push_request_id()?;
     let mut packet = Vec::with_capacity(REVOCATION_PUSH_HEADER_LEN + payload.len() + 64);
     packet.push(MSG_REVOCATION_PUSH);
     packet.extend_from_slice(&sender_daemon_id.to_le_bytes());
     packet.push(kind);
     packet.extend_from_slice(&timestamp.to_le_bytes());
     packet.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    packet.extend_from_slice(&request_id);
     packet.extend_from_slice(payload);
     let base_len = packet.len();
     let enforce_datagram_limit = |packet: Vec<u8>| -> Result<Vec<u8>, String> {
@@ -2857,10 +2888,17 @@ fn decode_revocation_push_parts(packet: &[u8]) -> Result<VerifiedRevocationPush,
     {
         return Err("invalid revocation push payload length".into());
     }
+    let mut request_id = [0u8; 16];
+    request_id
+        .copy_from_slice(&packet[REVOCATION_PUSH_REQUEST_ID_OFFSET..REVOCATION_PUSH_HEADER_LEN]);
+    if request_id.iter().all(|byte| *byte == 0) {
+        return Err("revocation push has no request id".into());
+    }
     let payload_start = REVOCATION_PUSH_HEADER_LEN;
     let payload_end = payload_start + payload_len;
     Ok(VerifiedRevocationPush {
         sender_daemon_id,
+        request_id,
         kind,
         timestamp,
         payload: packet[payload_start..payload_end].to_vec(),
@@ -2872,6 +2910,21 @@ fn decode_revocation_push_parts(packet: &[u8]) -> Result<VerifiedRevocationPush,
 pub fn verify_revocation_push(
     packet: &[u8],
     expected_sender: Option<u64>,
+) -> Result<VerifiedRevocationPush, String> {
+    verify_revocation_push_internal(packet, expected_sender, true)
+}
+
+/// Verify a revocation push stored in a durable file. The signature/HMAC and
+/// sender binding are still verified, while the short network freshness window
+/// is not enforced because persisted revocations must survive restarts.
+fn verify_revocation_push_stored(packet: &[u8]) -> Result<VerifiedRevocationPush, String> {
+    verify_revocation_push_internal(packet, None, false)
+}
+
+fn verify_revocation_push_internal(
+    packet: &[u8],
+    expected_sender: Option<u64>,
+    enforce_timestamp_window: bool,
 ) -> Result<VerifiedRevocationPush, String> {
     let push = decode_revocation_push_parts(packet)?;
     let payload_len = push.payload.len();
@@ -2946,12 +2999,14 @@ pub fn verify_revocation_push(
         }
         _ => return Err("unknown revocation push authentication kind".into()),
     }
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0);
-    if push.timestamp > now + 600 || now.saturating_sub(push.timestamp) > 3600 {
-        return Err("revocation push timestamp is outside the accepted window".into());
+    if enforce_timestamp_window {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        if push.timestamp > now + 600 || now.saturating_sub(push.timestamp) > 3600 {
+            return Err("revocation push timestamp is outside the accepted window".into());
+        }
     }
     Ok(push)
 }
@@ -2959,17 +3014,36 @@ pub fn verify_revocation_push(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedRevocationPushAck {
     pub receiver_daemon_id: u64,
+    pub request_id: [u8; 16],
     pub kind: u8,
     pub timestamp: u64,
     pub payload_hash: [u8; 32],
 }
 
-/// Build an authenticated acknowledgement for a received revocation push.
-pub fn encode_revocation_push_ack(
+fn legacy_revocation_push_ack_request_id(
+    kind: u8,
+    timestamp: u64,
+    payload_hash: [u8; 32],
+) -> [u8; 16] {
+    let mut input = Vec::with_capacity(64);
+    input.extend_from_slice(b"QAXON-REVOCATION-PUSH-ACK-LEGACY-v1\0");
+    input.push(kind);
+    input.extend_from_slice(&timestamp.to_le_bytes());
+    input.extend_from_slice(&payload_hash);
+    let digest = sha256_fingerprint(&input);
+    let mut request_id = [0u8; 16];
+    request_id.copy_from_slice(&digest[..16]);
+    request_id
+}
+
+/// Build an authenticated acknowledgement for a received revocation push,
+/// binding the ACK to the push's 128-bit request id.
+pub fn encode_revocation_push_ack_with_request_id(
     receiver_daemon_id: u64,
     kind: u8,
     timestamp: u64,
     payload_hash: [u8; 32],
+    request_id: [u8; 16],
 ) -> Result<Vec<u8>, String> {
     if receiver_daemon_id == 0 {
         return Err("revocation push ACK receiver daemon id must not be 0".into());
@@ -2977,16 +3051,34 @@ pub fn encode_revocation_push_ack(
     if !matches!(kind, REVOCATION_PUSH_CRL | REVOCATION_PUSH_OCSP) {
         return Err("invalid revocation push ACK kind".into());
     }
+    if request_id.iter().all(|byte| *byte == 0) {
+        return Err("revocation push ACK request id must not be zero".into());
+    }
     let mut packet = Vec::with_capacity(REVOCATION_PUSH_ACK_LEN + 64);
     packet.push(MSG_REVOCATION_PUSH_ACK);
     packet.extend_from_slice(&receiver_daemon_id.to_le_bytes());
     packet.push(kind);
     packet.extend_from_slice(&timestamp.to_le_bytes());
     packet.extend_from_slice(&payload_hash);
+    packet.extend_from_slice(&request_id);
     let base_len = packet.len();
     if let Some(auth) = tls_classical_auth_payload(&packet)? {
         if auth.len() > MAX_REVOCATION_PUSH_AUTH {
             return Err("revocation push ACK TLS auth envelope is too large".into());
+        }
+        if let Some(trailer) = crate::pq::encode_composite_trailer(&packet[..base_len], &auth)? {
+            if trailer.len() > MAX_REVOCATION_PUSH_AUTH {
+                return Err("revocation push ACK PQ auth trailer is too large".into());
+            }
+            packet.push(REVOCATION_PUSH_AUTH_COMPOSITE_TLS);
+            packet.extend_from_slice(&(auth.len() as u32).to_le_bytes());
+            packet.extend_from_slice(&auth);
+            packet.extend_from_slice(&(trailer.len() as u16).to_le_bytes());
+            packet.extend_from_slice(&trailer);
+            if packet.len() > MAX_REVOCATION_PUSH_DATAGRAM {
+                return Err("revocation push ACK packet exceeds UDP datagram limit".into());
+            }
+            return Ok(packet);
         }
         packet.push(REVOCATION_PUSH_AUTH_TLS);
         packet.extend_from_slice(&(auth.len() as u32).to_le_bytes());
@@ -3001,9 +3093,31 @@ pub fn encode_revocation_push_ack(
         let tag = ring::hmac::sign(&hmac_key, &packet[..base_len]);
         packet.push(REVOCATION_PUSH_AUTH_HMAC);
         packet.extend_from_slice(tag.as_ref());
+        if packet.len() > MAX_REVOCATION_PUSH_DATAGRAM {
+            return Err("revocation push ACK packet exceeds UDP datagram limit".into());
+        }
         return Ok(packet);
     }
     Err("revocation push ACK requires TLS credentials or QAXON_REVOCATION_PUSH_KEY_FILE".into())
+}
+
+/// Compatibility wrapper that derives a legacy request id from the payload
+/// hash, kind, and timestamp. New callers should pass the verified push's
+/// request id through [`encode_revocation_push_ack_with_request_id`].
+pub fn encode_revocation_push_ack(
+    receiver_daemon_id: u64,
+    kind: u8,
+    timestamp: u64,
+    payload_hash: [u8; 32],
+) -> Result<Vec<u8>, String> {
+    let request_id = legacy_revocation_push_ack_request_id(kind, timestamp, payload_hash);
+    encode_revocation_push_ack_with_request_id(
+        receiver_daemon_id,
+        kind,
+        timestamp,
+        payload_hash,
+        request_id,
+    )
 }
 
 /// Verify an authenticated revocation push ACK. When `expected_receiver` is
@@ -3031,6 +3145,11 @@ pub fn verify_revocation_push_ack(
     }
     let mut payload_hash = [0u8; 32];
     payload_hash.copy_from_slice(&packet[18..50]);
+    let mut request_id = [0u8; 16];
+    request_id.copy_from_slice(&packet[50..66]);
+    if request_id.iter().all(|byte| *byte == 0) {
+        return Err("revocation push ACK has no request id".into());
+    }
     if let Some(expected) = expected_receiver {
         if receiver_daemon_id != expected {
             return Err("revocation push ACK receiver daemon id mismatch".into());
@@ -3039,7 +3158,7 @@ pub fn verify_revocation_push_ack(
     let auth_kind = packet[REVOCATION_PUSH_ACK_LEN];
     let base_len = REVOCATION_PUSH_ACK_LEN;
     match auth_kind {
-        REVOCATION_PUSH_AUTH_TLS => {
+        REVOCATION_PUSH_AUTH_TLS | REVOCATION_PUSH_AUTH_COMPOSITE_TLS => {
             if packet.len() < base_len + 5 {
                 return Err("truncated revocation push ACK TLS auth".into());
             }
@@ -3049,17 +3168,42 @@ pub fn verify_revocation_push_ack(
                 return Err("invalid revocation push ACK TLS auth length".into());
             }
             let auth_end = base_len + 5 + auth_len;
-            if packet.len() != auth_end {
+            if packet.len() < auth_end {
                 return Err("invalid revocation push ACK TLS auth payload".into());
             }
-            let (chain, signature, ocsp) =
-                parse_tls_auth_envelope(&packet[base_len + 5..auth_end])?;
+            let auth_payload = &packet[base_len + 5..auth_end];
+            let (chain, signature, ocsp) = parse_tls_auth_envelope(auth_payload)?;
             verify_tls_hello_auth(
                 &packet[..base_len],
                 &chain,
                 &signature,
                 &ocsp,
                 receiver_daemon_id,
+            )?;
+            let trailer = if auth_kind == REVOCATION_PUSH_AUTH_COMPOSITE_TLS {
+                if packet.len() < auth_end + 2 {
+                    return Err("truncated revocation push ACK PQ trailer length".into());
+                }
+                let trailer_len =
+                    u16::from_le_bytes([packet[auth_end], packet[auth_end + 1]]) as usize;
+                if trailer_len == 0
+                    || trailer_len > MAX_REVOCATION_PUSH_AUTH
+                    || packet.len() != auth_end + 2 + trailer_len
+                {
+                    return Err("invalid revocation push ACK PQ trailer length".into());
+                }
+                &packet[auth_end + 2..]
+            } else {
+                if packet.len() != auth_end {
+                    return Err("invalid revocation push ACK TLS auth payload".into());
+                }
+                &[][..]
+            };
+            crate::pq::verify_composite_trailer(
+                receiver_daemon_id,
+                &packet[..base_len],
+                auth_payload,
+                trailer,
             )?;
         }
         REVOCATION_PUSH_AUTH_HMAC => {
@@ -3084,6 +3228,7 @@ pub fn verify_revocation_push_ack(
     }
     Ok(VerifiedRevocationPushAck {
         receiver_daemon_id,
+        request_id,
         kind,
         timestamp,
         payload_hash,
@@ -3091,16 +3236,28 @@ pub fn verify_revocation_push_ack(
 }
 
 fn append_chunk_auth(packet: &mut Vec<u8>) -> Result<(), String> {
-    if let Some(auth) = tls_classical_auth_payload(packet)? {
+    let base_len = packet.len();
+    if let Some(auth) = tls_classical_auth_payload(&packet[..base_len])? {
         if auth.len() > MAX_REVOCATION_PUSH_AUTH {
             return Err("revocation push chunk TLS auth envelope is too large".into());
         }
-        packet.push(REVOCATION_PUSH_AUTH_TLS);
-        packet.extend_from_slice(&(auth.len() as u32).to_le_bytes());
-        packet.extend_from_slice(&auth);
+        if let Some(trailer) = crate::pq::encode_composite_trailer(&packet[..base_len], &auth)? {
+            if trailer.len() > MAX_REVOCATION_PUSH_AUTH {
+                return Err("revocation push chunk PQ auth trailer is too large".into());
+            }
+            packet.push(REVOCATION_PUSH_AUTH_COMPOSITE_TLS);
+            packet.extend_from_slice(&(auth.len() as u32).to_le_bytes());
+            packet.extend_from_slice(&auth);
+            packet.extend_from_slice(&(trailer.len() as u16).to_le_bytes());
+            packet.extend_from_slice(&trailer);
+        } else {
+            packet.push(REVOCATION_PUSH_AUTH_TLS);
+            packet.extend_from_slice(&(auth.len() as u32).to_le_bytes());
+            packet.extend_from_slice(&auth);
+        }
     } else if let Some(key) = revocation_push_key()? {
         let hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key);
-        let tag = ring::hmac::sign(&hmac_key, packet);
+        let tag = ring::hmac::sign(&hmac_key, &packet[..base_len]);
         packet.push(REVOCATION_PUSH_AUTH_HMAC);
         packet.extend_from_slice(tag.as_ref());
     } else {
@@ -3128,9 +3285,7 @@ pub fn split_revocation_push_packets(packet: &[u8]) -> Result<Vec<Vec<u8>>, Stri
         return Err("invalid full revocation push packet".into());
     }
     let sender = u64::from_le_bytes(packet[1..9].try_into().unwrap());
-    let message_hash = sha256_fingerprint(packet);
-    let mut message_id = [0u8; 16];
-    message_id.copy_from_slice(&message_hash[..16]);
+    let message_id = revocation_push_request_id(packet)?;
     let total_len = packet.len() as u32;
     let mut packets = Vec::new();
     let mut offset = 0usize;
@@ -3202,7 +3357,7 @@ pub fn verify_revocation_push_chunk(
     }
     let auth_kind = packet[base_len];
     match auth_kind {
-        REVOCATION_PUSH_AUTH_TLS => {
+        REVOCATION_PUSH_AUTH_TLS | REVOCATION_PUSH_AUTH_COMPOSITE_TLS => {
             if packet.len() < base_len + 5 {
                 return Err("truncated revocation push chunk TLS auth".into());
             }
@@ -3212,17 +3367,42 @@ pub fn verify_revocation_push_chunk(
                 return Err("invalid revocation push chunk TLS auth length".into());
             }
             let auth_end = base_len + 5 + auth_len;
-            if packet.len() != auth_end {
-                return Err("invalid revocation push chunk TLS auth payload".into());
+            if packet.len() < auth_end {
+                return Err("truncated revocation push chunk TLS auth payload".into());
             }
-            let (chain, signature, ocsp) =
-                parse_tls_auth_envelope(&packet[base_len + 5..auth_end])?;
+            let auth_payload = &packet[base_len + 5..auth_end];
+            let (chain, signature, ocsp) = parse_tls_auth_envelope(auth_payload)?;
             verify_tls_hello_auth(
                 &packet[..base_len],
                 &chain,
                 &signature,
                 &ocsp,
                 sender_daemon_id,
+            )?;
+            let trailer = if auth_kind == REVOCATION_PUSH_AUTH_COMPOSITE_TLS {
+                if packet.len() < auth_end + 2 {
+                    return Err("truncated revocation push chunk PQ trailer length".into());
+                }
+                let trailer_len =
+                    u16::from_le_bytes([packet[auth_end], packet[auth_end + 1]]) as usize;
+                if trailer_len == 0
+                    || trailer_len > MAX_REVOCATION_PUSH_AUTH
+                    || packet.len() != auth_end + 2 + trailer_len
+                {
+                    return Err("invalid revocation push chunk PQ trailer length".into());
+                }
+                &packet[auth_end + 2..]
+            } else {
+                if packet.len() != auth_end {
+                    return Err("invalid revocation push chunk TLS auth payload".into());
+                }
+                &[][..]
+            };
+            crate::pq::verify_composite_trailer(
+                sender_daemon_id,
+                &packet[..base_len],
+                auth_payload,
+                trailer,
             )?;
         }
         REVOCATION_PUSH_AUTH_HMAC => {
@@ -3253,34 +3433,124 @@ struct RevocationPushAckRecord {
     receivers: HashSet<u64>,
 }
 
-static REVOCATION_PUSH_ACKS: Mutex<Option<HashMap<[u8; 32], RevocationPushAckRecord>>> =
-    Mutex::new(None);
+struct RevocationPushAckStore {
+    by_request: HashMap<[u8; 16], RevocationPushAckRecord>,
+    by_payload_hash: HashMap<[u8; 32], RevocationPushAckRecord>,
+}
 
-/// Remember a verified ACK so the sender's retry loop can track per-peer
-/// acknowledgement.
-pub fn record_revocation_push_ack(ack: &VerifiedRevocationPushAck) {
-    let mut store = REVOCATION_PUSH_ACKS.lock().unwrap();
-    let map = store.get_or_insert_with(HashMap::new);
-    if map.len() > 1024 {
-        map.clear();
+impl RevocationPushAckStore {
+    fn retain(&mut self, ttl: Duration) {
+        self.by_request
+            .retain(|_, record| record.inserted.elapsed() < ttl);
+        self.by_payload_hash
+            .retain(|_, record| record.inserted.elapsed() < ttl);
     }
-    let record = map
-        .entry(ack.payload_hash)
-        .or_insert_with(|| RevocationPushAckRecord {
+
+    fn insert(map: &mut HashMap<[u8; 16], RevocationPushAckRecord>, key: [u8; 16], receiver: u64) {
+        if map.len() > 1024 {
+            map.clear();
+        }
+        let record = map.entry(key).or_insert_with(|| RevocationPushAckRecord {
             inserted: Instant::now(),
             receivers: HashSet::new(),
         });
-    record.receivers.insert(ack.receiver_daemon_id);
+        record.receivers.insert(receiver);
+    }
+
+    fn insert_payload(
+        map: &mut HashMap<[u8; 32], RevocationPushAckRecord>,
+        key: [u8; 32],
+        receiver: u64,
+    ) {
+        if map.len() > 1024 {
+            map.clear();
+        }
+        let record = map.entry(key).or_insert_with(|| RevocationPushAckRecord {
+            inserted: Instant::now(),
+            receivers: HashSet::new(),
+        });
+        record.receivers.insert(receiver);
+    }
+}
+
+static REVOCATION_PUSH_ACKS: Mutex<Option<RevocationPushAckStore>> = Mutex::new(None);
+
+/// Remember a verified ACK so the sender's retry loop can track per-peer
+/// acknowledgement by push request id (and, for compatibility helpers, by
+/// payload hash).
+pub fn record_revocation_push_ack(ack: &VerifiedRevocationPushAck) {
+    let mut store = REVOCATION_PUSH_ACKS.lock().unwrap();
+    let store = store.get_or_insert_with(|| RevocationPushAckStore {
+        by_request: HashMap::new(),
+        by_payload_hash: HashMap::new(),
+    });
+    store.retain(revocation_push_ttl());
+    RevocationPushAckStore::insert(
+        &mut store.by_request,
+        ack.request_id,
+        ack.receiver_daemon_id,
+    );
+    RevocationPushAckStore::insert_payload(
+        &mut store.by_payload_hash,
+        ack.payload_hash,
+        ack.receiver_daemon_id,
+    );
+}
+
+fn ack_receivers_by_request(request_id: &[u8; 16]) -> HashSet<u64> {
+    let ttl = revocation_push_ttl();
+    let mut store = REVOCATION_PUSH_ACKS.lock().unwrap();
+    let store = store.get_or_insert_with(|| RevocationPushAckStore {
+        by_request: HashMap::new(),
+        by_payload_hash: HashMap::new(),
+    });
+    store.retain(ttl);
+    store
+        .by_request
+        .get(request_id)
+        .map(|record| record.receivers.clone())
+        .unwrap_or_default()
 }
 
 fn ack_receivers(payload_hash: &[u8; 32]) -> HashSet<u64> {
     let ttl = revocation_push_ttl();
     let mut store = REVOCATION_PUSH_ACKS.lock().unwrap();
-    let map = store.get_or_insert_with(HashMap::new);
-    map.retain(|_, record| record.inserted.elapsed() < ttl);
-    map.get(payload_hash)
+    let store = store.get_or_insert_with(|| RevocationPushAckStore {
+        by_request: HashMap::new(),
+        by_payload_hash: HashMap::new(),
+    });
+    store.retain(ttl);
+    store
+        .by_payload_hash
+        .get(payload_hash)
         .map(|record| record.receivers.clone())
         .unwrap_or_default()
+}
+
+/// Return true when any authenticated ACK for this push request id was seen.
+pub fn revocation_push_was_acked_by_request(request_id: &[u8; 16]) -> bool {
+    !ack_receivers_by_request(request_id).is_empty()
+}
+
+/// Return the set of daemon ids that acknowledged this push request id.
+pub fn revocation_push_acked_receivers_by_request(request_id: &[u8; 16]) -> HashSet<u64> {
+    ack_receivers_by_request(request_id)
+}
+
+/// Return true when every currently known peer acknowledged this push request
+/// id. When no peers are known yet, any valid ACK is sufficient.
+pub fn revocation_push_was_acked_by_all_request(
+    request_id: &[u8; 16],
+    expected_receivers: &[u64],
+) -> bool {
+    let receivers = ack_receivers_by_request(request_id);
+    if receivers.is_empty() {
+        return false;
+    }
+    expected_receivers.is_empty()
+        || expected_receivers
+            .iter()
+            .all(|receiver| receivers.contains(receiver))
 }
 
 /// Return true when any authenticated ACK for this payload was observed.
@@ -3312,8 +3582,9 @@ pub fn revocation_push_was_acked_by_all(
 /// Clear remembered revocation push ACKs (test helper).
 pub fn clear_revocation_push_acks() {
     let mut store = REVOCATION_PUSH_ACKS.lock().unwrap();
-    if let Some(map) = store.as_mut() {
-        map.clear();
+    if let Some(store) = store.as_mut() {
+        store.by_request.clear();
+        store.by_payload_hash.clear();
     }
 }
 
@@ -3452,13 +3723,22 @@ fn current_pushed_revocations() -> Vec<(u8, Vec<u8>)> {
 }
 
 fn write_revocation_push_file(path: &Path, entries: &[(u8, Vec<u8>)]) -> Result<(), String> {
+    if entries.len() > u16::MAX as usize {
+        return Err("too many revocation push file entries".into());
+    }
     let mut bytes = Vec::new();
     bytes.extend_from_slice(REVOCATION_PUSH_FILE_MAGIC);
-    bytes.extend_from_slice(&(entries.len().min(u16::MAX as usize) as u16).to_le_bytes());
-    for (kind, payload) in entries.iter().take(u16::MAX as usize) {
+    bytes.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    for (kind, packet) in entries {
+        if !matches!(*kind, REVOCATION_PUSH_CRL | REVOCATION_PUSH_OCSP) {
+            return Err("invalid revocation push file entry kind".into());
+        }
+        if packet.is_empty() || packet.len() > MAX_REVOCATION_PUSH_MESSAGE {
+            return Err("revocation push file entry packet is empty or too large".into());
+        }
         bytes.push(*kind);
-        bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(payload);
+        bytes.extend_from_slice(&(packet.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(packet);
     }
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)
@@ -3486,17 +3766,24 @@ fn write_revocation_push_file(path: &Path, entries: &[(u8, Vec<u8>)]) -> Result<
             .map_err(|error| format!("write {}: {error}", temp.display()))?;
     }
     std::fs::rename(&temp, path)
-        .map_err(|error| format!("rename push file {}: {error}", path.display()))
+        .map_err(|error| format!("rename push file {}: {error}", path.display()))?;
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
-fn maybe_record_revocation_push_file(push: &VerifiedRevocationPush) -> Result<(), String> {
+fn maybe_record_revocation_push_file(
+    push: &VerifiedRevocationPush,
+    packet: &[u8],
+) -> Result<(), String> {
     let Some(path) = env_nonempty("QAXON_REVOCATION_PUSH_FILE") else {
         return Ok(());
     };
     let path = Path::new(&path);
-    let mut entries = load_revocation_push_file(path);
+    let mut entries = load_revocation_push_file(path)?;
     entries.retain(|(kind, _)| *kind != push.kind);
-    entries.push((push.kind, push.payload.clone()));
+    entries.push((push.kind, packet.to_vec()));
     write_revocation_push_file(path, &entries)
 }
 
@@ -3507,48 +3794,103 @@ pub fn apply_revocation_push(
     expected_sender: Option<u64>,
 ) -> Result<VerifiedRevocationPush, String> {
     let push = install_revocation_push(packet, expected_sender)?;
-    maybe_record_revocation_push_file(&push)?;
+    maybe_record_revocation_push_file(&push, packet)?;
     Ok(push)
 }
 
-fn load_revocation_push_file(path: &Path) -> Vec<(u8, Vec<u8>)> {
-    let Ok(bytes) = std::fs::read(path) else {
-        return Vec::new();
+fn load_revocation_push_file(path: &Path) -> Result<Vec<(u8, Vec<u8>)>, String> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(format!(
+                "read revocation push file {}: {error}",
+                path.display()
+            ))
+        }
     };
     if bytes.len() < 10
         || bytes.len() > 8 * 1024 * 1024
         || &bytes[..8] != REVOCATION_PUSH_FILE_MAGIC
     {
-        return Vec::new();
+        return Err(format!(
+            "revocation push file {} has an invalid or unsupported format",
+            path.display()
+        ));
     }
     let count = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
+    if count > 256 {
+        return Err(format!(
+            "revocation push file {} has too many entries",
+            path.display()
+        ));
+    }
     let mut off = 10usize;
     let mut entries = Vec::new();
     for _ in 0..count {
         if off + 5 > bytes.len() {
-            return Vec::new();
+            return Err(format!(
+                "revocation push file {} is truncated",
+                path.display()
+            ));
         }
         let kind = bytes[off];
         let len = u32::from_le_bytes(bytes[off + 1..off + 5].try_into().unwrap()) as usize;
         off += 5;
-        if len == 0 || len > MAX_REVOCATION_PUSH_PAYLOAD || off + len > bytes.len() {
-            return Vec::new();
+        if !matches!(kind, REVOCATION_PUSH_CRL | REVOCATION_PUSH_OCSP)
+            || len == 0
+            || len > MAX_REVOCATION_PUSH_MESSAGE
+            || off + len > bytes.len()
+        {
+            return Err(format!(
+                "revocation push file {} has an invalid entry",
+                path.display()
+            ));
         }
-        if matches!(kind, REVOCATION_PUSH_CRL | REVOCATION_PUSH_OCSP) {
-            entries.push((kind, bytes[off..off + len].to_vec()));
+        let packet = &bytes[off..off + len];
+        let push = verify_revocation_push_stored(packet).map_err(|error| {
+            format!(
+                "revocation push file {} entry authentication failed: {error}",
+                path.display()
+            )
+        })?;
+        if push.kind != kind {
+            return Err(format!(
+                "revocation push file {} entry kind mismatch",
+                path.display()
+            ));
         }
+        entries.push((kind, push.payload));
         off += len;
     }
     if off != bytes.len() {
-        return Vec::new();
+        return Err(format!(
+            "revocation push file {} has trailing data",
+            path.display()
+        ));
     }
-    entries
+    Ok(entries)
 }
 
-fn all_pushed_revocations() -> Vec<(u8, Vec<u8>)> {
+thread_local! {
+    static LOADING_PUSH_FILE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn all_pushed_revocations() -> Result<Vec<(u8, Vec<u8>)>, String> {
     let mut entries = current_pushed_revocations();
+    if LOADING_PUSH_FILE.with(|loading| loading.get()) {
+        return Ok(entries);
+    }
     if let Some(path) = env_nonempty("QAXON_REVOCATION_PUSH_FILE") {
-        for entry in load_revocation_push_file(Path::new(&path)) {
+        struct LoadGuard;
+        impl Drop for LoadGuard {
+            fn drop(&mut self) {
+                LOADING_PUSH_FILE.with(|loading| loading.set(false));
+            }
+        }
+        LOADING_PUSH_FILE.with(|loading| loading.set(true));
+        let _guard = LoadGuard;
+        for entry in load_revocation_push_file(Path::new(&path))? {
             if !entries
                 .iter()
                 .any(|(kind, payload)| *kind == entry.0 && *payload == entry.1)
@@ -3557,7 +3899,7 @@ fn all_pushed_revocations() -> Vec<(u8, Vec<u8>)> {
             }
         }
     }
-    entries
+    Ok(entries)
 }
 
 /// Check a certificate against online CRL distribution points / AIA OCSP
@@ -3631,7 +3973,7 @@ fn verify_revocation_material(
         .collect();
     let mut crls = configured_crls.to_vec();
     let mut pushed_ocsp = Vec::new();
-    for (kind, payload) in all_pushed_revocations() {
+    for (kind, payload) in all_pushed_revocations()? {
         match kind {
             REVOCATION_PUSH_CRL => {
                 if let Ok(mut pushed) = parse_crl_bundle(&payload, "revocation push file") {

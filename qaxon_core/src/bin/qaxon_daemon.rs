@@ -2455,7 +2455,13 @@ fn main() {
         process::exit(1);
     }
     if security_mode == SecurityMode::Qkd {
-        if let Err(error) = qaxon_core::qkd::validate_control_auth_config() {
+        let simulator_only = qkd_manager
+            .as_ref()
+            .map(|manager| manager.simulator_only())
+            .unwrap_or(false);
+        if let Err(error) =
+            qaxon_core::qkd::validate_control_auth_config_for_profile(simulator_only)
+        {
             eprintln!("qaxon_daemon: QKD control authentication is not configured: {error}");
             process::exit(1);
         }
@@ -2932,13 +2938,13 @@ fn main() {
             qaxon_core::security_config::tls_file_change_generation();
         let mut last_pushed_revocation_hash: std::collections::HashMap<u8, [u8; 32]> =
             std::collections::HashMap::new();
-        let mut pending_pushes: std::collections::HashMap<[u8; 32], PendingRevocationPush> =
+        let mut pending_pushes: std::collections::HashMap<[u8; 16], PendingRevocationPush> =
             std::collections::HashMap::new();
         let push_retry_interval = revocation_push_retry_interval();
         let push_max_attempts = revocation_push_max_attempts();
         let push_retry_path = push_retry_queue_path();
         let persist_pending =
-            |pending: &std::collections::HashMap<[u8; 32], PendingRevocationPush>| {
+            |pending: &std::collections::HashMap<[u8; 16], PendingRevocationPush>| {
                 if let Some(path) = push_retry_path.as_deref() {
                     let entries: Vec<(u8, Vec<u8>)> = pending
                         .values()
@@ -2954,15 +2960,18 @@ fn main() {
             };
         if let Some(path) = push_retry_path.as_deref() {
             for (kind, payload) in load_push_retry_queue(path) {
-                let hash = qaxon_core::security_config::sha256_fingerprint(&payload);
                 match qaxon_core::security_config::encode_revocation_push(daemon_id, kind, &payload)
                     .and_then(|packet| {
-                        qaxon_core::security_config::split_revocation_push_packets(&packet)
+                        let request_id =
+                            qaxon_core::security_config::revocation_push_request_id(&packet)?;
+                        let chunks =
+                            qaxon_core::security_config::split_revocation_push_packets(&packet)?;
+                        Ok((request_id, chunks))
                     }) {
-                    Ok(chunks) => {
+                    Ok((request_id, chunks)) => {
                         let now = Instant::now();
                         pending_pushes.insert(
-                            hash,
+                            request_id,
                             PendingRevocationPush {
                                 chunks,
                                 payload,
@@ -3015,12 +3024,16 @@ fn main() {
                         daemon_id, kind, &bytes,
                     )
                     .and_then(|packet| {
-                        qaxon_core::security_config::split_revocation_push_packets(&packet)
+                        let request_id =
+                            qaxon_core::security_config::revocation_push_request_id(&packet)?;
+                        let chunks =
+                            qaxon_core::security_config::split_revocation_push_packets(&packet)?;
+                        Ok((request_id, chunks))
                     }) {
-                        Ok(chunks) => {
+                        Ok((request_id, chunks)) => {
                             let now = Instant::now();
                             pending_pushes.insert(
-                                hash,
+                                request_id,
                                 PendingRevocationPush {
                                     chunks,
                                     payload: bytes,
@@ -3058,12 +3071,12 @@ fn main() {
                     .copied()
                     .collect();
                 let mut finished = Vec::new();
-                for (hash, pending) in pending_pushes.iter_mut() {
-                    if qaxon_core::security_config::revocation_push_was_acked_by_all(
-                        hash,
+                for (request_id, pending) in pending_pushes.iter_mut() {
+                    if qaxon_core::security_config::revocation_push_was_acked_by_all_request(
+                        request_id,
                         &expected_receivers,
                     ) {
-                        finished.push(*hash);
+                        finished.push(*request_id);
                         continue;
                     }
                     if now >= pending.expires || pending.attempts >= push_max_attempts {
@@ -3074,12 +3087,14 @@ fn main() {
                                 pending.kind,
                                 pending.path,
                                 pending.attempts,
-                                qaxon_core::security_config::revocation_push_acked_receivers(hash)
-                                    .len(),
+                                qaxon_core::security_config::revocation_push_acked_receivers_by_request(
+                                    request_id
+                                )
+                                .len(),
                                 expected_receivers.len()
                             ),
                         );
-                        finished.push(*hash);
+                        finished.push(*request_id);
                         continue;
                     }
                     if now >= pending.next_send {
@@ -3119,8 +3134,8 @@ fn main() {
                     }
                 }
                 let mut removed = false;
-                for hash in finished {
-                    if pending_pushes.remove(&hash).is_some() {
+                for request_id in finished {
+                    if pending_pushes.remove(&request_id).is_some() {
                         removed = true;
                     }
                 }
@@ -3269,8 +3284,8 @@ fn main() {
                             qaxon_core::security_config::audit_event(
                                 "revocation_push_acked",
                                 &format!(
-                                    "receiver={} kind={} timestamp={}",
-                                    ack.receiver_daemon_id, ack.kind, ack.timestamp
+                                    "receiver={} request={:02x?} kind={} timestamp={}",
+                                    ack.receiver_daemon_id, ack.request_id, ack.kind, ack.timestamp
                                 ),
                             );
                         }
@@ -3345,11 +3360,12 @@ fn main() {
                             );
                             let payload_hash =
                                 qaxon_core::security_config::sha256_fingerprint(&push.payload);
-                            match qaxon_core::security_config::encode_revocation_push_ack(
+                            match qaxon_core::security_config::encode_revocation_push_ack_with_request_id(
                                 daemon_id_sync,
                                 push.kind,
                                 push.timestamp,
                                 payload_hash,
+                                push.request_id,
                             ) {
                                 Ok(ack) => {
                                     let target = SocketAddr::new(
