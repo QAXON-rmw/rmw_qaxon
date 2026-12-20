@@ -453,7 +453,30 @@ fn verify_control_signature(
     message: &[u8],
     signature: &[u8],
 ) -> Result<(), String> {
+    if public.id() == openssl::pkey::Id::RSA {
+        let mut last_error = "invalid RSA-PSS control signature".to_string();
+        for scheme in [
+            SignatureScheme::RSA_PSS_SHA256,
+            SignatureScheme::RSA_PSS_SHA384,
+            SignatureScheme::RSA_PSS_SHA512,
+        ] {
+            match verify_control_signature_with_scheme(public, scheme, message, signature) {
+                Ok(()) => return Ok(()),
+                Err(error) => last_error = error,
+            }
+        }
+        return Err(last_error);
+    }
     let scheme = scheme_for_pkey(public)?;
+    verify_control_signature_with_scheme(public, scheme, message, signature)
+}
+
+pub(crate) fn verify_control_signature_with_scheme_for_key(
+    public: &PKey<Public>,
+    scheme: SignatureScheme,
+    message: &[u8],
+    signature: &[u8],
+) -> Result<(), String> {
     verify_control_signature_with_scheme(public, scheme, message, signature)
 }
 

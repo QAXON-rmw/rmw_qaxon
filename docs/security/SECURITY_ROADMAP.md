@@ -69,12 +69,17 @@ shared-memory protection. The exact claims and residual limits are documented in
   cached by configuration/file fingerprint so maintenance loops do not re-run
   external signer self-tests. Native PKCS#11 signing is available through
   `QAXON_TLS_KEY_PROVIDER=pkcs11`/`hsm` + `QAXON_PKCS11_MODULE` (PIN/session
-  lifecycle with reopen/re-login, mechanism probing, token identity pinning,
-  optional token key attestation, EC/RSA-PSS/Ed25519); native TPM2
+  lifecycle with reopen/re-login, mechanism probing, combined ECDSA
+  hash-and-sign fallback, RSA-PSS SHA-256/384/512 raw/combined, key attribute
+  policy checks, token identity pinning, and nonce-bound replay-resistant key
+  attestation with a custom serial/manufacturer/key binding extension,
+  validated against SoftHSM 2.6.1); native TPM2
   (`QAXON_TLS_KEY_PROVIDER=tpm` + `QAXON_TPM2_DEVICE`) implements direct TPM2
-  command transport, signer self-test, quote/PCR verification and
-  key-certification attestation against pinned AK chains; other HSM/TPM
-  wrappers use `QAXON_EXTERNAL_SIGNER_CMD` with startup certificate-key
+  command transport, restricted AK/EK provisioning, EK certificate pinning,
+  credential activation, persistent handles, signer self-test, quote/PCR
+  verification and key-certification attestation against pinned AK chains with
+  fresh random nonces, validated against swtpm 0.7.3/libtpms 0.9.3; other
+  HSM/TPM wrappers use `QAXON_EXTERNAL_SIGNER_CMD` with startup certificate-key
   self-tests. Private-PKI enrollment/renewal uses `QAXON_PKI_ENROLL_URL` with
   direct CSR POST, RFC 7030 EST (`/cacerts`, `/csrattrs`, multipart, 202
   polling), ACME v2 http-01, or SCEP (RFC 8894 encrypted PKCS#7/CertRep), DNS/IP
@@ -147,7 +152,8 @@ shared-memory protection. The exact claims and residual limits are documented in
   DDS metadata, and mixed versions fail closed.
 - **Validation.** Rust unit/integration tests (`security_env`, `security_tls`,
   `security_ct`, `security_pq_x509`, `security_pki`, `security_dds`,
-  `security_audit`, plus PKCS#11/TPM2 unit tests), the live
+  `security_audit`, plus PKCS#11/TPM2 mock, SoftHSM 2.6.1, and swtpm 0.7.3
+  optional validation tests), the live
   `security_test.sh` SROS2 keystore validation, and expanded stress
   scenarios cover delta CRLs, online revocation, hosted OCSP responder, push
   revocation, PKI enrollment/renewal, external HSM signer, composite ML-DSA
@@ -165,8 +171,8 @@ shared-memory protection. The exact claims and residual limits are documented in
   certificate/enclave for those processes when a host runs nodes in multiple
   enclaves.
 - **Physical hardware, production services, and OS isolation remain external.**
-  Native PKCS#11/TPM2 providers (mock-module/software-TPM tested), external
-  signer bridge, startup self-tests, OCSP responder hosting, PKI
+  Native PKCS#11/TPM2 providers (mock-module, SoftHSM 2.6.1, and swtpm 0.7.3
+  tested), external signer bridge, startup self-tests, OCSP responder hosting, PKI
   EST/ACME/SCEP clients, CT enforcement, and SAE profile provisioning are
   implemented, but physical HSM/TPM/QKD hardware/drivers, production CA/KME/SAE
   services and secrets, and separate service UIDs/user namespaces for

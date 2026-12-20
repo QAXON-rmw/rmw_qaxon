@@ -68,7 +68,10 @@ Explicit configuration:
 | `QAXON_TLS_KEY_PROVIDER` | `file` (default) or `external`/`command`/`hsm`/`tpm`/`pkcs11`/`mldsa`. `pkcs11`/`hsm` load `QAXON_PKCS11_MODULE` natively (session/login/key-label-or-ID, PIN file `0600`, EC/RSA-PSS/Ed25519, startup key-match self-test); `mldsa` loads an ML-DSA-44/65/87 PKCS#8 key from `QAXON_TLS_PQ_KEY_FILE` (plain or encrypted); other non-file providers delegate to `QAXON_EXTERNAL_SIGNER_CMD`. `QAXON_TLS_KEY_FILE` must not be supplied. |
 | `QAXON_EXTERNAL_SIGNER_CMD` | Executable invoked as `<cmd> sign <scheme>`, reading the unhashed message on stdin and writing the raw signature to stdout. Used with TPM/HSM bridge wrappers; startup self-tests RSA-PSS/Ed25519/ECDSA signatures against the certificate public key. |
 | `QAXON_EXTERNAL_SIGNER_TIMEOUT_MS` | External signer process timeout (default `3000`, clamped `100..60000`). |
-| `QAXON_PKCS11_MODULE` / `TOKEN_LABEL` / `SLOT_ID` / `KEY_LABEL` / `KEY_ID` / `PIN_FILE` | Native PKCS#11 token/session/key selection and optional PIN (file form strict `0600`); loaded modules/key parsing are cached and invalidated on configuration/file changes. |
+| `QAXON_PKCS11_MODULE` / `TOKEN_LABEL` / `SLOT_ID` / `KEY_LABEL` / `KEY_ID` / `PIN_FILE` | Native PKCS#11 token/session/key selection and optional PIN (file form strict `0600`); read-only sessions, `CKA_TOKEN`/`CKA_PRIVATE`/`CKA_SENSITIVE`/`CKA_SIGN` key-policy checks, combined ECDSA hash-and-sign fallback, and raw/combined RSA-PSS SHA-256/384/512 (`QAXON_PKCS11_RSA_PSS_HASH=sha256|sha384|sha512`, default `sha256`). Loaded modules/key parsing are cached and invalidated on configuration/file changes. |
+| `QAXON_PKCS11_ATTESTATION_NONCE_FILE` / `QAXON_PKCS11_ATTESTATION_NONCE` | Required challenge nonce for PKCS#11 key-attestation freshness; must match the QAXON attestation binding extension. `QAXON_PKCS11_ATTESTATION_MAX_AGE_SECS` bounds `issuedAt` (default `86400`), and `QAXON_PKCS11_ATTESTATION_REPLAY_FILE` optionally persists consumed attestation fingerprints across restarts. |
+| `QAXON_TPM2_DEVICE` / `QAXON_TPM2_*_PERSISTENT_HANDLE` | TPM2 character device (default `/dev/tpmrm0`) or local software-TPM socket (`tcp://host:port` / `unix:///path`). Optional persistent handles `QAXON_TPM2_PERSISTENT_HANDLE`, `QAXON_TPM2_AK_PERSISTENT_HANDLE`, and `QAXON_TPM2_EK_PERSISTENT_HANDLE` use `TPM2_EvictControl` (`0x81000000-0x81ffffff`). |
+| `QAXON_TPM2_AK_CERT_FILE` / `QAXON_TPM2_TRUST_FILE` / `QAXON_TPM2_EK_CERT_FILE` / `QAXON_TPM2_EK_TRUST_FILE` | Pinned AK and EK certificate chains/trust roots. `QAXON_TPM2_REQUIRE_ATTESTATION=1` and `QAXON_TPM2_REQUIRE_EK_CERT=1` require both files of the corresponding pair; EK provisioning validates the certificate public key, runs `TPM2_ActivateCredential`, and uses fresh random nonces. |
 | `QAXON_TLS_REAUTH_INTERVAL_SECS` | Periodic forced TLS reauthentication interval for long-lived connections when TLS is configured (default `300`; `0`/`off`/`false` disables). |
 | `QAXON_TLS_HELLO_LEGACY_COMPAT` | `1` emits legacy kind-1 signed HELLOs without an OCSP trailer for mixed-version fleets; incompatible with peers requiring OCSP in HELLOs. |
 | `QAXON_PQ_SIGNING_KEY_FILE` | Optional ML-DSA-65 PKCS#8 private key used to add a composite ML-DSA trailer to signed discovery HELLOs and revocation pushes (mode `0600`). |
@@ -172,7 +175,11 @@ Behavior:
   HELLO/control signatures, and revocation pushes. Missing/slow/mismatched
   signers fail closed. Credential loading is cached keyed by environment/file
   fingerprint so maintenance loops and discovery verification do not re-run
-  signer self-tests on every tick.
+  signer self-tests on every tick. Native PKCS#11 uses read-only sessions,
+  enforces token/private/sensitive/sign key attributes, supports combined
+  ECDSA hash-and-sign fallback and RSA-PSS SHA-256/384/512, and was validated
+  against SoftHSM 2.6.1. Native TPM2 provisioning and software-TPM validation
+  are described below.
 - Optional ML-DSA-65 composite signatures protect discovery HELLOs and
   revocation pushes: both the classical certificate signature and an ML-DSA-65
   signature over the composite message must verify, with the ML-DSA public key
@@ -232,14 +239,23 @@ Behavior:
   `merkle_*`/`verify_merkle_*`).
 - Native TPM2 (`QAXON_TLS_KEY_PROVIDER=tpm` + `QAXON_TPM2_DEVICE`) speaks TPM2
   commands directly (`TPM2_CreatePrimary`, `Sign`, `Quote`, `PCR_Read`,
-  `ReadPublic`, `Certify`, `FlushContext`) and provides TPM quote/PCR
-  verification plus key-provenance certification verified against pinned AK
-  certificate chains (`QAXON_TPM2_AK_CERT_FILE`/`QAXON_TPM2_TRUST_FILE`,
-  `QAXON_TPM2_REQUIRE_ATTESTATION=1`). Native PKCS#11 enforces optional token
-  identity pinning (`CK_TOKEN_INFO` label/manufacturer/model/serial) and
-  optional key-provenance attestation certificate chains
+  `ReadPublic`, `Certify`, `EvictControl`, `ActivateCredential`,
+  `FlushContext`, with `TPM_RC_RETRY`/`YIELDED` retry handling). Provisioning
+  uses dedicated signing, restricted attestation-key (AK), and restricted
+  decrypt endorsement-key (EK, AES-128-CFB) templates; optional persistent
+  handles use `EvictControl`; AK and EK chains are validated against pinned
+  roots and the EK public key is matched to the created EK, followed by
+  host-side `MakeCredential` and `ActivateCredential` proof. Attestation uses
+  fresh 32-byte random nonces and non-empty nonce enforcement for quote/certify
+  verification. A `tcp://` or `unix://` stream transport supports `swtpm`.
+  Native PKCS#11 enforces optional token identity pinning (`CK_TOKEN_INFO`
+  label/manufacturer/model/serial) and key attestation chains
   (`QAXON_PKCS11_KEY_ATTESTATION_FILE`/`QAXON_PKCS11_ATTESTATION_CA_FILE`,
-  `QAXON_PKCS11_REQUIRE_ATTESTATION=1`).
+  `QAXON_PKCS11_REQUIRE_ATTESTATION=1`) with a required QAXON binding extension
+  (`1.3.6.1.4.1.55555.1.1`) that covers token serial/manufacturer/model, TLS
+  key SPKI SHA-256, challenge nonce, and `issuedAt`; stale/future timestamps
+  and replayed certificate fingerprints are rejected (process cache plus
+  optional persistent replay file).
 - Private key files are opened with `O_NOFOLLOW`, must be owned by the current
   Unix user (or be read by root), and world-writable files are rejected.
   Explicit `QAXON_TLS_KEY_FILE`, passphrase files, and ACME account keys are
@@ -570,8 +586,9 @@ Connection setup rejects:
   mutually hostile same-UID processes require separate Unix accounts or OS
   sandboxes. Structural ring headers and ring/topic names remain plaintext.
 - **Physical hardware/OS and production services remain external.** QAXON
-  implements native PKCS#11/TPM2 providers (tested with compiled mock
-  modules/software TPM), external signer bridge support, startup self-tests,
+  implements native PKCS#11/TPM2 providers (tested with compiled mock modules,
+  SoftHSM 2.6.1, and swtpm 0.7.3/libtpms 0.9.3), external signer bridge support,
+  startup self-tests,
   quote/PCR and key-provenance verification, PKI EST/ACME/SCEP clients, and CT
   enforcement. Physical HSM/TPM2 devices and drivers, production CA/KME/SAE
   services and secrets, and same-UID kernel isolation (use distinct service
@@ -657,7 +674,10 @@ Connection setup rejects:
   revoked-config startup rejection, Go 1.27 interoperability vectors, and
   keystore p7s, ACME/EST/SCEP enrollment, per-topic crypto/per-sample
   tags/dynamic partitions, remote audit durability/hardening, QKD persistent
-  replay/peer keys, and process/UID-isolation startup rejection.
+  replay/peer keys, and process/UID-isolation startup rejection. Optional
+  env-gated TPM2/PKCS#11 tests exercise `load_tpm2_tls_signer` against
+  `swtpm` (`QAXON_TEST_SWTPM_BIN`) and native signing/attestation against
+  `SoftHSM` (`QAXON_TEST_SOFTHSM2_MODULE`/`QAXON_TEST_SOFTHSM2_UTIL`).
 - `security_tls` integration tests perform real QUIC and TCP/TLS handshakes for
   valid mTLS, wrong CA, wrong server name, expired certificates, missing client
   certificates, pinned-only success, pin mismatch, expired pins, CRL
