@@ -27,7 +27,7 @@ use openssl::x509::extension::{
 };
 use openssl::x509::store::X509StoreBuilder;
 use openssl::x509::{
-    X509Builder, X509CrlBuilder, X509NameBuilder, X509Req, X509RevokedBuilder, X509,
+    X509Builder, X509CrlBuilder, X509Extension, X509NameBuilder, X509Req, X509RevokedBuilder, X509,
 };
 
 static NEXT_SERIAL: AtomicU32 = AtomicU32::new(0x9000);
@@ -79,6 +79,11 @@ const PKI_ENV: &[&str] = &[
     "QAXON_PKI_SCEP_OUT_FILE",
     "QAXON_CT_REQUIRE",
     "QAXON_CT_LOG_TRUST_FILE",
+    "QAXON_CT_MIN_SCTS",
+    "QAXON_CT_MIN_OPERATORS",
+    "QAXON_CT_MAX_TIMESTAMP_SKEW_SECS",
+    "QAXON_CT_MAX_BACKDATE_SECS",
+    "QAXON_CT_REQUIRE_CLIENT",
     "ROS_SECURITY_KEYSTORE",
     "QAXON_TLS_ENCLAVE",
 ];
@@ -194,26 +199,29 @@ fn make_rsa_ca() -> (PKey<Private>, X509) {
     (pkey, builder.build())
 }
 
-fn issue_leaf(
+#[allow(clippy::too_many_arguments)]
+fn build_issued_leaf(
     ca_key: &PKey<Private>,
     ca_cert: &X509,
     csr: &X509Req,
     dns: &[&str],
     ips: &[&str],
-    days: i64,
+    serial: &openssl::asn1::Asn1Integer,
+    not_before: i64,
+    not_after: i64,
+    sct_extension_contents: Option<&[u8]>,
 ) -> X509 {
-    let now = now_epoch();
     let mut builder = X509Builder::new().unwrap();
     builder.set_version(2).unwrap();
-    builder.set_serial_number(&next_serial()).unwrap();
+    builder.set_serial_number(serial).unwrap();
     builder.set_subject_name(csr.subject_name()).unwrap();
     builder.set_issuer_name(ca_cert.subject_name()).unwrap();
     builder.set_pubkey(&csr.public_key().unwrap()).unwrap();
     builder
-        .set_not_before(&Asn1Time::from_unix(now - 3600).unwrap())
+        .set_not_before(&Asn1Time::from_unix(not_before).unwrap())
         .unwrap();
     builder
-        .set_not_after(&Asn1Time::from_unix(now + days * 86400).unwrap())
+        .set_not_after(&Asn1Time::from_unix(not_after).unwrap())
         .unwrap();
     builder
         .append_extension(BasicConstraints::new().build().unwrap())
@@ -248,8 +256,145 @@ fn issue_leaf(
         .build(&builder.x509v3_context(Some(ca_cert), None))
         .unwrap();
     builder.append_extension(san).unwrap();
+    if let Some(contents) = sct_extension_contents {
+        let oid = Asn1Object::from_str("1.3.6.1.4.1.11129.2.4.2").unwrap();
+        let octets = Asn1OctetString::new_from_bytes(contents).unwrap();
+        let ext = X509Extension::new_from_der(&oid, false, &octets).unwrap();
+        builder.append_extension(ext).unwrap();
+    }
     builder.sign(ca_key, MessageDigest::sha256()).unwrap();
     builder.build()
+}
+
+fn issue_leaf(
+    ca_key: &PKey<Private>,
+    ca_cert: &X509,
+    csr: &X509Req,
+    dns: &[&str],
+    ips: &[&str],
+    days: i64,
+) -> X509 {
+    let now = now_epoch();
+    let serial = next_serial();
+    build_issued_leaf(
+        ca_key,
+        ca_cert,
+        csr,
+        dns,
+        ips,
+        &serial,
+        now - 3600,
+        now + days * 86400,
+        None,
+    )
+}
+
+fn cert_tbs_without_ct_sct(cert_der: &[u8]) -> Vec<u8> {
+    let mut pos = 0;
+    let (_, outer, _) = test_read_tlv(cert_der, &mut pos);
+    let mut cpos = 0;
+    let (_, tbs, _) = test_read_tlv(outer, &mut cpos);
+    let mut field_pos = 0;
+    let mut rebuilt = Vec::new();
+    let total = tbs.len();
+    while field_pos < total {
+        let (tag, content, raw) = test_read_tlv(tbs, &mut field_pos);
+        if tag != 0xa3 {
+            rebuilt.extend_from_slice(raw);
+            continue;
+        }
+        let mut wpos = 0;
+        let (_, extensions, _) = test_read_tlv(content, &mut wpos);
+        let mut epos = 0;
+        let mut kept = Vec::new();
+        while epos < extensions.len() {
+            let (_, ext_content, raw_ext) = test_read_tlv(extensions, &mut epos);
+            let mut xpos = 0;
+            let (_, oid, _) = test_read_tlv(ext_content, &mut xpos);
+            let ct_oid_der = oid_der("1.3.6.1.4.1.11129.2.4.2");
+            if oid == &ct_oid_der[2..] {
+                continue;
+            }
+            kept.extend_from_slice(raw_ext);
+        }
+        if !kept.is_empty() {
+            let ext_seq = der_tlv(0x30, &kept);
+            rebuilt.extend_from_slice(&der_tlv(0xa3, &ext_seq));
+        }
+    }
+    der_tlv(0x30, &rebuilt)
+}
+
+fn issue_leaf_with_sct(
+    ca_key: &PKey<Private>,
+    ca_cert: &X509,
+    csr: &X509Req,
+    dns: &[&str],
+    ips: &[&str],
+    days: i64,
+    log_key: &PKey<Private>,
+) -> (X509, Vec<u8>) {
+    let now = now_epoch();
+    let serial = next_serial();
+    let precert = build_issued_leaf(
+        ca_key,
+        ca_cert,
+        csr,
+        dns,
+        ips,
+        &serial,
+        now - 3600,
+        now + days * 86400,
+        None,
+    );
+    let tbs = cert_tbs_without_ct_sct(&precert.to_der().unwrap());
+    let issuer_spki = ca_cert.public_key().unwrap().public_key_to_der().unwrap();
+    let issuer_key_hash = hash(MessageDigest::sha256(), &issuer_spki).unwrap();
+    let log_spki = log_key.public_key_to_der().unwrap();
+    let log_id = hash(MessageDigest::sha256(), &log_spki).unwrap();
+    let timestamp_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let mut signed = Vec::new();
+    signed.push(0u8);
+    signed.push(0u8);
+    signed.extend_from_slice(&timestamp_ms.to_be_bytes());
+    signed.extend_from_slice(&1u16.to_be_bytes());
+    signed.extend_from_slice(issuer_key_hash.as_ref());
+    signed.extend_from_slice(&tbs);
+    signed.extend_from_slice(&0u16.to_be_bytes());
+    let mut signer = Signer::new(MessageDigest::sha256(), log_key).unwrap();
+    signer.update(&signed).unwrap();
+    let signature = signer.sign_to_vec().unwrap();
+    let mut sct = Vec::new();
+    sct.push(0u8);
+    sct.extend_from_slice(log_id.as_ref());
+    sct.extend_from_slice(&timestamp_ms.to_be_bytes());
+    sct.extend_from_slice(&0u16.to_be_bytes());
+    sct.push(4u8);
+    sct.push(3u8);
+    sct.extend_from_slice(&(signature.len() as u16).to_be_bytes());
+    sct.extend_from_slice(&signature);
+    let mut entries = Vec::new();
+    entries.extend_from_slice(&(sct.len() as u16).to_be_bytes());
+    entries.extend_from_slice(&sct);
+    let mut tls_list = Vec::new();
+    tls_list.extend_from_slice(&(entries.len() as u16).to_be_bytes());
+    tls_list.extend_from_slice(&entries);
+    let ext_contents = der_tlv(0x04, &tls_list);
+    let leaf = build_issued_leaf(
+        ca_key,
+        ca_cert,
+        csr,
+        dns,
+        ips,
+        &serial,
+        now - 3600,
+        now + days * 86400,
+        Some(&ext_contents),
+    );
+    (leaf, log_spki)
 }
 
 #[derive(Clone, Debug)]
@@ -2062,5 +2207,89 @@ fn scep_pkcsreq_enrollment_issues_certificate() {
         .unwrap()
         .iter()
         .any(|entry| entry.contains("POST /scep")));
+    clear_pki_env();
+}
+
+#[test]
+fn csr_enrollment_enforces_certificate_transparency() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clear_pki_env();
+    let dir = temp_dir("csr_ct");
+    let (ca_key, ca_cert) = make_ca(true);
+    let log_key = {
+        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+        PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap()
+    };
+    let log_spki = log_key.public_key_to_der().unwrap();
+    let log_id: String = hash(MessageDigest::sha256(), &log_spki)
+        .unwrap()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let trust_path = dir.0.join("ct_logs.txt");
+    let trust_text = format!(
+        "{log_id} {} test-operator\n",
+        base64::engine::general_purpose::STANDARD.encode(&log_spki)
+    );
+    std::fs::write(&trust_path, trust_text).unwrap();
+    let ca_path = dir.0.join("ca.pem");
+    std::fs::write(&ca_path, ca_cert.to_pem().unwrap()).unwrap();
+    let ca_key_pem = ca_key.private_key_to_pem_pkcs8().unwrap();
+    let ca_cert_pem = ca_cert.to_pem().unwrap();
+    let log_key_pem = log_key.private_key_to_pem_pkcs8().unwrap();
+    let include_sct = Arc::new(AtomicBool::new(true));
+    let include_sct_server = include_sct.clone();
+    let server = MockServer::start(move |request, _base| {
+        if request.method != "POST" {
+            return HttpResponse::new(404, "Not Found");
+        }
+        let csr = X509Req::from_pem(&request.body).unwrap();
+        let ca_cert = X509::from_pem(&ca_cert_pem).unwrap();
+        let ca_key = PKey::private_key_from_pem(&ca_key_pem).unwrap();
+        let log_key = PKey::private_key_from_pem(&log_key_pem).unwrap();
+        let leaf = if include_sct_server.load(Ordering::SeqCst) {
+            issue_leaf_with_sct(
+                &ca_key,
+                &ca_cert,
+                &csr,
+                &["qaxon"],
+                &["127.0.0.1"],
+                30,
+                &log_key,
+            )
+            .0
+        } else {
+            issue_leaf(&ca_key, &ca_cert, &csr, &["qaxon"], &["127.0.0.1"], 30)
+        };
+        HttpResponse::new(200, "OK")
+            .header("Content-Type", "application/x-pem-file")
+            .body(leaf.to_pem().unwrap())
+    });
+    let cert_path = dir.0.join("host.crt");
+    let key_path = dir.0.join("host.key");
+    std::env::set_var("QAXON_PKI_ENROLL_URL", format!("{}/enroll", server.base));
+    std::env::set_var("QAXON_PKI_ALLOW_INSECURE_HTTP", "1");
+    std::env::set_var("QAXON_PKI_PROTOCOL", "csr");
+    std::env::set_var("QAXON_PKI_CA_FILE", &ca_path);
+    std::env::set_var("QAXON_PKI_CERT_FILE", &cert_path);
+    std::env::set_var("QAXON_PKI_KEY_FILE", &key_path);
+    std::env::set_var("QAXON_PKI_SUBJECT_CN", "qaxon");
+    std::env::set_var("QAXON_PKI_SAN_DNS", "qaxon");
+    std::env::set_var("QAXON_PKI_SAN_IPS", "127.0.0.1");
+    std::env::set_var("QAXON_PKI_MAX_RETRIES", "0");
+    std::env::set_var("QAXON_CT_REQUIRE", "1");
+    std::env::set_var("QAXON_CT_LOG_TRUST_FILE", &trust_path);
+
+    assert!(qaxon_core::pki::maybe_enroll_or_renew_from_env().unwrap());
+    assert!(cert_path.is_file() && key_path.is_file());
+    std::fs::remove_file(&cert_path).unwrap();
+    std::fs::remove_file(&key_path).unwrap();
+    include_sct.store(false, Ordering::SeqCst);
+    let error = qaxon_core::pki::maybe_enroll_or_renew_from_env().unwrap_err();
+    assert!(
+        error.contains("SCT") || error.contains("CT"),
+        "unexpected CT enrollment error: {error}"
+    );
+    assert!(!cert_path.exists() && !key_path.exists());
     clear_pki_env();
 }

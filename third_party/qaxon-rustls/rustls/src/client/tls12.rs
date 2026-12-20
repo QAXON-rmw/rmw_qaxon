@@ -205,6 +205,11 @@ mod server_hello {
             }
 
             cx.common.handshake_kind = Some(HandshakeKind::Full);
+            let sct_list = server_hello
+                .sct
+                .as_ref()
+                .map(|payload| payload.bytes().to_vec())
+                .unwrap_or_default();
             Ok(Box::new(ExpectCertificate {
                 config,
                 resuming_session: None,
@@ -216,6 +221,7 @@ mod server_hello {
                 suite,
                 may_send_cert_status,
                 must_issue_new_ticket,
+                sct_list,
             }))
         }
     }
@@ -232,6 +238,7 @@ struct ExpectCertificate {
     pub(super) suite: &'static Tls12CipherSuite,
     may_send_cert_status: bool,
     must_issue_new_ticket: bool,
+    sct_list: Vec<u8>,
 }
 
 impl State<ClientConnectionData> for ExpectCertificate {
@@ -262,9 +269,11 @@ impl State<ClientConnectionData> for ExpectCertificate {
                 suite: self.suite,
                 server_cert_chain,
                 must_issue_new_ticket: self.must_issue_new_ticket,
+                sct_list: self.sct_list,
             }))
         } else {
-            let server_cert = ServerCertDetails::new(server_cert_chain, vec![]);
+            let server_cert =
+                ServerCertDetails::with_sct(server_cert_chain, vec![], self.sct_list);
 
             Ok(Box::new(ExpectServerKx {
                 config: self.config,
@@ -297,6 +306,7 @@ struct ExpectCertificateStatusOrServerKx<'m> {
     suite: &'static Tls12CipherSuite,
     server_cert_chain: CertificateChain<'m>,
     must_issue_new_ticket: bool,
+    sct_list: Vec<u8>,
 }
 
 impl State<ClientConnectionData> for ExpectCertificateStatusOrServerKx<'_> {
@@ -321,7 +331,11 @@ impl State<ClientConnectionData> for ExpectCertificateStatusOrServerKx<'_> {
                 using_ems: self.using_ems,
                 transcript: self.transcript,
                 suite: self.suite,
-                server_cert: ServerCertDetails::new(self.server_cert_chain, vec![]),
+                server_cert: ServerCertDetails::with_sct(
+                    self.server_cert_chain,
+                    vec![],
+                    self.sct_list,
+                ),
                 must_issue_new_ticket: self.must_issue_new_ticket,
             })
             .handle(cx, m),
@@ -339,6 +353,7 @@ impl State<ClientConnectionData> for ExpectCertificateStatusOrServerKx<'_> {
                 suite: self.suite,
                 server_cert_chain: self.server_cert_chain,
                 must_issue_new_ticket: self.must_issue_new_ticket,
+                sct_list: self.sct_list,
             })
             .handle(cx, m),
             payload => Err(inappropriate_handshake_message(
@@ -364,6 +379,7 @@ impl State<ClientConnectionData> for ExpectCertificateStatusOrServerKx<'_> {
             suite: self.suite,
             server_cert_chain: self.server_cert_chain.into_owned(),
             must_issue_new_ticket: self.must_issue_new_ticket,
+            sct_list: self.sct_list,
         })
     }
 }
@@ -379,6 +395,7 @@ struct ExpectCertificateStatus<'a> {
     suite: &'static Tls12CipherSuite,
     server_cert_chain: CertificateChain<'a>,
     must_issue_new_ticket: bool,
+    sct_list: Vec<u8>,
 }
 
 impl State<ClientConnectionData> for ExpectCertificateStatus<'_> {
@@ -403,7 +420,11 @@ impl State<ClientConnectionData> for ExpectCertificateStatus<'_> {
             &server_cert_ocsp_response
         );
 
-        let server_cert = ServerCertDetails::new(self.server_cert_chain, server_cert_ocsp_response);
+        let server_cert = ServerCertDetails::with_sct(
+            self.server_cert_chain,
+            server_cert_ocsp_response,
+            self.sct_list,
+        );
 
         Ok(Box::new(ExpectServerKx {
             config: self.config,
@@ -431,6 +452,7 @@ impl State<ClientConnectionData> for ExpectCertificateStatus<'_> {
             suite: self.suite,
             server_cert_chain: self.server_cert_chain.into_owned(),
             must_issue_new_ticket: self.must_issue_new_ticket,
+            sct_list: self.sct_list,
         })
     }
 }
@@ -873,11 +895,12 @@ impl State<ClientConnectionData> for ExpectServerDone<'_> {
         let cert_verified = st
             .config
             .verifier
-            .verify_server_cert(
+            .verify_server_cert_with_sct(
                 end_entity,
                 intermediates,
                 &st.server_name,
                 &st.server_cert.ocsp_response,
+                &st.server_cert.sct_list,
                 now,
             )
             .map_err(|err| {

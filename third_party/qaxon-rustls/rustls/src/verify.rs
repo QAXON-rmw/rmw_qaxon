@@ -89,6 +89,25 @@ pub trait ServerCertVerifier: Debug + Send + Sync {
         now: UnixTime,
     ) -> Result<ServerCertVerified, Error>;
 
+    /// Verify the server certificate with any Certificate Transparency SCT
+    /// list received in the RFC 6962 TLS extension (`type 18`).
+    ///
+    /// Implementations that do not evaluate TLS-extension SCTs can keep using
+    /// [`ServerCertVerifier::verify_server_cert`]; the default implementation
+    /// ignores `sct_list`.
+    fn verify_server_cert_with_sct(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        sct_list: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        let _ = sct_list;
+        self.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+    }
+
     /// Verify a signature allegedly by the given server certificate.
     ///
     /// `message` is not hashed, and needs hashing during the verification.

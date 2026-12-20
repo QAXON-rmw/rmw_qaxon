@@ -438,6 +438,12 @@ pub struct ServerConfig {
     /// a cache that does no caching.
     pub cert_compression_cache: Arc<compress::CompressionCache>,
 
+    /// Optional RFC 6962 SignedCertificateTimestampList to send in the
+    /// `signed_certificate_timestamp` TLS extension when requested by a client.
+    /// For TLS 1.3 the list is carried in the end-entity CertificateEntry
+    /// extension; for TLS 1.2 it is carried in ServerHello.
+    pub sct_list: Option<Vec<u8>>,
+
     /// How to decompress the clients's certificate chain.
     ///
     /// If this is non-empty, the [RFC8779] certificate compression

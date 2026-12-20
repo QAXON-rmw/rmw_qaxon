@@ -3571,16 +3571,25 @@ fn ensure_certificate_current(der: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn verify_certificate_ct_chain(
+fn verify_certificate_ct_chain_with_transport(
     leaf_der: &[u8],
     intermediates: &[CertificateDer<'_>],
     roots_der: &[Vec<u8>],
+    tls_sct_extension: &[u8],
+    ocsp_response: &[u8],
 ) -> Result<(), String> {
     let intermediates: Vec<Vec<u8>> = intermediates
         .iter()
         .map(|cert| cert.as_ref().to_vec())
         .collect();
-    crate::ct::verify_certificate_ct(leaf_der, &intermediates, roots_der).map(|_| ())
+    crate::ct::verify_certificate_ct_with_transport(
+        leaf_der,
+        &intermediates,
+        roots_der,
+        tls_sct_extension,
+        ocsp_response,
+    )
+    .map(|_| ())
 }
 
 fn verify_client_certificate_ct_chain(
@@ -3653,6 +3662,25 @@ impl ServerCertVerifier for QaxonServerVerifier {
         ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, RustlsError> {
+        self.verify_server_cert_with_sct(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            &[],
+            now,
+        )
+    }
+
+    fn verify_server_cert_with_sct(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        sct_list: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, RustlsError> {
         if self.pins.is_empty() && self.inner.is_none() && self.root_certs_der.is_empty() {
             return Err(RustlsError::General(
                 "pinned-only TLS verifier has no pins configured".into(),
@@ -3696,8 +3724,14 @@ impl ServerCertVerifier for QaxonServerVerifier {
                 )
                 .map_err(RustlsError::General)?;
             }
-            verify_certificate_ct_chain(end_entity.as_ref(), intermediates, &self.root_certs_der)
-                .map_err(RustlsError::General)?;
+            verify_certificate_ct_chain_with_transport(
+                end_entity.as_ref(),
+                intermediates,
+                &self.root_certs_der,
+                sct_list,
+                ocsp_response,
+            )
+            .map_err(RustlsError::General)?;
             return Ok(ServerCertVerified::assertion());
         }
         let Some(inner) = self.inner.as_ref() else {
@@ -3710,8 +3744,14 @@ impl ServerCertVerifier for QaxonServerVerifier {
             ensure_certificate_current(end_entity.as_ref()).map_err(RustlsError::General)?;
             self.verify_revocation(end_entity.as_ref(), intermediates, ocsp_response)
                 .map_err(RustlsError::General)?;
-            verify_certificate_ct_chain(end_entity.as_ref(), intermediates, &self.root_certs_der)
-                .map_err(RustlsError::General)?;
+            verify_certificate_ct_chain_with_transport(
+                end_entity.as_ref(),
+                intermediates,
+                &self.root_certs_der,
+                sct_list,
+                ocsp_response,
+            )
+            .map_err(RustlsError::General)?;
             return Ok(ServerCertVerified::assertion());
         };
         if server_name != &self.expected_name {
@@ -3754,8 +3794,14 @@ impl ServerCertVerifier for QaxonServerVerifier {
         };
         self.verify_revocation(end_entity.as_ref(), intermediates, ocsp_response)
             .map_err(RustlsError::General)?;
-        verify_certificate_ct_chain(end_entity.as_ref(), intermediates, &self.root_certs_der)
-            .map_err(RustlsError::General)?;
+        verify_certificate_ct_chain_with_transport(
+            end_entity.as_ref(),
+            intermediates,
+            &self.root_certs_der,
+            sct_list,
+            ocsp_response,
+        )
+        .map_err(RustlsError::General)?;
         Ok(verified)
     }
 
@@ -4371,10 +4417,12 @@ pub fn verify_tls_hello_auth(
                 credentials.allow_cn_fallback,
             )?;
         }
-        crate::ct::verify_certificate_ct(
+        crate::ct::verify_certificate_ct_with_transport(
             leaf,
             &certificate_chain[1..],
             &credentials.root_certs_der,
+            &[],
+            ocsp_response,
         )?;
         crate::pq_x509::verify_tls13_ml_dsa_signature(leaf, base, signature)
             .map_err(|error| format!("invalid ML-DSA HELLO/control signature: {error}"))?;
@@ -4406,7 +4454,13 @@ pub fn verify_tls_hello_auth(
         &intermediates,
         &credentials.root_certs_der,
     )?;
-    crate::ct::verify_certificate_ct(leaf, &certificate_chain[1..], &credentials.root_certs_der)?;
+    crate::ct::verify_certificate_ct_with_transport(
+        leaf,
+        &certificate_chain[1..],
+        &credentials.root_certs_der,
+        &[],
+        ocsp_response,
+    )?;
     let cert = X509::from_der(leaf).map_err(|error| format!("parse HELLO certificate: {error}"))?;
     let public_key = cert
         .public_key()

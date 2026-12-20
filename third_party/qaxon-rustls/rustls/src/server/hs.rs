@@ -17,6 +17,7 @@ use crate::enums::{
 use crate::error::{Error, PeerIncompatible, PeerMisbehaved};
 use crate::hash_hs::{HandshakeHash, HandshakeHashBuffer};
 use crate::log::{debug, trace};
+use crate::msgs::base::Payload;
 use crate::msgs::enums::{Compression, ExtensionType, NamedGroup};
 #[cfg(feature = "tls12")]
 use crate::msgs::handshake::SessionId;
@@ -175,6 +176,19 @@ impl ExtensionProcessing {
         } else {
             // Throw away any OCSP response so we don't try to send it later.
             ocsp_response.take();
+        }
+
+        // Send the RFC 6962 SCT list in ServerHello for TLS 1.2 clients that
+        // offered the extension. TLS 1.3 carries SCTs in CertificateEntry.
+        if !for_resume
+            && !cx.common.is_tls13()
+            && hello.sct.is_some()
+        {
+            if let Some(sct_list) = config.sct_list.as_ref() {
+                if !sct_list.is_empty() {
+                    self.extensions.sct = Some(Payload::new(sct_list.clone()));
+                }
+            }
         }
 
         self.validate_server_cert_type_extension(hello, config, cx)?;

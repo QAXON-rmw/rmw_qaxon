@@ -288,6 +288,10 @@ pub struct ClientConfig {
     /// a cache that does no caching.
     pub cert_compression_cache: Arc<compress::CompressionCache>,
 
+    /// Offer the RFC 6962 signed_certificate_timestamp TLS extension in
+    /// ClientHello and pass a received SCT list to the verifier.
+    pub enable_sct_extension: bool,
+
     /// How to offer Encrypted Client Hello (ECH). The default is to not offer ECH.
     pub(super) ech_mode: Option<EchMode>,
 }

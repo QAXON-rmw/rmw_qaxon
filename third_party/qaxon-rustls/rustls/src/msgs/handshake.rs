@@ -844,6 +844,10 @@ extension_struct! {
         ExtensionType::StatusRequest =>
             pub(crate) certificate_status_request: Option<CertificateStatusRequest>,
 
+        /// Certificate Transparency SCT requested (RFC6962)
+        ExtensionType::SCT =>
+            pub(crate) sct: Option<()>,
+
         /// Supported groups (RFC4492/RFC8446)
         ExtensionType::EllipticCurves =>
             pub(crate) named_groups: Option<Vec<NamedGroup>>,
@@ -941,6 +945,7 @@ impl ClientExtensions<'_> {
         let Self {
             server_name,
             certificate_status_request,
+            sct,
             named_groups,
             ec_point_formats,
             signature_schemes,
@@ -968,6 +973,7 @@ impl ClientExtensions<'_> {
         ClientExtensions {
             server_name: server_name.map(|x| x.into_owned()),
             certificate_status_request,
+            sct,
             named_groups,
             ec_point_formats,
             signature_schemes,
@@ -1176,6 +1182,10 @@ extension_struct! {
         ExtensionType::StatusRequest =>
             pub(crate) certificate_status_request_ack: Option<()>,
 
+        /// Certificate Transparency SCT list (RFC6962)
+        ExtensionType::SCT =>
+            pub(crate) sct: Option<Payload<'a>>,
+
         /// Selected TLS version (RFC8446)
         ExtensionType::SupportedVersions =>
             pub(crate) selected_version: Option<ProtocolVersion>,
@@ -1214,6 +1224,7 @@ impl ServerExtensions<'_> {
             server_certificate_type,
             extended_master_secret_ack,
             certificate_status_request_ack,
+            sct,
             selected_version,
             transport_parameters,
             transport_parameters_draft,
@@ -1233,6 +1244,7 @@ impl ServerExtensions<'_> {
             server_certificate_type,
             extended_master_secret_ack,
             certificate_status_request_ack,
+            sct: sct.map(|x| x.into_owned()),
             selected_version,
             transport_parameters: transport_parameters.map(|x| x.into_owned()),
             transport_parameters_draft: transport_parameters_draft.map(|x| x.into_owned()),
@@ -1676,6 +1688,9 @@ extension_struct! {
     pub(crate) struct CertificateExtensions<'a> {
         ExtensionType::StatusRequest =>
             pub(crate) status: Option<CertificateStatus<'a>>,
+
+        ExtensionType::SCT =>
+            pub(crate) sct: Option<Payload<'a>>,
     }
 }
 
@@ -1683,6 +1698,7 @@ impl CertificateExtensions<'_> {
     fn into_owned(self) -> CertificateExtensions<'static> {
         CertificateExtensions {
             status: self.status.map(|s| s.into_owned()),
+            sct: self.sct.map(|s| s.into_owned()),
         }
     }
 }
@@ -1811,6 +1827,20 @@ impl<'a> CertificatePayloadTls13<'a> {
                 .map(CertificateEntry::into_owned)
                 .collect(),
         }
+    }
+
+    pub(crate) fn set_end_entity_sct(&mut self, sct: Option<&[u8]>) {
+        if let (Some(entry), Some(sct)) = (self.entries.first_mut(), sct) {
+            entry.extensions.sct = Some(Payload::new(sct.to_vec()));
+        }
+    }
+
+    pub(crate) fn end_entity_sct(&self) -> Vec<u8> {
+        self.entries
+            .first()
+            .and_then(|entry| entry.extensions.sct.as_ref())
+            .map(|sct| sct.bytes().to_vec())
+            .unwrap_or_default()
     }
 
     pub(crate) fn end_entity_ocsp(&self) -> Vec<u8> {

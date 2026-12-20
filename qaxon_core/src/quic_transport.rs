@@ -114,6 +114,11 @@ pub fn configure_server(
         .as_ref()
         .map(|credentials| credentials.ocsp_response.clone())
         .unwrap_or_default();
+    let sct_list = cert_chain
+        .first()
+        .map(|cert| crate::ct::embedded_sct_list_for_tls_extension(cert.as_ref()))
+        .transpose()?
+        .flatten();
     let mut crypto = if let Some(resolver) = external_resolver {
         builder.with_cert_resolver(resolver)
     } else {
@@ -128,6 +133,7 @@ pub fn configure_server(
                 .map_err(|error| format!("bad server cert: {error}"))?
         }
     };
+    crypto.sct_list = sct_list;
     if mode == SecurityMode::Qkd {
         // Propagate a missing QKD key store as a normal error instead of
         // panicking through the FFI when a ROS process starts before the
@@ -200,7 +206,12 @@ pub fn configure_tcp_server(
         .as_ref()
         .map(|credentials| credentials.ocsp_response.clone())
         .unwrap_or_default();
-    let config = if let Some(resolver) = external_resolver {
+    let sct_list = cert_chain
+        .first()
+        .map(|cert| crate::ct::embedded_sct_list_for_tls_extension(cert.as_ref()))
+        .transpose()?
+        .flatten();
+    let mut config = if let Some(resolver) = external_resolver {
         builder.with_cert_resolver(resolver)
     } else {
         let key = key.ok_or_else(|| "TCP/TLS server private key is unavailable".to_string())?;
@@ -214,6 +225,7 @@ pub fn configure_tcp_server(
                 .map_err(|error| format!("bad TCP/TLS server cert: {error}"))?
         }
     };
+    config.sct_list = sct_list;
     Ok(Arc::new(config))
 }
 
@@ -230,7 +242,7 @@ pub fn configure_tcp_client_for_daemon(
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|error| format!("TLS 1.3 is unavailable: {error}"))?;
-    let config = match credentials {
+    let mut config = match credentials {
         Some(credentials) => {
             let verifier = credentials.server_verifier(provider)?;
             if let Some(resolver) = credentials.client_cert_resolver()? {
@@ -254,6 +266,7 @@ pub fn configure_tcp_client_for_daemon(
             .with_custom_certificate_verifier(Arc::new(SkipServerVerification::new()))
             .with_no_client_auth(),
     };
+    config.enable_sct_extension = true;
     Ok(Arc::new(config))
 }
 
@@ -288,6 +301,7 @@ pub fn configure_client_for_daemon(remote_daemon_id: Option<u64>) -> Result<Clie
             .with_custom_certificate_verifier(Arc::new(SkipServerVerification::new()))
             .with_no_client_auth(),
     };
+    crypto.enable_sct_extension = true;
     if mode == SecurityMode::Qkd {
         let remote_daemon_id =
             remote_daemon_id.ok_or_else(|| "QKD connection has no remote daemon ID".to_string())?;

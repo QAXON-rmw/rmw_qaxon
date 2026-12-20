@@ -12,13 +12,19 @@ use crate::{SignatureScheme, compress, sign};
 pub(super) struct ServerCertDetails<'a> {
     pub(super) cert_chain: CertificateChain<'a>,
     pub(super) ocsp_response: Vec<u8>,
+    pub(super) sct_list: Vec<u8>,
 }
 
 impl<'a> ServerCertDetails<'a> {
-    pub(super) fn new(cert_chain: CertificateChain<'a>, ocsp_response: Vec<u8>) -> Self {
+    pub(super) fn with_sct(
+        cert_chain: CertificateChain<'a>,
+        ocsp_response: Vec<u8>,
+        sct_list: Vec<u8>,
+    ) -> Self {
         Self {
             cert_chain,
             ocsp_response,
+            sct_list,
         }
     }
 
@@ -26,10 +32,12 @@ impl<'a> ServerCertDetails<'a> {
         let Self {
             cert_chain,
             ocsp_response,
+            sct_list,
         } = self;
         ServerCertDetails {
             cert_chain: cert_chain.into_owned(),
             ocsp_response,
+            sct_list,
         }
     }
 }

@@ -237,6 +237,10 @@ fn emit_client_hello_for_retry(
         ..Default::default()
     });
 
+    if config.enable_sct_extension {
+        exts.sct = Some(());
+    }
+
     match extra_exts.transport_parameters.clone() {
         Some(TransportParameters::Quic(v)) => exts.transport_parameters = Some(v),
         Some(TransportParameters::QuicDraft(v)) => exts.transport_parameters_draft = Some(v),

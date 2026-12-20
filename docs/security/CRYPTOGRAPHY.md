@@ -186,16 +186,34 @@ Behavior:
   client roles, and standard RFC 5652 CMS SignedData/S/MIME signatures with
   ML-DSA-65 signed attributes (`QAXON_TLS_PQ_KEY_FILE`); SROS2 `p7s` artifacts
   may use standard ML-DSA CMS directly instead of a `.pqsig` sidecar.
-- Certificate Transparency (RFC 6962) verifies embedded SCTs in server
-  certificates, classical signed discovery HELLOs, keystore certificates,
-  direct/TCP/QUIC peer paths, and PKI-issued certificates.
-  `QAXON_CT_LOG_TRUST_FILE` pins CT log SPKIs keyed by log id; the verifier
-  reconstructs the precertificate TBSCertificate with the SCT extension removed
-  (RFC 6962 defines the signed `PreCert.tbs_certificate` without the poison
-  extension), selects issuers using Authority Key Identifier/Subject Key
-  Identifier when available, hashes the issuer SPKI, checks the SCT ECDSA/RSA
-  signature, enforces future-timestamp skew and distinct-log
-  `QAXON_CT_MIN_SCTS`, and fails closed with `QAXON_CT_REQUIRE=1`.
+- Certificate Transparency (RFC 6962) verifies SCTs presented through all
+  three RFC mechanisms: embedded certificate SCT extensions, the
+  `signed_certificate_timestamp` TLS extension (type 18; QAXON clients request
+  it and the patched rustls exposes TLS 1.2 ServerHello and TLS 1.3
+  CertificateEntry SCT lists to the verifier), and OCSP-stapled SCT response
+  extensions (`1.3.6.1.4.1.11129.2.4.5`, both `singleExtensions` and
+  `responseExtensions`). Enforcement covers server certificates, classical
+  signed discovery HELLOs, keystore certificates, direct/TCP/QUIC peer paths,
+  and PKI-issued certificates. Each non-empty `QAXON_CT_LOG_TRUST_FILE` line is
+  `<log_id_hex> <base64_spki> [operator-label]` (or `operator=NAME`); the
+  optional operator label defaults to the log id and groups logs for
+  `QAXON_CT_MIN_OPERATORS` diversity. `QAXON_CT_LOG_TRUST_FILE` pins CT log
+  SPKIs keyed by log id; the verifier reconstructs the precertificate
+  TBSCertificate with the SCT extension removed (RFC 6962 defines the signed
+  `PreCert.tbs_certificate` without the poison extension), selects issuers
+  using Authority Key Identifier/Subject Key Identifier when available, hashes
+  the issuer SPKI, checks the SCT ECDSA/RSA signature, enforces current
+  certificate validity, future-timestamp skew
+  (`QAXON_CT_MAX_TIMESTAMP_SKEW_SECS`), the configured issuance window
+  (`QAXON_CT_MAX_BACKDATE_SECS`, default 86400s: the absolute gap between SCT
+  timestamp and certificate notBefore must not exceed it), distinct-log
+  `QAXON_CT_MIN_SCTS`, and operator diversity `QAXON_CT_MIN_OPERATORS`, and
+  fails closed with `QAXON_CT_REQUIRE=1`. Client-certificate CT enforcement is
+  opt-in with `QAXON_CT_REQUIRE_CLIENT=1`. The `ct` module also exposes
+  auditing primitives that do not contact logs themselves: Signed Tree Head
+  signature/freshness verification and Merkle inclusion/consistency proof
+  generation and verification (`verify_signed_tree_head*` and
+  `merkle_*`/`verify_merkle_*`).
 - Native TPM2 (`QAXON_TLS_KEY_PROVIDER=tpm` + `QAXON_TPM2_DEVICE`) speaks TPM2
   commands directly (`TPM2_CreatePrimary`, `Sign`, `Quote`, `PCR_Read`,
   `ReadPublic`, `Certify`, `FlushContext`) and provides TPM quote/PCR

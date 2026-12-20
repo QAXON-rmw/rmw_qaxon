@@ -81,9 +81,10 @@ shared-memory protection. The exact claims and residual limits are documented in
   SAN/EKU/chain/key-match/CRL+online revocation validation, bounded
   retry/backoff, optional Basic/mTLS auth, locked transactional installation
   with rollback, and keystore enclave auto-enrollment. Certificate
-  Transparency embedded SCT verification is enforced with
-  `QAXON_CT_LOG_TRUST_FILE`/`QAXON_CT_REQUIRE` (precertificate TBS
-  reconstruction, log pinning, skew/min-SCT policy) in TLS and PKI validation.
+  Transparency verification is enforced with `QAXON_CT_LOG_TRUST_FILE`/
+  `QAXON_CT_REQUIRE` (precertificate TBS reconstruction, log pinning,
+  embedded/TLS-extension/OCSP-stapled SCT support, validity/backdate/skew and
+  min-SCT/operator-diversity policy) in TLS and PKI validation.
 - **SROS2 keystore and permissions.** Standard `ros2 security` keystores are
   loaded per enclave. `governance.xml`/`governance.p7s` and
   `permissions.xml`/`permissions.p7s` are verified with OpenSSL CMS against the
@@ -132,8 +133,9 @@ shared-memory protection. The exact claims and residual limits are documented in
   `QAXON_PQ_REQUIRE_KEYSTORE=1` requiring CMS sidecars). Opt-in ML-DSA-65 X.509
   certificate chains, TLS 1.3 CertificateVerify, and standard CMS
   SignedData/S/MIME signatures are implemented via
-  `QAXON_TLS_KEY_PROVIDER=mldsa`/`QAXON_TLS_PQ_KEY_FILE`, and CT embedded SCT
-  verification via `QAXON_CT_*`.
+  `QAXON_TLS_KEY_PROVIDER=mldsa`/`QAXON_TLS_PQ_KEY_FILE`, and CT SCT
+  verification via `QAXON_CT_*` (embedded, TLS-extension, and OCSP-stapled
+  SCTs with STH/Merkle auditing primitives and validity/operator policy).
 - **Protocol compatibility.** Graph sync and broker framing changes are gated by
   `GATEWAY_VERSION=7`; graph sync uses `QXSYNC03` frames carrying per-endpoint
   DDS metadata, and mixed versions fail closed.

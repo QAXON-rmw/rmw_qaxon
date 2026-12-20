@@ -1121,11 +1121,13 @@ impl State<ClientConnectionData> for ExpectCertificate {
         }
 
         let end_entity_ocsp = cert_chain.end_entity_ocsp().to_vec();
-        let server_cert = ServerCertDetails::new(
+        let end_entity_sct = cert_chain.end_entity_sct();
+        let server_cert = ServerCertDetails::with_sct(
             cert_chain
                 .into_certificate_chain()
                 .into_owned(),
             end_entity_ocsp,
+            end_entity_sct,
         );
 
         Ok(Box::new(ExpectCertificateVerify {
@@ -1188,11 +1190,12 @@ impl State<ClientConnectionData> for ExpectCertificateVerify<'_> {
         let cert_verified = self
             .config
             .verifier
-            .verify_server_cert(
+            .verify_server_cert_with_sct(
                 end_entity,
                 intermediates,
                 &self.server_name,
                 &self.server_cert.ocsp_response,
+                &self.server_cert.sct_list,
                 now,
             )
             .map_err(|err| {

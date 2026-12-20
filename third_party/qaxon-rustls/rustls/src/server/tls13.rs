@@ -418,6 +418,14 @@ mod client_hello {
 
             let doing_client_auth = if full_handshake {
                 let client_auth = emit_certificate_req_tls13(&mut flight, &self.config)?;
+                let sct_list = if client_hello.sct.is_some() {
+                    self.config
+                        .sct_list
+                        .as_deref()
+                        .filter(|list| !list.is_empty())
+                } else {
+                    None
+                };
 
                 if let Some(compressor) = cert_compressor {
                     emit_compressed_certificate_tls13(
@@ -425,10 +433,16 @@ mod client_hello {
                         &self.config,
                         server_key.get_cert(),
                         ocsp_response,
+                        sct_list,
                         compressor,
                     );
                 } else {
-                    emit_certificate_tls13(&mut flight, server_key.get_cert(), ocsp_response);
+                    emit_certificate_tls13(
+                        &mut flight,
+                        server_key.get_cert(),
+                        ocsp_response,
+                        sct_list,
+                    );
                 }
                 emit_certificate_verify_tls13(
                     &mut flight,
@@ -782,10 +796,11 @@ mod client_hello {
         flight: &mut HandshakeFlightTls13<'_>,
         cert_chain: &[CertificateDer<'static>],
         ocsp_response: Option<&[u8]>,
+        sct_list: Option<&[u8]>,
     ) {
-        let cert = HandshakeMessagePayload(HandshakePayload::CertificateTls13(
-            CertificatePayloadTls13::new(cert_chain.iter(), ocsp_response),
-        ));
+        let mut payload = CertificatePayloadTls13::new(cert_chain.iter(), ocsp_response);
+        payload.set_end_entity_sct(sct_list);
+        let cert = HandshakeMessagePayload(HandshakePayload::CertificateTls13(payload));
 
         trace!("sending certificate {cert:?}");
         flight.add(cert);
@@ -796,15 +811,17 @@ mod client_hello {
         config: &ServerConfig,
         cert_chain: &[CertificateDer<'static>],
         ocsp_response: Option<&[u8]>,
+        sct_list: Option<&[u8]>,
         cert_compressor: &'static dyn CertCompressor,
     ) {
-        let payload = CertificatePayloadTls13::new(cert_chain.iter(), ocsp_response);
+        let mut payload = CertificatePayloadTls13::new(cert_chain.iter(), ocsp_response);
+        payload.set_end_entity_sct(sct_list);
 
         let Ok(entry) = config
             .cert_compression_cache
             .compression_for(cert_compressor, &payload)
         else {
-            return emit_certificate_tls13(flight, cert_chain, ocsp_response);
+            return emit_certificate_tls13(flight, cert_chain, ocsp_response, sct_list);
         };
 
         let c = HandshakeMessagePayload(HandshakePayload::CompressedCertificate(
