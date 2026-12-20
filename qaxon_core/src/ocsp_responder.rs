@@ -1355,32 +1355,31 @@ pub fn spawn_ocsp_responder(
             while !shutdown_thread.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut stream, peer)) => {
-                        if !rate_limiter.allow(peer.ip()) {
-                            if tls_reload.is_none() {
-                                let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-                                // Drain already-buffered request bytes so closing
-                                // the socket does not reset the connection before
-                                // the client reads the 429 response.
-                                if stream.set_nonblocking(true).is_ok() {
-                                    let mut drain = [0u8; 4096];
-                                    let mut total = 0usize;
-                                    while total < MAX_OCSP_REQUEST_BYTES {
-                                        match stream.read(&mut drain) {
-                                            Ok(0) | Err(_) => break,
-                                            Ok(read) => total += read,
-                                        }
+                        let rate_allowed = rate_limiter.allow(peer.ip());
+                        if !rate_allowed && tls_reload.is_none() {
+                            let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+                            // Drain already-buffered request bytes so closing
+                            // the socket does not reset the connection before
+                            // the client reads the 429 response.
+                            if stream.set_nonblocking(true).is_ok() {
+                                let mut drain = [0u8; 4096];
+                                let mut total = 0usize;
+                                while total < MAX_OCSP_REQUEST_BYTES {
+                                    match stream.read(&mut drain) {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(read) => total += read,
                                     }
-                                    let _ = stream.set_nonblocking(false);
                                 }
-                                write_http_response_with_headers(
-                                    &mut stream,
-                                    "429 Too Many Requests",
-                                    "text/plain",
-                                    b"OCSP rate limit exceeded",
-                                    &[("Retry-After", "60")],
-                                );
-                                let _ = stream.shutdown(std::net::Shutdown::Write);
+                                let _ = stream.set_nonblocking(false);
                             }
+                            write_http_response_with_headers(
+                                &mut stream,
+                                "429 Too Many Requests",
+                                "text/plain",
+                                b"OCSP rate limit exceeded",
+                                &[("Retry-After", "60")],
+                            );
+                            let _ = stream.shutdown(std::net::Shutdown::Write);
                             continue;
                         }
                         let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
@@ -1414,7 +1413,19 @@ pub fn spawn_ocsp_responder(
                                     }
                                 };
                                 let mut tls = rustls::StreamOwned::new(connection, stream);
-                                handle_ocsp_connection(&mut tls, config, active, cache, auth_token);
+                                if !rate_allowed {
+                                    write_http_response_with_headers(
+                                        &mut tls,
+                                        "429 Too Many Requests",
+                                        "text/plain",
+                                        b"OCSP rate limit exceeded",
+                                        &[("Retry-After", "60")],
+                                    );
+                                } else {
+                                    handle_ocsp_connection(
+                                        &mut tls, config, active, cache, auth_token,
+                                    );
+                                }
                                 tls.conn.send_close_notify();
                                 let _ = tls.flush();
                             } else {
