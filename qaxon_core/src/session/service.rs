@@ -220,10 +220,7 @@ impl Session {
         crate::security_config::validate_endpoint_dds_metadata()?;
         let crypto_policy = crate::security_config::TopicCryptoPolicy::for_topic(service_name)?;
         if let Some(policy) = self.security_policy() {
-            policy.validate_topic_crypto(
-                &crate::security_config::dds_topic_name(service_name),
-                crypto_policy,
-            )?;
+            policy.validate_service_topic_crypto(service_name, crypto_policy)?;
         }
         let depth = service_ring_depth(qos, service_type);
         let req_topic = service_request_topic(service_id);
@@ -483,10 +480,7 @@ impl Session {
         crate::security_config::validate_endpoint_dds_metadata()?;
         let crypto_policy = crate::security_config::TopicCryptoPolicy::for_topic(service_name)?;
         if let Some(policy) = self.security_policy() {
-            policy.validate_topic_crypto(
-                &crate::security_config::dds_topic_name(service_name),
-                crypto_policy,
-            )?;
+            policy.validate_service_topic_crypto(service_name, crypto_policy)?;
         }
         let depth = service_ring_depth(qos, service_type);
         let req_topic = service_request_topic(service_id);

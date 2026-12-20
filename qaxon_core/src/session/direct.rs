@@ -39,8 +39,8 @@ const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const HELLO_CAP: usize = 64 * 1024;
 
 trait DirectStream: Read + Write + Send {
-    fn peer_leaf(&self) -> Option<Vec<u8>> {
-        None
+    fn peer_chain(&self) -> Vec<Vec<u8>> {
+        Vec::new()
     }
 }
 impl DirectStream for TcpStream {}
@@ -64,12 +64,12 @@ impl Write for TlsClientDirectStream {
 }
 
 impl DirectStream for TlsClientDirectStream {
-    fn peer_leaf(&self) -> Option<Vec<u8>> {
+    fn peer_chain(&self) -> Vec<Vec<u8>> {
         self.0
             .conn
             .peer_certificates()
-            .and_then(|certs| certs.first())
-            .map(|cert| cert.as_ref().to_vec())
+            .map(|certs| certs.iter().map(|cert| cert.as_ref().to_vec()).collect())
+            .unwrap_or_default()
     }
 }
 
@@ -92,12 +92,12 @@ impl Write for TlsServerDirectStream {
 }
 
 impl DirectStream for TlsServerDirectStream {
-    fn peer_leaf(&self) -> Option<Vec<u8>> {
+    fn peer_chain(&self) -> Vec<Vec<u8>> {
         self.0
             .conn
             .peer_certificates()
-            .and_then(|certs| certs.first())
-            .map(|cert| cert.as_ref().to_vec())
+            .map(|certs| certs.iter().map(|cert| cert.as_ref().to_vec()).collect())
+            .unwrap_or_default()
     }
 }
 
@@ -580,8 +580,10 @@ impl DirectBulk {
         {
             return Err("direct broker profile mismatch".to_string());
         }
-        crate::security_config::verify_peer_certificate_der(
-            stream.peer_leaf().as_deref(),
+        let peer_chain = stream.peer_chain();
+        crate::security_config::verify_peer_certificate_chain_der(
+            peer_chain.first().map(Vec::as_slice),
+            peer_chain.get(1..).unwrap_or(&[]),
             host,
             "direct bulk server identity",
         )?;
@@ -857,8 +859,10 @@ impl TcpDirectSessionSender {
             {
                 return Err(format!("direct session {} profile mismatch", peer.node_id));
             }
-            crate::security_config::verify_direct_peer_certificate_der(
-                stream.peer_leaf().as_deref(),
+            let peer_chain = stream.peer_chain();
+            crate::security_config::verify_direct_peer_certificate_chain_der(
+                peer_chain.first().map(Vec::as_slice),
+                peer_chain.get(1..).unwrap_or(&[]),
                 peer.host,
                 Some(&peer.enclave),
                 "direct session server identity",
@@ -2186,8 +2190,10 @@ fn handle_direct_connection(
         let Some((expected_host, expected_enclave)) = expected else {
             return;
         };
-        if crate::security_config::verify_direct_peer_certificate_der(
-            stream.peer_leaf().as_deref(),
+        let peer_chain = stream.peer_chain();
+        if crate::security_config::verify_direct_peer_certificate_chain_der(
+            peer_chain.first().map(Vec::as_slice),
+            peer_chain.get(1..).unwrap_or(&[]),
             expected_host,
             Some(&expected_enclave),
             "direct session client identity",

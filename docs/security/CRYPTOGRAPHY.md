@@ -187,10 +187,14 @@ Behavior:
   ML-DSA-65 signed attributes (`QAXON_TLS_PQ_KEY_FILE`); SROS2 `p7s` artifacts
   may use standard ML-DSA CMS directly instead of a `.pqsig` sidecar.
 - Certificate Transparency (RFC 6962) verifies embedded SCTs in server
-  certificates and PKI-issued certificates. `QAXON_CT_LOG_TRUST_FILE` pins CT
-  log SPKIs keyed by log id; the verifier reconstructs the precertificate
-  TBSCertificate with the SCT extension removed, hashes the issuer SPKI, checks
-  the SCT ECDSA/RSA signature, enforces future-timestamp skew and distinct-log
+  certificates, classical signed discovery HELLOs, keystore certificates,
+  direct/TCP/QUIC peer paths, and PKI-issued certificates.
+  `QAXON_CT_LOG_TRUST_FILE` pins CT log SPKIs keyed by log id; the verifier
+  reconstructs the precertificate TBSCertificate with the SCT extension removed
+  (RFC 6962 defines the signed `PreCert.tbs_certificate` without the poison
+  extension), selects issuers using Authority Key Identifier/Subject Key
+  Identifier when available, hashes the issuer SPKI, checks the SCT ECDSA/RSA
+  signature, enforces future-timestamp skew and distinct-log
   `QAXON_CT_MIN_SCTS`, and fails closed with `QAXON_CT_REQUIRE=1`.
 - Native TPM2 (`QAXON_TLS_KEY_PROVIDER=tpm` + `QAXON_TPM2_DEVICE`) speaks TPM2
   commands directly (`TPM2_CreatePrimary`, `Sign`, `Quote`, `PCR_Read`,
@@ -204,8 +208,8 @@ Behavior:
   `QAXON_PKCS11_REQUIRE_ATTESTATION=1`).
 - Private key files are opened with `O_NOFOLLOW`, must be owned by the current
   Unix user (or be read by root), and world-writable files are rejected.
-  Explicit `QAXON_TLS_KEY_FILE` and passphrase files are strict (`0600`) by
-  default; SROS2 keystore keys remain warn-by-default for compatibility with
+  Explicit `QAXON_TLS_KEY_FILE`, passphrase files, and ACME account keys are
+  strict (`0600`) by default; SROS2 keystore keys remain warn-by-default for compatibility with
   `ros2 security create_enclave` unless `QAXON_STRICT_KEY_PERMISSIONS=1` is set
   (`0` restores warn-only for explicit keys). Encrypted PKCS#8 keys are
   decrypted with `QAXON_TLS_KEY_PASSPHRASE_FILE` or `QAXON_TLS_KEY_PASSPHRASE`
@@ -507,6 +511,9 @@ Connection setup rejects:
   standard ML-DSA SROS2 CMS p7s); ML-DSA certificate verification is handled by
   QAXON's DER verifier rather than webpki and does not support OpenSSL-based
   CRL/OCSP/stapled-OCSP checks, and default PKI key generation remains P-256.
+  Self-issued trust anchors must present a valid self-signature; pinned
+  cross-signed roots (issuer != subject) are accepted as explicit trust anchors
+  without chasing their external issuer.
 - **Revocation/rotation bounds.** Configured CRLs (including delta CRLs),
   stapled OCSP, opt-in online CRL-DP/AIA fetching, hosted OCSP responder,
   authenticated push revocation, event-driven TLS/keystore reload, and periodic
@@ -531,8 +538,10 @@ Connection setup rejects:
   services and secrets, and same-UID kernel isolation (use distinct service
   accounts/user namespaces; `QAXON_HARDEN_PROCESS=1` disables dumpable/ptrace
   and sets `no_new_privs`, while `QAXON_REQUIRE_UID_ISOLATION=1` requires
-  hardened startup and `qaxon_core::hardening::verify_peer_uid_isolation`
-  provides fail-closed same-UID peer checks for integrations that invoke it)
+  hardened startup and enforces fail-closed same-UID peer checks at daemon
+  local-node registration/restore, broker attach, and session daemon connection;
+  directly mapped SHM rings and network/direct-session peers still require
+  deployment-level UID/namespace isolation)
   remain deployment components. OCSP response generation still
   invokes the system `openssl` CLI. ML-DSA revocation uses classical X.509
   revocation infrastructure and is not supported by the custom ML-DSA verifier
@@ -546,8 +555,10 @@ Connection setup rejects:
   `QAXON_DDS_ALLOW_PLAINTEXT=1`, using per-topic derived ring keys),
   per-sample DDS data tags (`Session::publish_with_tags` /
   `qaxon_session_publish_with_tags`, stored authenticated/encrypted in SHM and
-  rechecked on take; remote/broker tagged publication fails closed rather than
-  dropping tags), and dynamic partition/data-tag QoS
+  rechecked on take; tags are explicitly local-SHM-only and work in gateway
+  sessions when no remote subscriber matches, while remote/broker tagged
+  publication fails closed and the broker refuses to forward tagged samples
+  to remote hosts rather than dropping tags), and dynamic partition/data-tag QoS
   (`QAXON_DDS_DYNAMIC_PARTITIONS=1` + `set_dds_partition_qos`/
   `set_dds_data_tags_qos`, stable topic hash with live partition matching).
   Standard ROS 2 QoS has no partition field, so these are QAXON extension
@@ -598,11 +609,14 @@ Connection setup rejects:
   hardening/symlink rejection, keystore per-enclave SHM key discovery and
   encrypted-vs-plain key-seed equivalence, tamper-evident local and remote audit
   anchoring, and authenticated pre-session QKD control datagrams.
-- `security_ct`, `security_pq_x509`, `security_pki`, `security_dds`,
-  `security_audit`, and `security_env` integration tests cover CT SCT
-  enforcement, ML-DSA X.509/TLS/CMS handshakes and keystore p7s, ACME/EST/SCEP
-  enrollment, per-topic crypto/per-sample tags/dynamic partitions, remote audit
-  durability/hardening, and QKD persistent replay/peer keys.
+- `security_ct`, `security_ct_paths`, `security_pq_x509`, `security_pki`,
+  `security_dds`, `security_audit`, `security_env`, and `security_hardening`
+  integration tests cover CT SCT enforcement (including real-shaped poison
+  precertificates, cross-signed issuer selection, classical HELLOs, direct peer
+  verification, and keystore loading), ML-DSA X.509/TLS/CMS handshakes and
+  keystore p7s, ACME/EST/SCEP enrollment, per-topic crypto/per-sample
+  tags/dynamic partitions, remote audit durability/hardening, QKD persistent
+  replay/peer keys, and process/UID-isolation startup rejection.
 - `security_tls` integration tests perform real QUIC and TCP/TLS handshakes for
   valid mTLS, wrong CA, wrong server name, expired certificates, missing client
   certificates, pinned-only success, pin mismatch, expired pins, CRL

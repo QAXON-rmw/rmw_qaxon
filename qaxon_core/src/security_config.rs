@@ -1094,8 +1094,9 @@ pub(crate) fn env_nonempty(name: &str) -> Option<String> {
 
 const MAX_PRIVATE_KEY_FILE_BYTES: usize = 1024 * 1024;
 
-/// Parse the strict-key-permissions switch. Explicit `QAXON_TLS_KEY_FILE` and
-/// passphrase files are strict (`0600`) by default; SROS2 keystore keys remain
+/// Parse the strict-key-permissions switch. Explicit `QAXON_TLS_KEY_FILE`,
+/// passphrase files, and ACME account keys are strict (`0600`) by default;
+/// SROS2 keystore keys remain
 /// warn-by-default for compatibility with `ros2 security create_enclave`
 /// (which commonly creates 0644 files under a 022 umask). Setting
 /// `QAXON_STRICT_KEY_PERMISSIONS=1` enforces 0600 everywhere, and `0` restores
@@ -1114,6 +1115,7 @@ fn strict_key_permissions_for(label: &str) -> bool {
                 | "audit remote client key"
                 | "PKI password file"
                 | "PKI client key"
+                | "PKI ACME account key"
                 | "audit HMAC key file"
                 | "revocation push key file"
                 | "OCSP responder key"
@@ -3593,6 +3595,39 @@ fn verify_client_certificate_ct_chain(
     crate::ct::verify_client_certificate_ct(leaf_der, &intermediates, roots_der).map(|_| ())
 }
 
+/// Apply Certificate Transparency enforcement to a peer chain when CT is
+/// enabled in the process environment, using the configured TLS trust roots.
+fn verify_peer_chain_ct_configured(
+    leaf_der: &[u8],
+    intermediates: &[Vec<u8>],
+) -> Result<(), String> {
+    let policy = crate::ct::CtPolicy::from_env()?;
+    if !policy.enabled() {
+        return Ok(());
+    }
+    let credentials = TlsCredentials::from_env(None)?
+        .ok_or_else(|| "CT is enabled but no TLS trust credentials are configured".to_string())?;
+    crate::ct::verify_certificate_ct_with_policy(
+        leaf_der,
+        intermediates,
+        &credentials.root_certs_der,
+        &policy,
+    )
+    .map(|_| ())
+}
+
+fn load_keystore_identity_ca(path: &Path) -> Result<Vec<Vec<u8>>, String> {
+    for candidate in [
+        path.join("public/identity_ca.cert.pem"),
+        path.join("public/ca.cert.pem"),
+    ] {
+        if candidate.is_file() {
+            return load_pem_certificate_ders(&candidate, "identity CA");
+        }
+    }
+    Ok(Vec::new())
+}
+
 #[derive(Debug)]
 struct QaxonServerVerifier {
     inner: Option<Arc<rustls::client::WebPkiServerVerifier>>,
@@ -4371,6 +4406,7 @@ pub fn verify_tls_hello_auth(
         &intermediates,
         &credentials.root_certs_der,
     )?;
+    crate::ct::verify_certificate_ct(leaf, &certificate_chain[1..], &credentials.root_certs_der)?;
     let cert = X509::from_der(leaf).map_err(|error| format!("parse HELLO certificate: {error}"))?;
     let public_key = cert
         .public_key()
@@ -5508,6 +5544,17 @@ pub fn verify_peer_certificate_der(
     expected_daemon_id: u64,
     context: &str,
 ) -> Result<(), String> {
+    verify_peer_certificate_chain_der(leaf_der, &[], expected_daemon_id, context)
+}
+
+/// Verify a peer certificate's fingerprint-derived identity and apply CT
+/// enforcement to the presented chain.
+pub fn verify_peer_certificate_chain_der(
+    leaf_der: Option<&[u8]>,
+    intermediates: &[Vec<u8>],
+    expected_daemon_id: u64,
+    context: &str,
+) -> Result<(), String> {
     if !tls_configured()
         || crate::security_mode::SecurityMode::from_env().ok()
             == Some(crate::security_mode::SecurityMode::Qkd)
@@ -5530,6 +5577,8 @@ pub fn verify_peer_certificate_der(
         audit_event("peer_rejected", &detail);
         return Err(detail);
     }
+    verify_peer_chain_ct_configured(der, intermediates)
+        .map_err(|error| format!("{context}: certificate CT verification failed: {error}"))?;
     Ok(())
 }
 
@@ -6034,6 +6083,24 @@ pub fn verify_direct_peer_certificate_der(
     expected_enclave: Option<&str>,
     context: &str,
 ) -> Result<(), String> {
+    verify_direct_peer_certificate_chain_der(
+        leaf_der,
+        &[],
+        expected_host_daemon_id,
+        expected_enclave,
+        context,
+    )
+}
+
+/// Direct-session/bulk peer verification with the presented certificate chain
+/// available for CT enforcement.
+pub fn verify_direct_peer_certificate_chain_der(
+    leaf_der: Option<&[u8]>,
+    intermediates: &[Vec<u8>],
+    expected_host_daemon_id: u64,
+    expected_enclave: Option<&str>,
+    context: &str,
+) -> Result<(), String> {
     if !tls_configured()
         || crate::security_mode::SecurityMode::from_env().ok()
             == Some(crate::security_mode::SecurityMode::Qkd)
@@ -6049,6 +6116,8 @@ pub fn verify_direct_peer_certificate_der(
     };
     let identity = PeerCertificateIdentity::from_der(der);
     if identity.daemon_id == expected_host_daemon_id {
+        verify_peer_chain_ct_configured(der, intermediates)
+            .map_err(|error| format!("{context}: certificate CT verification failed: {error}"))?;
         return Ok(());
     }
     let keystore_mode = env_nonempty("ROS_SECURITY_KEYSTORE").is_some();
@@ -6056,6 +6125,9 @@ pub fn verify_direct_peer_certificate_der(
         if let (Some(expected), Some(actual)) = (expected_enclave, identity.common_name.as_deref())
         {
             if normalize_enclave(expected) == normalize_enclave(actual) {
+                verify_peer_chain_ct_configured(der, intermediates).map_err(|error| {
+                    format!("{context}: certificate CT verification failed: {error}")
+                })?;
                 return Ok(());
             }
         }
@@ -6090,7 +6162,23 @@ pub fn verify_direct_quic_peer_identity(
         .as_ref()
         .and_then(|certs| certs.first())
         .map(|cert| cert.as_ref());
-    verify_direct_peer_certificate_der(leaf, expected_host_daemon_id, expected_enclave, context)
+    let intermediates: Vec<Vec<u8>> = certs
+        .as_ref()
+        .map(|certs| {
+            certs
+                .iter()
+                .skip(1)
+                .map(|cert| cert.as_ref().to_vec())
+                .collect()
+        })
+        .unwrap_or_default();
+    verify_direct_peer_certificate_chain_der(
+        leaf,
+        &intermediates,
+        expected_host_daemon_id,
+        expected_enclave,
+        context,
+    )
 }
 
 pub fn verify_quic_peer_identity(
@@ -6111,7 +6199,17 @@ pub fn verify_quic_peer_identity(
         .as_ref()
         .and_then(|certs| certs.first())
         .map(|cert| cert.as_ref());
-    verify_peer_certificate_der(leaf, expected_daemon_id, context)
+    let intermediates: Vec<Vec<u8>> = certs
+        .as_ref()
+        .map(|certs| {
+            certs
+                .iter()
+                .skip(1)
+                .map(|cert| cert.as_ref().to_vec())
+                .collect()
+        })
+        .unwrap_or_default();
+    verify_peer_certificate_chain_der(leaf, &intermediates, expected_daemon_id, context)
 }
 
 // ── SROS2 keystore and permissions ──────────────────────────────────────────
@@ -6415,6 +6513,13 @@ pub fn dds_partitions_checked() -> Result<Vec<String>, String> {
 
 pub fn dds_partitions() -> Vec<String> {
     dds_partitions_checked().unwrap_or_else(|_| vec![QAXON_DDS_PARTITION.to_string()])
+}
+
+/// DDS partition matching: writers and readers match when their partition
+/// lists share at least one partition name. Shared by discovery matching,
+/// broker planning, and local graph visibility so all layers agree.
+pub fn dds_partition_lists_match(left: &[String], right: &[String]) -> bool {
+    left.iter().any(|partition| right.contains(partition))
 }
 
 /// Primary configured DDS partition (first in canonical sorted order). Kept for
@@ -7513,6 +7618,14 @@ impl Keystore {
             .ok_or_else(|| format!("enclave {enclave} has no certificate"))?;
         ensure_certificate_current(leaf.as_ref())
             .map_err(|error| format!("enclave {enclave} certificate is invalid: {error}"))?;
+        let identity_ca = load_keystore_identity_ca(&self.path)?;
+        let intermediates: Vec<Vec<u8>> = cert_der[1..]
+            .iter()
+            .map(|cert| cert.as_ref().to_vec())
+            .collect();
+        crate::ct::verify_certificate_ct(leaf.as_ref(), &intermediates, &identity_ca).map_err(
+            |error| format!("enclave {enclave} certificate CT verification failed: {error}"),
+        )?;
         let common_name = certificate_common_name(leaf.as_ref())
             .ok_or_else(|| format!("enclave {enclave} certificate has no Common Name"))?;
         if normalize_enclave(&common_name) != enclave {
@@ -7670,6 +7783,20 @@ impl Keystore {
         Ok(())
     }
 
+    pub fn validate_service_topic_crypto(
+        &self,
+        enclave: &str,
+        domain_id: u32,
+        service: &str,
+        policy: TopicCryptoPolicy,
+    ) -> Result<(), String> {
+        let service = normalize_service(service);
+        for dds_topic in [format!("rq{service}Request"), format!("rr{service}Reply")] {
+            self.validate_topic_crypto(enclave, domain_id, &dds_topic, policy)?;
+        }
+        Ok(())
+    }
+
     pub fn has_enclave(&self, enclave: &str) -> bool {
         self.maybe_reload();
         let enclave = normalize_enclave(enclave);
@@ -7684,6 +7811,7 @@ fn validate_enclave_key_material(
     enclave: &str,
     cert_path: &Path,
     key_path: &Path,
+    identity_ca: &[Vec<u8>],
 ) -> Result<(), String> {
     let cert_ders = load_pem_certificate_ders(cert_path, "enclave certificate")?;
     let leaf_der = cert_ders
@@ -7691,6 +7819,9 @@ fn validate_enclave_key_material(
         .ok_or_else(|| format!("enclave {enclave} has no certificate"))?;
     ensure_certificate_current(leaf_der)
         .map_err(|error| format!("enclave {enclave} certificate is invalid: {error}"))?;
+    crate::ct::verify_certificate_ct(leaf_der, &cert_ders[1..], identity_ca).map_err(|error| {
+        format!("enclave {enclave} certificate CT verification failed: {error}")
+    })?;
     let key_pem = read_private_key_bytes(key_path, "enclave private key")?;
     let private_key = parse_private_key_pkey(&key_pem, key_path)?;
     let certificate = X509::from_der(leaf_der)
@@ -7773,7 +7904,12 @@ fn load_keystore_state(path: &Path) -> Result<KeystoreState, String> {
         // Record certificate/key problems per enclave. A stale or malformed
         // unused enclave must not prevent unrelated valid enclaves from
         // operating, while the affected enclave still fails closed.
-        if let Err(error) = validate_enclave_key_material(&enclave, &cert_path, &key_path) {
+        if let Err(error) = validate_enclave_key_material(
+            &enclave,
+            &cert_path,
+            &key_path,
+            &load_keystore_identity_ca(path)?,
+        ) {
             enclave_errors.insert(enclave.clone(), error);
         }
         let xml_bytes = std::fs::read(&permissions)
@@ -7860,6 +7996,17 @@ impl EnclavePolicy {
     ) -> Result<(), String> {
         self.keystore
             .validate_topic_crypto(&self.enclave, self.domain_id, dds_topic, policy)
+    }
+
+    /// Validate a service's per-topic crypto policy against both SROS2
+    /// governance topics (`rq<service>Request` and `rr<service>Reply`).
+    pub fn validate_service_topic_crypto(
+        &self,
+        service: &str,
+        policy: TopicCryptoPolicy,
+    ) -> Result<(), String> {
+        self.keystore
+            .validate_service_topic_crypto(&self.enclave, self.domain_id, service, policy)
     }
 
     pub fn allows_topic(&self, ros_topic: &str, direction: AclDirection) -> bool {
@@ -9292,6 +9439,40 @@ mod tests {
             "__qaxon_service_request:/add_two_ints",
             AclDirection::Subscribe
         ));
+    }
+
+    #[test]
+    fn service_topic_crypto_validation_checks_request_and_reply_governance() {
+        for restricted_topic in ["rq/addRequest", "rr/addReply"] {
+            let dir = temp_dir("service_crypto_gov");
+            let governance = format!(
+                r#"<dds><domain_access_rules><domain_rule><domains><id>0</id></domains><allow_unauthenticated_participants>false</allow_unauthenticated_participants><enable_join_access_control>true</enable_join_access_control><topic_access_rules><topic_rule><topic_expression>{restricted_topic}</topic_expression><enable_read_access_control>true</enable_read_access_control><enable_write_access_control>true</enable_write_access_control><data_protection_kind>ENCRYPT</data_protection_kind></topic_rule></topic_access_rules></domain_rule></domain_access_rules></dds>"#
+            );
+            let permissions = permissions_xml_rules(
+                "/srv",
+                &["rq/addRequest", "rr/addReply"],
+                &["rq/addRequest", "rr/addReply"],
+            );
+            write_keystore_xml(&dir.0, &governance, &[("/srv", permissions)]);
+            let ks = Keystore::from_path(&dir.0).unwrap();
+            let policy = ks.load_enclave("/srv", 0).unwrap();
+            let sign_only = TopicCryptoPolicy {
+                mode: TopicCryptoMode::SignHmacSha256,
+            };
+            let error = policy
+                .validate_service_topic_crypto("/add", sign_only)
+                .unwrap_err();
+            assert!(
+                error.contains(restricted_topic),
+                "expected governance failure for {restricted_topic}, got: {error}"
+            );
+            let encrypt = TopicCryptoPolicy {
+                mode: TopicCryptoMode::EncryptAes256Gcm,
+            };
+            policy
+                .validate_service_topic_crypto("/add", encrypt)
+                .unwrap();
+        }
     }
 
     #[test]

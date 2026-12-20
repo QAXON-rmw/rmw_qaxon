@@ -898,47 +898,64 @@ fn header_content_type(headers: &str) -> Option<String> {
     None
 }
 
-fn pkcs7_has_signers(der: &[u8]) -> bool {
+/// Inspect SignedData layout as `(has_signers, detached)`. Parse failures
+/// return `(true, false)` conservatively so the caller fails closed.
+fn pkcs7_layout(der: &[u8]) -> (bool, bool) {
     use crate::der::{read_exact_tlv, read_tlv};
     let Ok(outer) = read_exact_tlv(der, 0x30, "PKCS#7 ContentInfo") else {
-        return true;
+        return (true, false);
     };
     let mut pos = 0;
     if read_tlv(outer.content, &mut pos, "ContentInfo type").is_err() {
-        return true;
+        return (true, false);
     }
     let Ok(wrapper) = read_tlv(outer.content, &mut pos, "ContentInfo content") else {
-        return true;
+        return (true, false);
     };
     if wrapper.tag != 0xa0 {
-        return false;
+        return (false, false);
     }
     let Ok(signed_data) = read_exact_tlv(wrapper.content, 0x30, "SignedData") else {
-        return true;
+        return (true, false);
     };
     let mut sdp = 0;
     if read_tlv(signed_data.content, &mut sdp, "version").is_err()
         || read_tlv(signed_data.content, &mut sdp, "digestAlgorithms").is_err()
-        || read_tlv(signed_data.content, &mut sdp, "encapContentInfo").is_err()
     {
-        return true;
+        return (true, false);
     }
+    let Ok(encap) = read_tlv(signed_data.content, &mut sdp, "encapContentInfo") else {
+        return (true, false);
+    };
+    if encap.tag != 0x30 {
+        return (true, false);
+    }
+    // encapContentInfo ::= SEQUENCE { eContentType OID,
+    //                                   eContent [0] EXPLICIT OCTET STRING OPTIONAL }
+    let detached = {
+        let mut ep = 0;
+        if read_tlv(encap.content, &mut ep, "eContentType").is_err() {
+            return (true, false);
+        }
+        ep == encap.content.len()
+    };
     if sdp < signed_data.content.len()
         && signed_data.content[sdp] == 0xa0
         && read_tlv(signed_data.content, &mut sdp, "certificates").is_err()
     {
-        return true;
+        return (true, false);
     }
     if sdp < signed_data.content.len()
         && signed_data.content[sdp] == 0xa1
         && read_tlv(signed_data.content, &mut sdp, "crls").is_err()
     {
-        return true;
+        return (true, false);
     }
-    match read_tlv(signed_data.content, &mut sdp, "signerInfos") {
+    let has_signers = match read_tlv(signed_data.content, &mut sdp, "signerInfos") {
         Ok(signer_infos) if signer_infos.tag == 0x31 => !signer_infos.content.is_empty(),
         _ => true,
-    }
+    };
+    (has_signers, detached)
 }
 
 fn verify_pkcs7_signers(
@@ -950,7 +967,7 @@ fn verify_pkcs7_signers(
     let der = p7
         .to_der()
         .map_err(|error| format!("encode {label} PKCS#7 for signer check: {error}"))?;
-    let has_signers = pkcs7_has_signers(&der);
+    let (has_signers, detached) = pkcs7_layout(&der);
     let signers = p7.signers(certs, Pkcs7Flags::empty());
     let signers = match signers {
         Ok(signers) => signers,
@@ -972,9 +989,14 @@ fn verify_pkcs7_signers(
         .map_err(|error| format!("create {label} empty PKCS#7 store: {error}"))?
         .build();
     let flags = Pkcs7Flags::NOVERIFY | Pkcs7Flags::BINARY;
-    if p7.verify(certs, &empty_store, None, None, flags).is_err() {
-        // Detached SignedData carries no encapsulated content; verify the
-        // signature against the empty detached payload if present.
+    if let Err(error) = p7.verify(certs, &empty_store, None, None, flags) {
+        if !detached {
+            return Err(format!("verify {label} PKCS#7 signature: {error}"));
+        }
+        // Only detached SignedData (no encapsulated content) is permitted to
+        // verify against the empty payload used by certs-only EST/SCEP
+        // envelopes. A detached signature over non-empty content fails the
+        // cryptographic check against the empty payload.
         p7.verify(certs, &empty_store, Some(&[]), None, flags)
             .map_err(|error| format!("verify {label} PKCS#7 signature: {error}"))?;
     }
@@ -3425,5 +3447,80 @@ mod tests {
             std::slice::from_ref(&leaf)
         )
         .is_err());
+    }
+
+    #[test]
+    fn acme_account_key_requires_strict_permissions_and_rejects_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+        let old_strict = std::env::var_os("QAXON_STRICT_KEY_PERMISSIONS");
+        std::env::remove_var("QAXON_STRICT_KEY_PERMISSIONS");
+        let dir =
+            std::env::temp_dir().join(format!("qaxon_acme_key_perm_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key_path = dir.join("account.key");
+        load_or_create_acme_account_key(&key_path).unwrap();
+        assert_eq!(
+            std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            load_or_create_acme_account_key(&key_path).is_err(),
+            "group/world-readable ACME account keys must be rejected by default"
+        );
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.join("account-link.key");
+        std::os::unix::fs::symlink(&key_path, &link).unwrap();
+        assert!(
+            load_or_create_acme_account_key(&link).is_err(),
+            "symlinked ACME account keys must be rejected"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        match old_strict {
+            Some(value) => std::env::set_var("QAXON_STRICT_KEY_PERMISSIONS", value),
+            None => std::env::remove_var("QAXON_STRICT_KEY_PERMISSIONS"),
+        }
+    }
+
+    #[test]
+    fn detached_pkcs7_signature_over_non_empty_payload_is_rejected() {
+        let leaf_key = generate_key().unwrap();
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", "certs-only-test").unwrap();
+        let name = name.build();
+        let mut builder = X509Builder::new().unwrap();
+        builder.set_version(2).unwrap();
+        builder.set_subject_name(&name).unwrap();
+        builder.set_issuer_name(&name).unwrap();
+        builder.set_pubkey(&leaf_key).unwrap();
+        builder
+            .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        builder
+            .set_not_after(&Asn1Time::days_from_now(30).unwrap())
+            .unwrap();
+        builder.sign(&leaf_key, MessageDigest::sha256()).unwrap();
+        let leaf = builder.build();
+        let certs = Stack::new().unwrap();
+        let p7 = openssl::pkcs7::Pkcs7::sign(
+            &leaf,
+            &leaf_key,
+            &certs,
+            b"non-empty detached payload",
+            openssl::pkcs7::Pkcs7Flags::BINARY | openssl::pkcs7::Pkcs7Flags::DETACHED,
+        )
+        .unwrap();
+        let der = p7.to_der().unwrap();
+        let body = base64::engine::general_purpose::STANDARD.encode(der);
+        assert!(
+            decode_enrollment_response(
+                body.as_bytes(),
+                PkiProtocol::Est,
+                std::slice::from_ref(&leaf)
+            )
+            .is_err(),
+            "detached SignedData over non-empty content must not verify against the empty certs-only payload"
+        );
     }
 }

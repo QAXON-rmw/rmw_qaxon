@@ -98,7 +98,9 @@ AES-256-GCM with a per-user or per-enclave key. See
   `QAXON_TLS_KEY_PROVIDER=mldsa`; the default PKI flow still generates/uses
   P-256 certificates, and ML-DSA certificate verification does not use the
   OpenSSL CRL/OCSP path (it fails closed if classical revocation material is
-  requested).
+  requested). Self-issued ML-DSA trust anchors must present a valid
+  self-signature; pinned cross-signed roots are accepted as explicit trust
+  anchors without chasing their external issuer.
 - **Revocation and rotation bounds.** Configured/delta CRLs, stapled/online
   OCSP, hosted OCSP responder, signed push revocation, event-driven TLS/keystore
   reload, and periodic forced reauthentication are implemented. Pinned-only mode
@@ -115,7 +117,10 @@ AES-256-GCM with a per-user or per-enclave key. See
   transports. Physical hardware, production services, and separate service
   UIDs/namespaces for same-UID isolation remain deployment components;
   `QAXON_HARDEN_PROCESS=1`/`QAXON_REQUIRE_UID_ISOLATION=1` provide process
-  hardening and an explicit fail-closed same-UID peer check helper.
+  hardening and enforce fail-closed same-UID peer checks at daemon local-node
+  registration/restore, broker attach, and session daemon connection (directly
+  mapped SHM rings and network/direct-session peers still require deployment
+  UID/namespace isolation).
 - **Same-UID SHM isolation is not a cryptographic enclave boundary.** Keystore
   key files are readable by processes running as the same Unix user, and those
   processes can map rings or override the enclave selector. Metadata encryption
@@ -145,9 +150,11 @@ AES-256-GCM with a per-user or per-enclave key. See
   tags (`publish_with_tags` / `qaxon_session_publish_with_tags`, authenticated
   and encrypted in SHM and rechecked on take), and dynamic partition/data-tag
   QoS (`QAXON_DDS_DYNAMIC_PARTITIONS=1` with runtime session/C APIs). Standard
-  ROS 2 QoS has no partition field; per-sample tags fail closed when remote or
-  broker transport would otherwise drop them, and partitions require the
-  dynamic mode (static topic-hash namespaces else require endpoint restart).
+  ROS 2 QoS has no partition field; per-sample tags are local-SHM-only and work
+  in gateway sessions when no remote subscriber matches, while remote/broker
+  tagged publication fails closed (the broker also refuses to forward tagged
+  samples to remote hosts). Partitions require the dynamic mode (static
+  topic-hash namespaces else require endpoint restart).
 - **Remote audit anchoring has bounded delivery.** Local audit files are
   hash/HMAC-chained and remotely anchored events carry the same chain; remote
   delivery is asynchronous, bearer-token/HMAC authenticated, bounded, retried

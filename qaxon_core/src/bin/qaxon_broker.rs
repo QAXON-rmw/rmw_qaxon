@@ -490,6 +490,12 @@ fn main() -> Result<(), String> {
         let shm = Arc::new(
             ShmDiscovery::open(&shm_name()).map_err(|e| format!("open discovery shm: {e}"))?,
         );
+        if qaxon_core::hardening::uid_isolation_required() && shm.header().daemon_pid != 0 {
+            qaxon_core::hardening::verify_peer_uid_isolation(
+                shm.header().daemon_pid,
+                "broker local daemon",
+            )?;
+        }
 
         // Inbound remote frames are injected into the matching local ring.
         let debug_inject = std::env::var("QAXON_BROKER_DEBUG").is_ok_and(|v| v == "1");

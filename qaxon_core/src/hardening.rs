@@ -125,6 +125,11 @@ pub fn harden_process(
     Ok(())
 }
 
+/// True when fail-closed same-UID peer rejection is requested.
+pub fn uid_isolation_required() -> bool {
+    env_flag("QAXON_REQUIRE_UID_ISOLATION")
+}
+
 /// Apply process hardening when `QAXON_HARDEN_PROCESS=1`. Returns true when
 /// hardening was applied.
 pub fn harden_process_from_env() -> Result<bool, String> {

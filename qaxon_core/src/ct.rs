@@ -4,7 +4,10 @@
 //! QAXON verifies SCTs embedded in X.509 certificates against operator-pinned
 //! CT log public keys (`QAXON_CT_LOG_TRUST_FILE`). SCT signatures are checked
 //! over the reconstructed precertificate TBSCertificate with the embedded SCT
-//! extension removed, as required by RFC 6962. `QAXON_CT_REQUIRE=1` fails
+//! extension removed, as required by RFC 6962. (RFC 6962 section 3.2 defines
+//! the `PreCert.tbs_certificate` as the precertificate TBSCertificate without
+//! the poison extension, so it is reconstructed from the final certificate by
+//! deleting the SCT extension; no poison extension is added.) `QAXON_CT_REQUIRE=1` fails
 //! closed when a server certificate lacks the configured number of valid
 //! trusted SCTs.
 
@@ -16,11 +19,16 @@ use base64::Engine as _;
 use openssl::hash::{hash, MessageDigest};
 use openssl::pkey::{Id as KeyId, PKey};
 use openssl::sign::Verifier;
+use openssl::x509::X509;
 
 use crate::der::{read_exact_tlv, read_tlv, sequence, tlv, DerTlv};
 
 /// OID 1.3.6.1.4.1.11129.2.4.2 (Certificate Transparency embedded SCT list).
 const SCT_EXTENSION_OID: &[u8] = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0xd6, 0x79, 0x02, 0x04, 0x02];
+/// OID 2.5.29.35 (Authority Key Identifier).
+const AKI_EXTENSION_OID: &[u8] = &[0x55, 0x1d, 0x23];
+/// OID 2.5.29.14 (Subject Key Identifier).
+const SKI_EXTENSION_OID: &[u8] = &[0x55, 0x1d, 0x0e];
 const MAX_CT_TRUST_FILE_BYTES: usize = 1024 * 1024;
 const MAX_SCTS_PER_CERT: usize = 16;
 const MAX_SCT_SIGNATURE_BYTES: usize = 16 * 1024;
@@ -167,6 +175,79 @@ impl<'a> ParsedCertificate<'a> {
             return Err("invalid subjectPublicKeyInfo tag".into());
         }
         Ok(spki.raw.to_vec())
+    }
+
+    fn extension_value(&self, target_oid: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        let mut found = None;
+        for field in &self.fields {
+            if field.tag != 0xa3 {
+                continue;
+            }
+            let extensions = read_exact_tlv(field.content, 0x30, "Extensions")?;
+            let mut pos = 0;
+            while pos < extensions.content.len() {
+                let ext = read_tlv(extensions.content, &mut pos, "Extension")?;
+                if ext.tag != 0x30 {
+                    return Err("invalid certificate Extension tag".into());
+                }
+                let mut xpos = 0;
+                let oid = read_tlv(ext.content, &mut xpos, "extnID")?;
+                if oid.tag != 0x06 {
+                    return Err("invalid certificate extension OID".into());
+                }
+                let mut next = read_tlv(ext.content, &mut xpos, "extension value")?;
+                if next.tag == 0x01 {
+                    if next.content.len() != 1 {
+                        return Err("invalid extension critical boolean".into());
+                    }
+                    next = read_tlv(ext.content, &mut xpos, "extnValue")?;
+                }
+                if next.tag != 0x04 || xpos != ext.content.len() {
+                    return Err("invalid certificate extension value".into());
+                }
+                if oid.content == target_oid {
+                    if found.is_some() {
+                        return Err("certificate contains duplicate extension".into());
+                    }
+                    found = Some(next.content.to_vec());
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    fn authority_key_identifier(&self) -> Result<Option<Vec<u8>>, String> {
+        let Some(value) = self.extension_value(AKI_EXTENSION_OID)? else {
+            return Ok(None);
+        };
+        let aki = read_exact_tlv(&value, 0x30, "AuthorityKeyIdentifier")?;
+        let mut pos = 0;
+        let mut key_identifier = None;
+        while pos < aki.content.len() {
+            let field = read_tlv(aki.content, &mut pos, "AuthorityKeyIdentifier field")?;
+            match field.tag {
+                0x80 => {
+                    if key_identifier.is_some() || field.content.is_empty() {
+                        return Err("invalid AuthorityKeyIdentifier keyIdentifier".into());
+                    }
+                    key_identifier = Some(field.content.to_vec());
+                }
+                0xa1 | 0x82 => {}
+                _ => return Err("invalid AuthorityKeyIdentifier field tag".into()),
+            }
+        }
+        Ok(key_identifier)
+    }
+
+    fn subject_key_identifier(&self) -> Result<Option<Vec<u8>>, String> {
+        let Some(value) = self.extension_value(SKI_EXTENSION_OID)? else {
+            return Ok(None);
+        };
+        let ski = read_exact_tlv(&value, 0x04, "SubjectKeyIdentifier")?;
+        if ski.content.is_empty() {
+            return Err("empty SubjectKeyIdentifier".into());
+        }
+        Ok(Some(ski.content.to_vec()))
     }
 }
 
@@ -497,13 +578,57 @@ fn find_issuer_certificate<'a>(
     if issuer_raw == subject_raw {
         return Err("self-signed leaf certificates are not valid CT precertificate issuers".into());
     }
+    let aki = leaf.authority_key_identifier()?;
+    let mut matching_subject: Vec<(&'a [u8], ParsedCertificate<'a>)> = Vec::new();
     for candidate in intermediates.iter().chain(roots.iter()) {
         let parsed = ParsedCertificate::parse(candidate)?;
         if parsed.subject_raw()? == issuer_raw {
-            return Ok(candidate.as_slice());
+            matching_subject.push((candidate.as_slice(), parsed));
         }
     }
-    Err("no issuer certificate available for embedded SCT verification".into())
+    if matching_subject.is_empty() {
+        return Err("no issuer certificate available for embedded SCT verification".into());
+    }
+    if let Some(key_id) = aki {
+        for (candidate, parsed) in &matching_subject {
+            if parsed
+                .subject_key_identifier()?
+                .is_some_and(|ski| ski == key_id)
+            {
+                return Ok(candidate);
+            }
+        }
+        return Err(
+            "no issuer certificate matches the leaf Authority Key Identifier for embedded SCT verification"
+                .into(),
+        );
+    }
+    if matching_subject.len() == 1 {
+        return Ok(matching_subject[0].0);
+    }
+    // Multiple certificates share the issuer name and the leaf has no AKI.
+    // Disambiguate only when exactly one candidate verifies the leaf signature.
+    let leaf_x509 = X509::from_der(leaf_der)
+        .map_err(|error| format!("parse leaf certificate for issuer selection: {error}"))?;
+    let mut verifying: Vec<&'a [u8]> = Vec::new();
+    for (candidate, _) in &matching_subject {
+        let Ok(x509) = X509::from_der(candidate) else {
+            continue;
+        };
+        let Ok(public) = x509.public_key() else {
+            continue;
+        };
+        if leaf_x509.verify(&public).unwrap_or(false) {
+            verifying.push(candidate);
+        }
+    }
+    if verifying.len() == 1 {
+        return Ok(verifying[0]);
+    }
+    Err(
+        "multiple issuer certificates match the leaf issuer name and none uniquely verifies it"
+            .into(),
+    )
 }
 
 /// Verify a certificate's embedded SCTs using an explicit policy.

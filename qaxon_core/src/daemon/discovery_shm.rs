@@ -909,10 +909,7 @@ pub fn topic_entry_qos_compatible(pub_entry: &TopicEntry, sub_entry: &TopicEntry
     // topic hash stable and re-evaluates matching through this check.
     let pub_partitions = pub_entry.dds_partition_list();
     let sub_partitions = sub_entry.dds_partition_list();
-    if !pub_partitions
-        .iter()
-        .any(|partition| sub_partitions.contains(partition))
-    {
+    if !crate::security_config::dds_partition_lists_match(&pub_partitions, &sub_partitions) {
         return false;
     }
     if pub_entry.qos_reliability == 0 && sub_entry.qos_reliability == 1 {

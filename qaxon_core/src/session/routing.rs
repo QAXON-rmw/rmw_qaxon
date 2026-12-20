@@ -383,6 +383,24 @@ impl Session {
         (hosts.into_iter().collect(), reliable)
     }
 
+    /// True when the local publisher's topic has any remote subscriber route
+    /// (cached QUIC route or live discovery-daemon match).
+    pub(crate) fn has_remote_subscribers_for_topic(&self, topic_hash: TopicHash) -> bool {
+        if self
+            .remote_routes
+            .lock()
+            .unwrap()
+            .get(&topic_hash)
+            .is_some_and(|routes| !routes.is_empty())
+        {
+            return true;
+        }
+        if self.daemon_shm.is_none() {
+            return false;
+        }
+        !self.direct_remote_hosts(topic_hash).0.is_empty()
+    }
+
     /// Remote subscriber sessions that can receive `topic_hash` directly.
     ///
     /// A host is eligible only when it has no registered publisher for the same

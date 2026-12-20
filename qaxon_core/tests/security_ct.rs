@@ -12,7 +12,8 @@ use openssl::nid::Nid;
 use openssl::pkey::{PKey, Private};
 use openssl::sign::Signer;
 use openssl::x509::extension::{
-    BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectAlternativeName,
+    AuthorityKeyIdentifier, BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectAlternativeName,
+    SubjectKeyIdentifier,
 };
 use openssl::x509::{X509Builder, X509Extension, X509NameBuilder, X509};
 use qaxon_core::ct::{
@@ -81,7 +82,10 @@ fn read_tlv<'a>(data: &'a [u8], pos: &mut usize) -> (u8, &'a [u8], &'a [u8]) {
     (tag, content, &data[start..*pos])
 }
 
-fn cert_tbs_without_sct(cert_der: &[u8]) -> Vec<u8> {
+const SCT_OID_DER: &[u8] = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0xd6, 0x79, 0x02, 0x04, 0x02];
+const POISON_OID_DER: &[u8] = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0xd6, 0x79, 0x02, 0x04, 0x03];
+
+fn cert_tbs_without_extension(cert_der: &[u8], remove_oid: &[u8]) -> Vec<u8> {
     let mut pos = 0;
     let (_, cert_content, _) = read_tlv(cert_der, &mut pos);
     let mut cpos = 0;
@@ -103,13 +107,10 @@ fn cert_tbs_without_sct(cert_der: &[u8]) -> Vec<u8> {
         let mut epos = 0;
         let mut kept = Vec::new();
         while epos < exts_seq.len() {
-            let before = epos;
             let (_, ext_content, raw_ext) = read_tlv(exts_seq, &mut epos);
-            let _ = ext_content;
             let mut xpos = 0;
-            let (_, oid, _) = read_tlv(raw_ext, &mut xpos);
-            if oid == [0x2b, 0x06, 0x01, 0x04, 0x01, 0xd6, 0x79, 0x02, 0x04, 0x02] {
-                let _ = before;
+            let (_, oid, _) = read_tlv(ext_content, &mut xpos);
+            if oid == remove_oid {
                 continue;
             }
             kept.extend_from_slice(raw_ext);
@@ -120,6 +121,10 @@ fn cert_tbs_without_sct(cert_der: &[u8]) -> Vec<u8> {
         }
     }
     der_tlv(0x30, &rebuilt)
+}
+
+fn cert_tbs_without_sct(cert_der: &[u8]) -> Vec<u8> {
+    cert_tbs_without_extension(cert_der, SCT_OID_DER)
 }
 
 fn make_ca() -> (PKey<Private>, X509) {
@@ -194,6 +199,29 @@ fn build_leaf_template(
     template: &LeafTemplate,
     sct_extension_contents: Option<&[u8]>,
 ) -> X509 {
+    build_leaf_template_with_options(
+        ca_key,
+        ca,
+        leaf_key,
+        template,
+        sct_extension_contents,
+        false,
+        |_| {},
+    )
+}
+
+fn build_leaf_template_with_options<F>(
+    ca_key: &PKey<Private>,
+    ca: &X509,
+    leaf_key: &PKey<Private>,
+    template: &LeafTemplate,
+    sct_extension_contents: Option<&[u8]>,
+    include_aki: bool,
+    append_extra: F,
+) -> X509
+where
+    F: FnOnce(&mut X509Builder),
+{
     let mut name = X509NameBuilder::new().unwrap();
     name.append_entry_by_text("CN", "qaxon").unwrap();
     let name = name.build();
@@ -232,6 +260,14 @@ fn build_leaf_template(
         .build(&builder.x509v3_context(Some(ca), None))
         .unwrap();
     builder.append_extension(san).unwrap();
+    if include_aki {
+        let aki = AuthorityKeyIdentifier::new()
+            .keyid(true)
+            .build(&builder.x509v3_context(Some(ca), None))
+            .unwrap();
+        builder.append_extension(aki).unwrap();
+    }
+    append_extra(&mut builder);
     if let Some(contents) = sct_extension_contents {
         let oid = Asn1Object::from_str("1.3.6.1.4.1.11129.2.4.2").unwrap();
         let octets = Asn1OctetString::new_from_bytes(contents).unwrap();
@@ -246,18 +282,53 @@ fn build_leaf_without_sct(ca_key: &PKey<Private>, ca: &X509, leaf_key: &PKey<Pri
     build_leaf_template(ca_key, ca, leaf_key, &LeafTemplate::new(), None)
 }
 
-/// Build a precertificate with the same fields as `build_leaf_without_sct`
-/// and an embedded SCT list signed by `log_key` over the precertificate TBS.
-fn make_leaf_with_sct(
-    ca_key: &PKey<Private>,
-    ca: &X509,
-    leaf_key: &PKey<Private>,
-    log_key: &PKey<Private>,
-) -> (X509, Vec<u8>) {
-    let template = LeafTemplate::new();
-    let precert = build_leaf_template(ca_key, ca, leaf_key, &template, None);
-    let precert_der = precert.to_der().unwrap();
-    let tbs = cert_tbs_without_sct(&precert_der);
+fn make_ca_with_subject_ski(cn: &str) -> (PKey<Private>, X509) {
+    let key = new_key();
+    let mut name = X509NameBuilder::new().unwrap();
+    name.append_entry_by_text("CN", cn).unwrap();
+    let name = name.build();
+    let serial = BigNum::from_u32(NEXT_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+        .unwrap()
+        .to_asn1_integer()
+        .unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let mut builder = X509Builder::new().unwrap();
+    builder.set_version(2).unwrap();
+    builder.set_serial_number(&serial).unwrap();
+    builder.set_subject_name(&name).unwrap();
+    builder.set_issuer_name(&name).unwrap();
+    builder.set_pubkey(&key).unwrap();
+    builder
+        .set_not_before(&Asn1Time::from_unix(now - 86400).unwrap())
+        .unwrap();
+    builder
+        .set_not_after(&Asn1Time::from_unix(now + 3650 * 86400).unwrap())
+        .unwrap();
+    builder
+        .append_extension(BasicConstraints::new().critical().ca().build().unwrap())
+        .unwrap();
+    builder
+        .append_extension(
+            KeyUsage::new()
+                .critical()
+                .key_cert_sign()
+                .crl_sign()
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+    let ski = SubjectKeyIdentifier::new()
+        .build(&builder.x509v3_context(None, None))
+        .unwrap();
+    builder.append_extension(ski).unwrap();
+    builder.sign(&key, MessageDigest::sha256()).unwrap();
+    (key, builder.build())
+}
+
+fn sct_extension_for_tbs(ca: &X509, log_key: &PKey<Private>, tbs: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let issuer_spki = ca.public_key().unwrap().public_key_to_der().unwrap();
     let issuer_key_hash = hash(MessageDigest::sha256(), &issuer_spki).unwrap();
     let log_spki = log_key.public_key_to_der().unwrap();
@@ -272,7 +343,7 @@ fn make_leaf_with_sct(
     signed_input.extend_from_slice(&timestamp_ms.to_be_bytes());
     signed_input.extend_from_slice(&1u16.to_be_bytes()); // precert_entry
     signed_input.extend_from_slice(issuer_key_hash.as_ref());
-    signed_input.extend_from_slice(&tbs);
+    signed_input.extend_from_slice(tbs);
     signed_input.extend_from_slice(&0u16.to_be_bytes()); // empty extensions
     let mut signer = Signer::new(MessageDigest::sha256(), log_key).unwrap();
     signer.update(&signed_input).unwrap();
@@ -294,6 +365,20 @@ fn make_leaf_with_sct(
     tls_list.extend_from_slice(&sct_list);
     // X.509 extension value for CT is a DER OCTET STRING wrapping the TLS list.
     let ext_contents = der_tlv(0x04, &tls_list);
+    (ext_contents, log_spki)
+}
+
+fn make_leaf_with_sct(
+    ca_key: &PKey<Private>,
+    ca: &X509,
+    leaf_key: &PKey<Private>,
+    log_key: &PKey<Private>,
+) -> (X509, Vec<u8>) {
+    let template = LeafTemplate::new();
+    let precert = build_leaf_template(ca_key, ca, leaf_key, &template, None);
+    let precert_der = precert.to_der().unwrap();
+    let tbs = cert_tbs_without_sct(&precert_der);
+    let (ext_contents, log_spki) = sct_extension_for_tbs(ca, log_key, &tbs);
     let leaf = build_leaf_template(ca_key, ca, leaf_key, &template, Some(&ext_contents));
     let leaf_der = leaf.to_der().unwrap();
     let parsed = parse_embedded_scts(&leaf_der).unwrap();
@@ -402,4 +487,136 @@ fn embedded_sct_verifies_against_pinned_log_and_enforces_policy() {
     let last = bad.signature.len() - 1;
     bad.signature[last] ^= 1;
     assert!(verify_precert_sct(&leaf_der, &ca.to_der().unwrap(), &bad, &log_spki).is_err());
+}
+
+#[test]
+fn real_shaped_poison_precertificate_tbs_reconstruction_verifies() {
+    let dir = temp_dir("poison");
+    let (ca_key, ca) = make_ca();
+    let leaf_key = new_key();
+    let log_key = new_key();
+    let template = LeafTemplate::new();
+
+    // RFC 6962 precertificate: end-entity TBS plus critical poison extension
+    // whose extnValue contains DER NULL. The PreCert.tbs_certificate signed by
+    // the CT log omits the poison extension, matching final TBS - SCT ext.
+    let precert = build_leaf_template_with_options(
+        &ca_key,
+        &ca,
+        &leaf_key,
+        &template,
+        None,
+        false,
+        |builder| {
+            let oid = Asn1Object::from_str("1.3.6.1.4.1.11129.2.4.3").unwrap();
+            let null = Asn1OctetString::new_from_bytes(&[0x05, 0x00]).unwrap();
+            let poison = X509Extension::new_from_der(&oid, true, &null).unwrap();
+            builder.append_extension(poison).unwrap();
+        },
+    );
+    let precert_der = precert.to_der().unwrap();
+    assert!(precert_der
+        .windows(POISON_OID_DER.len())
+        .any(|window| window == POISON_OID_DER));
+    let precert_tbs_without_poison = cert_tbs_without_extension(&precert_der, POISON_OID_DER);
+    let (ext_contents, log_spki) =
+        sct_extension_for_tbs(&ca, &log_key, &precert_tbs_without_poison);
+    let leaf = build_leaf_template_with_options(
+        &ca_key,
+        &ca,
+        &leaf_key,
+        &template,
+        Some(&ext_contents),
+        false,
+        |_| {},
+    );
+    let leaf_der = leaf.to_der().unwrap();
+    assert!(!leaf_der
+        .windows(POISON_OID_DER.len())
+        .any(|window| window == POISON_OID_DER));
+    assert_eq!(cert_tbs_without_sct(&leaf_der), precert_tbs_without_poison);
+
+    let log_id = hex(&hash(MessageDigest::sha256(), &log_spki).unwrap());
+    let trust = write_trust(&dir, &[(&log_id, &log_spki)]);
+    let policy = CtPolicy {
+        require: true,
+        min_scts: 1,
+        trust_file: Some(trust),
+        require_client: false,
+        max_timestamp_skew_secs: 300,
+    };
+    let ca_der = ca.to_der().unwrap();
+    assert_eq!(
+        verify_certificate_ct_with_policy(&leaf_der, &[], std::slice::from_ref(&ca_der), &policy)
+            .unwrap(),
+        1
+    );
+    let parsed = parse_embedded_scts(&leaf_der).unwrap();
+    verify_precert_sct(&leaf_der, &ca_der, &parsed[0], &log_spki).unwrap();
+}
+
+#[test]
+fn issuer_selection_uses_authority_key_identifier_for_cross_signed_subjects() {
+    let dir = temp_dir("aki");
+    let (wrong_ca_key, wrong_ca) = make_ca_with_subject_ski("CT Cross CA");
+    let (right_ca_key, right_ca) = make_ca_with_subject_ski("CT Cross CA");
+    let _ = wrong_ca_key;
+    let leaf_key = new_key();
+    let log_key = new_key();
+    let template = LeafTemplate::new();
+    let precert = build_leaf_template_with_options(
+        &right_ca_key,
+        &right_ca,
+        &leaf_key,
+        &template,
+        None,
+        true,
+        |_| {},
+    );
+    let precert_der = precert.to_der().unwrap();
+    let tbs = cert_tbs_without_sct(&precert_der);
+    let (ext_contents, log_spki) = sct_extension_for_tbs(&right_ca, &log_key, &tbs);
+    let leaf = build_leaf_template_with_options(
+        &right_ca_key,
+        &right_ca,
+        &leaf_key,
+        &template,
+        Some(&ext_contents),
+        true,
+        |_| {},
+    );
+    let leaf_der = leaf.to_der().unwrap();
+    let wrong_ca_der = wrong_ca.to_der().unwrap();
+    let right_ca_der = right_ca.to_der().unwrap();
+    let log_id = hex(&hash(MessageDigest::sha256(), &log_spki).unwrap());
+    let trust = write_trust(&dir, &[(&log_id, &log_spki)]);
+    let policy = CtPolicy {
+        require: true,
+        min_scts: 1,
+        trust_file: Some(trust),
+        require_client: false,
+        max_timestamp_skew_secs: 300,
+    };
+    // Both CAs share the same subject DN; the wrong one is listed first.
+    // Without AKI matching the first subject match would be selected and the
+    // SCT issuer_key_hash check would fail.
+    assert_eq!(
+        verify_certificate_ct_with_policy(
+            &leaf_der,
+            std::slice::from_ref(&wrong_ca_der),
+            std::slice::from_ref(&right_ca_der),
+            &policy
+        )
+        .unwrap(),
+        1
+    );
+    // Offering only the other cross-signed CA fails closed.
+    let error = verify_certificate_ct_with_policy(
+        &leaf_der,
+        &[],
+        std::slice::from_ref(&wrong_ca_der),
+        &policy,
+    )
+    .unwrap_err();
+    assert!(error.contains("Authority Key Identifier"), "{error}");
 }

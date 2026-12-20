@@ -1318,6 +1318,20 @@ fn process_pending_registrations(
     for i in 0..node_table.len() {
         let state = node_table[i].state.load(Ordering::Acquire);
         if state == 1 {
+            if qaxon_core::hardening::uid_isolation_required() && node_table[i].pid > 0 {
+                if let Err(error) = qaxon_core::hardening::verify_peer_uid_isolation(
+                    node_table[i].pid,
+                    "daemon local node registration",
+                ) {
+                    eprintln!("qaxon_daemon: rejected local node registration: {error}");
+                    node_table[i].state.store(3, Ordering::Release); // Leaving
+                    node_table[i].response_gen.fetch_add(1, Ordering::Release);
+                    futex_wake(&node_table[i].response_gen);
+                    shm.header().generation.fetch_add(1, Ordering::Release);
+                    topology_changed.store(true, Ordering::Release);
+                    continue;
+                }
+            }
             // Pending -> Active
             node_table[i].state.store(2, Ordering::Release);
             topology_changed.store(true, Ordering::Release);
@@ -2502,7 +2516,14 @@ fn main() {
                 let keep = entry.daemon_origin == 0
                     && state != 0
                     && state != 3
-                    && is_process_alive(entry.pid, entry.proc_starttime);
+                    && is_process_alive(entry.pid, entry.proc_starttime)
+                    && (!qaxon_core::hardening::uid_isolation_required()
+                        || entry.pid == 0
+                        || qaxon_core::hardening::verify_peer_uid_isolation(
+                            entry.pid,
+                            "daemon restored local session",
+                        )
+                        .is_ok());
                 if keep {
                     // Force each session to re-read matches after the restart;
                     // remote entries are about to be re-imported.

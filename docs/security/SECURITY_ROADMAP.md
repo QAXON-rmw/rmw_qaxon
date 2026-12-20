@@ -164,7 +164,10 @@ shared-memory protection. The exact claims and residual limits are documented in
   services and secrets, and separate service UIDs/user namespaces for
   same-UID isolation are deployment components. `QAXON_HARDEN_PROCESS=1`
   disables dumpable/ptrace and sets `no_new_privs`; `QAXON_REQUIRE_UID_ISOLATION=1`
-  requires hardening/yama ptrace_scope and rejects same-UID peers. Pinned-only
+  requires hardening/yama ptrace_scope and enforces same-UID peer rejection at
+  daemon local-node registration/restore, broker attach, and session daemon
+  connection (directly mapped SHM rings and network/direct-session peers still
+  require deployment UID/namespace isolation). Pinned-only
   mode without an issuer chain cannot validate CRL/OCSP and fails closed.
 - **Default PKI/TLS signatures and DDS transport limits.** ML-DSA X.509/TLS/CMS
   is opt-in (`QAXON_TLS_KEY_PROVIDER=mldsa`); default PKI generates P-256 keys
@@ -172,7 +175,9 @@ shared-memory protection. The exact claims and residual limits are documented in
   checks (fails closed if configured). Standard ROS 2 QoS has no partition or
   per-sample-tag fields, so dynamic partitions (`QAXON_DDS_DYNAMIC_PARTITIONS=1`)
   and per-sample tags use QAXON extension APIs/C ABI; per-sample tags are local
-  SHM only and fail closed when remote/broker transport is active. Static
+  SHM only (local-only publishes work in gateway sessions when no remote
+  subscriber matches) and fail closed when remote/broker subscribers would
+  otherwise receive a tagless sample. Static
   `QAXON_DDS_PARTITION`/`QAXON_DDS_DATA_TAGS` changes outside dynamic mode still
   require endpoint restart.
 - **Zero-config classic mode.** Kept for local experiments and benchmarks with a

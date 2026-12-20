@@ -166,6 +166,24 @@ fn ml_dsa_x509_chain_and_cms_verify_and_fail_closed() {
         false
     )
     .is_err());
+    // A self-issued trust anchor with an invalid self-signature fails closed
+    // even when the leaf signature verifies against its public key.
+    let mut tampered_root = ca_cert.clone();
+    let root_last = tampered_root.len() - 1;
+    tampered_root[root_last] ^= 0x01;
+    let root_error = verify_ml_dsa_server_chain(
+        &leaf_cert,
+        &[],
+        std::slice::from_ref(&tampered_root),
+        "qaxon",
+        now,
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        root_error.contains("self-signed trust anchor signature"),
+        "unexpected error: {root_error}"
+    );
     // A leaf cannot act as an intermediate CA.
     assert!(verify_ml_dsa_server_chain(
         &leaf_cert,

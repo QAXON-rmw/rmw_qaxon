@@ -1227,6 +1227,13 @@ impl Session {
         // layout-compatible mapping instead of falling back to local-only mode.
         let shm = open_live_daemon_shm(DAEMON_START_TIMEOUT)
             .map_err(|e| std::io::Error::other(format!("shm connect: {}", e)))?;
+        if crate::hardening::uid_isolation_required() && shm.header().daemon_pid != 0 {
+            crate::hardening::verify_peer_uid_isolation(
+                shm.header().daemon_pid,
+                "session local daemon",
+            )
+            .map_err(std::io::Error::other)?;
+        }
 
         // 4. Find free slot and register
         let slot = shm
@@ -1302,6 +1309,13 @@ impl Session {
 
         let shm = open_live_daemon_shm(DAEMON_START_TIMEOUT)
             .map_err(|e| std::io::Error::other(format!("shm connect: {}", e)))?;
+        if crate::hardening::uid_isolation_required() && shm.header().daemon_pid != 0 {
+            crate::hardening::verify_peer_uid_isolation(
+                shm.header().daemon_pid,
+                "session local daemon",
+            )
+            .map_err(std::io::Error::other)?;
+        }
         let mut session = Self::new(node_id, domain_id);
         // The session-direct receiver is advertised through the existing
         // `quic_port`/`quic_addrs` node fields. Gateway and legacy hosts do not
@@ -2324,6 +2338,151 @@ mod tests {
         drop(direct);
         cleanup_topic_shm(service_request_topic(sid));
         cleanup_topic_shm(service_response_topic(sid));
+    }
+
+    #[test]
+    fn tagged_publish_is_local_only_and_never_uses_direct_transport() {
+        use crate::broker::transport::BrokerTransport;
+        use crate::daemon::discovery_shm::{ShmDiscovery, TopicEntry};
+        use crate::local::LocalPubSub;
+        use crate::security_mode::{QuicCipher, SecurityMode};
+        use crate::session::direct::{
+            DirectConfig, DirectListener, DirectSessionConfig, DirectSessionSender,
+        };
+        use std::sync::atomic::Ordering;
+
+        let topic_name = format!("/qaxon_tagged_direct_{}", std::process::id());
+        let topic_hash = fxhash(&topic_name);
+        let domain_id = 42;
+        cleanup_domain_topic_shm(domain_id, topic_hash);
+        let mut session = Session::new(0x5e51590, domain_id);
+        let qos = QosProfile::default_command();
+        session
+            .create_publisher(&topic_name, "test_msgs/msg/String", topic_hash, &qos)
+            .unwrap();
+
+        // Remote subscriber + live direct session sender: nontagged large
+        // samples could bypass SHM here, but tagged samples must fail closed
+        // before any direct connection is attempted.
+        let remote_ring_name = format!("tagged_direct_remote_ring_{}", std::process::id());
+        crate::local::remove_ring_storage(&remote_ring_name);
+        let remote_ring = Arc::new(LocalPubSub::new(&remote_ring_name, 8, 4096, false).unwrap());
+        let mut subscriptions = HashMap::new();
+        subscriptions.insert(topic_hash, remote_ring.clone());
+        let config = DirectSessionConfig {
+            transport: BrokerTransport::Quic,
+            security_mode: SecurityMode::Classic,
+            cipher: QuicCipher::Aes256Gcm,
+        };
+        let listener = DirectListener::start_with_config(
+            201,
+            domain_id,
+            Arc::new(Mutex::new(subscriptions)),
+            config,
+            None,
+        )
+        .unwrap();
+        let shm_name = format!("/qaxon_tagged_direct_{}", std::process::id());
+        let _ = ShmDiscovery::destroy(&shm_name);
+        let shm = ShmDiscovery::create(&shm_name, 2, 0).unwrap();
+        {
+            let table = shm.node_table_mut();
+            let local = &mut table[0];
+            local.state.store(2, Ordering::Release);
+            local.domain_id = domain_id;
+            local.node_id = 0x5e51590;
+            local.pub_count = 1;
+            local.published_topics[0] = TopicEntry {
+                hash: topic_hash,
+                qos_reliability: 1,
+                ..Default::default()
+            };
+            let remote = &mut table[1];
+            remote.state.store(2, Ordering::Release);
+            remote.domain_id = domain_id;
+            remote.node_id = 201;
+            remote.daemon_origin = 999;
+            remote.quic_port = listener.port();
+            remote.quic_addr_count = 1;
+            remote.quic_addrs[0] = [127, 0, 0, 1];
+            remote.sub_count = 1;
+            remote.subscribed_topics[0] = TopicEntry {
+                hash: topic_hash,
+                qos_reliability: 1,
+                ..Default::default()
+            };
+        }
+        session.set_daemon_shm(shm, 0, false);
+        session
+            .direct_config
+            .set(Some(DirectConfig {
+                threshold: 0,
+                transport: BrokerTransport::Quic,
+                allow_reliable: false,
+                session_direct: true,
+                bulk_direct: false,
+                service_direct: true,
+            }))
+            .ok()
+            .unwrap();
+        *session.direct_sessions.lock().unwrap() = Some(Arc::new(
+            DirectSessionSender::new(session.node_id, domain_id, config).unwrap(),
+        ));
+        let tags = vec![("zone".to_string(), "A".to_string())];
+        let error = session
+            .publish_with_tags(topic_hash, b"tagged-remote", &tags)
+            .unwrap_err();
+        assert!(error.contains("local-only"), "unexpected error: {error}");
+        let mut out = [0u8; 64];
+        assert!(
+            remote_ring.receive(0, &mut out).is_err(),
+            "tagged publish must not bypass SHM through direct transport"
+        );
+
+        // Remove the remote subscriber: the same gateway-style setup may now
+        // publish tags locally even though the broker wake word is present.
+        {
+            let mut session_without_remote = Session::new(0x5e51591, domain_id);
+            session_without_remote
+                .create_publisher(&topic_name, "test_msgs/msg/String", topic_hash, &qos)
+                .unwrap();
+            let subscription = session_without_remote
+                .create_subscription(&topic_name, "test_msgs/msg/String", topic_hash, &qos)
+                .unwrap();
+            let wake_name = format!("/qaxon_tagged_wake_{}", std::process::id());
+            let wake = crate::broker::wake::BrokerWake::open_or_create(&wake_name).unwrap();
+            session_without_remote.broker_wake = Some(Arc::new(wake));
+            let seq = session_without_remote
+                .publish_with_tags(topic_hash, b"tagged-local", &tags)
+                .unwrap();
+            assert_eq!(
+                session_without_remote
+                    .message_data_tags_for_seq(topic_hash, seq)
+                    .unwrap(),
+                tags
+            );
+            let (size, actual_seq, _) = session_without_remote
+                .receive_next_for_reader(
+                    topic_hash,
+                    subscription.initial_seq,
+                    &mut out,
+                    subscription.reader_token,
+                )
+                .unwrap();
+            assert_eq!(&out[..size], b"tagged-local");
+            assert_eq!(actual_seq, seq);
+            drop(session_without_remote);
+            let c_name = std::ffi::CString::new(wake_name).unwrap();
+            unsafe {
+                libc::shm_unlink(c_name.as_ptr());
+            }
+        }
+
+        drop(listener);
+        drop(session);
+        let _ = ShmDiscovery::destroy(&shm_name);
+        crate::local::remove_ring_storage(&remote_ring_name);
+        cleanup_domain_topic_shm(domain_id, topic_hash);
     }
 
     #[test]

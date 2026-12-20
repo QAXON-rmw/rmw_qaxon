@@ -542,15 +542,18 @@ impl Session {
             return Err("access denied".into());
         }
         if let Some(tags) = sample_tags {
-            if !tags.is_empty()
-                && (self.broker_wake.is_some()
-                    || self.quic_transport.is_some()
-                    || !self.remote_routes.lock().unwrap().is_empty())
-            {
-                return Err(
-                    "per-sample DDS data tags are not supported across remote/broker transport; refusing to publish degraded sample"
-                        .into(),
-                );
+            if !tags.is_empty() {
+                // Per-sample tags are currently carried only by the local SHM
+                // ring. Local-only publication is allowed even in gateway
+                // sessions (broker wake word/transport present) when no remote
+                // subscriber exists; matched remote/broker subscribers fail
+                // closed instead of receiving a tagless sample.
+                if self.has_remote_subscribers_for_topic(topic_hash) {
+                    return Err(
+                        "per-sample DDS data tags are local-only and not supported across remote/broker transport; refusing to publish degraded sample"
+                            .into(),
+                    );
+                }
             }
             let mut map: HashMap<String, String> = tags
                 .iter()
@@ -609,8 +612,12 @@ impl Session {
             .copied();
         let source_qos =
             publisher_qos.map(|qos| SourceQos::from_qos_profile(&QosProfile::from(qos)));
-        if let Some(result) = self.try_direct_publish(topic_hash, data, source_qos, publisher_gid) {
-            return result;
+        if sample_tags.is_none_or(|tags| tags.is_empty()) {
+            if let Some(result) =
+                self.try_direct_publish(topic_hash, data, source_qos, publisher_gid)
+            {
+                return result;
+            }
         }
         let reliable = publisher_qos.is_some_and(|qos| qos.reliability == Reliability::Reliable);
         // Short KEEP_LAST streams are latest-wins. A slow display or inference
@@ -694,59 +701,67 @@ impl Session {
             }
         }
 
-        // Forward to remote subscribers via QUIC
-        if let Some(ref qt) = self.quic_transport {
-            self.sync_daemon_matches();
-            let send_depth = self.publisher_send_depth(topic_hash);
-            // Resolve remote subscribers from the discovery daemon and union
-            // that with the process-local cache. Either source can be
-            // momentarily stale, but a remote publication must not be silently
-            // dropped while one of them still knows a subscriber.
-            let mut peers: Vec<u64> = self
-                .daemon_remote_topic_routes(topic_hash)
-                .into_iter()
-                .map(|(peer_id, _addr)| peer_id)
-                .collect();
-            {
-                let known = self.known_addrs.read().unwrap();
-                let routes = self.remote_routes.lock().unwrap();
-                if let Some(addrs) = routes.get(&topic_hash) {
-                    for addr in addrs {
-                        if let Some((peer_id, _)) = known.iter().find(|(_, a)| **a == *addr) {
-                            if !peers.contains(peer_id) {
-                                peers.push(*peer_id);
+        // Forward to remote subscribers via QUIC. Tagged samples are local-only;
+        // never strip their tag metadata by sending the raw payload remotely.
+        if sample_tags.is_none_or(|tags| tags.is_empty()) {
+            if let Some(ref qt) = self.quic_transport {
+                self.sync_daemon_matches();
+                let send_depth = self.publisher_send_depth(topic_hash);
+                // Resolve remote subscribers from the discovery daemon and union
+                // that with the process-local cache. Either source can be
+                // momentarily stale, but a remote publication must not be silently
+                // dropped while one of them still knows a subscriber.
+                let mut peers: Vec<u64> = self
+                    .daemon_remote_topic_routes(topic_hash)
+                    .into_iter()
+                    .map(|(peer_id, _addr)| peer_id)
+                    .collect();
+                {
+                    let known = self.known_addrs.read().unwrap();
+                    let routes = self.remote_routes.lock().unwrap();
+                    if let Some(addrs) = routes.get(&topic_hash) {
+                        for addr in addrs {
+                            if let Some((peer_id, _)) = known.iter().find(|(_, a)| **a == *addr) {
+                                if !peers.contains(peer_id) {
+                                    peers.push(*peer_id);
+                                }
                             }
                         }
                     }
                 }
-            }
-            // Copy once and share among remote peers.
-            let data_owned = data.to_vec();
-            let orig_size = data.len();
-            let seen_peers = peers.len();
-            for peer_id in peers {
-                let _ =
-                    qt.send_message_reuse(peer_id, topic_hash, data_owned.clone(), seq, send_depth);
-            }
-            if seen_peers > 0 {
-                let c = TRACE_PUB_COUNTER.fetch_add(1, Ordering::Relaxed);
-                if crate::trace::enabled() || c.is_multiple_of(30) {
-                    tracing::info!(target: "qaxon_latency", topic_hash, size = orig_size, peers = seen_peers, "publish_dispatched");
+                // Copy once and share among remote peers.
+                let data_owned = data.to_vec();
+                let orig_size = data.len();
+                let seen_peers = peers.len();
+                for peer_id in peers {
+                    let _ = qt.send_message_reuse(
+                        peer_id,
+                        topic_hash,
+                        data_owned.clone(),
+                        seq,
+                        send_depth,
+                    );
                 }
-                crate::qaxon_trace!(
+                if seen_peers > 0 {
+                    let c = TRACE_PUB_COUNTER.fetch_add(1, Ordering::Relaxed);
+                    if crate::trace::enabled() || c.is_multiple_of(30) {
+                        tracing::info!(target: "qaxon_latency", topic_hash, size = orig_size, peers = seen_peers, "publish_dispatched");
+                    }
+                    crate::qaxon_trace!(
                     "event=remote_route_enqueued topic_hash={} seq={} bytes={} peers={} transport=quic",
                     topic_hash,
                     seq,
                     orig_size,
                     seen_peers
                 );
-            } else {
-                crate::qaxon_trace!(
-                    "event=remote_route_none topic_hash={} seq={} bytes={}",
-                    topic_hash,
-                    seq,
-                    orig_size
-                );
+                } else {
+                    crate::qaxon_trace!(
+                        "event=remote_route_none topic_hash={} seq={} bytes={}",
+                        topic_hash,
+                        seq,
+                        orig_size
+                    );
+                }
             }
         }
 

@@ -540,7 +540,7 @@ impl TcpLinkManager {
                 }
             };
             tune_tcp_stream(&stream);
-            let mut peer_leaf: Option<Vec<u8>> = None;
+            let mut peer_chain: Vec<Vec<u8>> = Vec::new();
             let mut stream: BoxedIo = if let Some(connector) = connector.as_ref() {
                 let server_name = rustls_pki_types::ServerName::try_from(
                     crate::security_config::tls_server_name(),
@@ -551,12 +551,12 @@ impl TcpLinkManager {
                     .await
                 {
                     Ok(Ok(stream)) => {
-                        peer_leaf = stream
+                        peer_chain = stream
                             .get_ref()
                             .1
                             .peer_certificates()
-                            .and_then(|certs| certs.first())
-                            .map(|cert| cert.as_ref().to_vec());
+                            .map(|certs| certs.iter().map(|cert| cert.as_ref().to_vec()).collect())
+                            .unwrap_or_default();
                         Box::new(stream)
                     }
                     Ok(Err(error)) => {
@@ -587,8 +587,9 @@ impl TcpLinkManager {
                     continue;
                 }
             };
-            if let Err(error) = crate::security_config::verify_peer_certificate_der(
-                peer_leaf.as_deref(),
+            if let Err(error) = crate::security_config::verify_peer_certificate_chain_der(
+                peer_chain.first().map(Vec::as_slice),
+                peer_chain.get(1..).unwrap_or(&[]),
                 remote.daemon_id,
                 "TCP broker client identity",
             ) {
@@ -1310,7 +1311,7 @@ impl TcpLinkManager {
         sink: TopicSink,
     ) -> Result<(), String> {
         tune_tcp_stream(&stream);
-        let mut peer_leaf: Option<Vec<u8>> = None;
+        let mut peer_chain: Vec<Vec<u8>> = Vec::new();
         let tls_server = self.tls_server.read().unwrap().clone();
         if self.config.transport == crate::broker::transport::BrokerTransport::TcpTls
             && tls_server.is_none()
@@ -1323,12 +1324,12 @@ impl TcpLinkManager {
                 .await
                 .map_err(|_| "TLS accept timeout".to_string())?
                 .map_err(|error| format!("TLS accept: {error}"))?;
-            peer_leaf = tls_stream
+            peer_chain = tls_stream
                 .get_ref()
                 .1
                 .peer_certificates()
-                .and_then(|certs| certs.first())
-                .map(|cert| cert.as_ref().to_vec());
+                .map(|certs| certs.iter().map(|cert| cert.as_ref().to_vec()).collect())
+                .unwrap_or_default();
             Box::new(tls_stream)
         } else {
             Box::new(stream)
@@ -1338,8 +1339,9 @@ impl TcpLinkManager {
                 .await
                 .map_err(|_| "hello timeout".to_string())?
                 .map_err(|error| format!("hello: {error}"))?;
-        crate::security_config::verify_peer_certificate_der(
-            peer_leaf.as_deref(),
+        crate::security_config::verify_peer_certificate_chain_der(
+            peer_chain.first().map(Vec::as_slice),
+            peer_chain.get(1..).unwrap_or(&[]),
             remote.daemon_id,
             "TCP broker server identity",
         )?;

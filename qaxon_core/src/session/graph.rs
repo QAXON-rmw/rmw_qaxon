@@ -217,10 +217,14 @@ impl Session {
         if name.is_empty() {
             return false;
         }
-        // DDS named partitions are separate namespaces: an endpoint from a
-        // different partition must not appear in this process's graph, and
-        // the stored per-endpoint metadata must agree with the topic hash.
-        if te.dds_partition_list() != crate::security_config::dds_partitions() {
+        // DDS named partitions match when the writer and reader share at
+        // least one partition name (the same intersection semantics used by
+        // the discovery daemon's `topic_entry_qos_compatible`), and the stored
+        // per-endpoint metadata must agree with the topic hash.
+        let local_partitions = crate::security_config::dds_partitions();
+        let entry_partitions = te.dds_partition_list();
+        if !crate::security_config::dds_partition_lists_match(&entry_partitions, &local_partitions)
+        {
             return false;
         }
         if let Some(service) = name.strip_prefix(super::SERVICE_REQUEST_PREFIX) {
@@ -1773,6 +1777,37 @@ mod tests {
         assert_ne!(pubs[0].gid, pubs[1].gid);
         assert_ne!(subs[0].gid, subs[1].gid);
         crate::local::remove_ring_storage(&crate::session::local_channel_name(7, hash));
+    }
+
+    #[test]
+    fn dds_partition_matching_uses_intersection_across_graph_and_daemon() {
+        let mut writer = crate::daemon::discovery_shm::TopicEntry::default();
+        let mut reader = crate::daemon::discovery_shm::TopicEntry::default();
+        writer
+            .set_dds_partitions(&["A".into(), "B".into()])
+            .unwrap();
+        reader
+            .set_dds_partitions(&["B".into(), "C".into()])
+            .unwrap();
+        let writer_partitions = writer.dds_partition_list();
+        let reader_partitions = reader.dds_partition_list();
+        assert!(crate::security_config::dds_partition_lists_match(
+            &writer_partitions,
+            &reader_partitions
+        ));
+        assert!(crate::daemon::discovery_shm::topic_entry_qos_compatible(
+            &writer, &reader
+        ));
+
+        reader.set_dds_partitions(&["C".into()]).unwrap();
+        let reader_partitions = reader.dds_partition_list();
+        assert!(!crate::security_config::dds_partition_lists_match(
+            &writer_partitions,
+            &reader_partitions
+        ));
+        assert!(!crate::daemon::discovery_shm::topic_entry_qos_compatible(
+            &writer, &reader
+        ));
     }
 
     #[test]

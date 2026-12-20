@@ -702,10 +702,13 @@ fn verify_chain_inner(
             if !current.is_ca {
                 return Err("trust anchor is not a CA certificate".into());
             }
-            // Verify self-issued trust anchors when a matching signature key is
-            // available; cross-signed roots are still bounded by pinning.
+            // A self-issued trust anchor must present a valid self-signature.
+            // Pinned cross-signed roots (issuer != subject) are accepted as
+            // explicit trust anchors without chasing their external issuer.
             if current.issuer_raw == current.subject_raw {
-                let _ = verify_signed_by(&current, &current);
+                verify_signed_by(&current, &current).map_err(|error| {
+                    format!("self-signed trust anchor signature is invalid: {error}")
+                })?;
             }
             return Ok((leaf, leaf_issuer.unwrap_or_else(|| current.clone())));
         }

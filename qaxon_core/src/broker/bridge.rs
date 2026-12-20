@@ -286,14 +286,23 @@ impl TopicBridge {
                     }
                 };
                 let next = self.pubsub.next_seq_for_read(resolved, len);
-                if state.skip.should_forward(resolved) {
+                let should_forward = state.skip.should_forward(resolved);
+                let carries_tags = self.pubsub.has_sample_data_tags(resolved).unwrap_or(true);
+                if should_forward && (self.hosts.is_empty() || !carries_tags) {
                     let source_qos = self.pubsub.source_qos_at(resolved);
                     let source_gid = self.pubsub.source_gid_at(resolved);
                     buf.truncate(len);
                     (Some((buf, source_qos, source_gid)), resolved, len, next)
                 } else {
-                    // Injected samples are consumed immediately and never sent
-                    // back out; advance both the cursor and ring watermark.
+                    if should_forward {
+                        tracing::warn!(
+                            hosts = ?self.hosts,
+                            "broker refusing to forward per-sample DDS-tagged sample over transport without tag metadata"
+                        );
+                    }
+                    // Injected or unforwardable tagged samples are consumed
+                    // immediately and never sent out; advance both the cursor
+                    // and ring watermark.
                     state.cursor = next;
                     (None, resolved, len, next)
                 }
@@ -1191,6 +1200,33 @@ mod topic_bridge_tests {
         assert_eq!(forwarded[0].0, b"tagged");
         assert_eq!(forwarded[0].1, Some(qos));
         assert_eq!(forwarded[0].2, Some(gid));
+    }
+
+    #[test]
+    fn tagged_sample_is_not_relayed_to_remote_hosts() {
+        let name = unique_name("tagged_remote");
+        let (ring, mut tb) = bridge(&name, 16, 512);
+        tb.hosts = vec![9];
+        let tags = vec![("zone".to_string(), "A".to_string())];
+        ring.publish_with_tags_and_source(b"tagged-remote", [0x11u8; 16], None, &tags)
+            .unwrap();
+        let mut forwards = Vec::new();
+        let forwarded = tb.drain_admitted_with_meta(&mut |data, _qos, _gid| {
+            forwards.push(data);
+            true
+        });
+        assert_eq!(forwarded, 0, "tagged samples must not be forwarded");
+        assert!(forwards.is_empty());
+        // An untagged sample after the skipped tagged one still forwards.
+        ring.publish(b"plain").unwrap();
+        assert_eq!(
+            tb.drain_admitted_with_meta(&mut |data, _qos, _gid| {
+                forwards.push(data);
+                true
+            }),
+            1
+        );
+        assert_eq!(forwards, vec![b"plain".to_vec()]);
     }
 
     #[test]

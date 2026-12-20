@@ -2344,6 +2344,20 @@ impl RingBuffer {
         self.finish_span(first, data.len(), source_qos, source_gid)
     }
 
+    /// Return true when the sample at `sequence` carries per-sample DDS data
+    /// tags (without decrypting/authenticating them). Used by the broker to
+    /// refuse forwarding tagged samples over transports that cannot carry the
+    /// tag metadata.
+    pub(crate) fn sample_tags_present(&self, sequence: u64) -> Result<bool, &'static str> {
+        let Some(start) = self.resolve_start(sequence) else {
+            return Err("no data at this sequence number");
+        };
+        if self.load_slot_len(start) == 0 {
+            return Err("slot not yet written");
+        }
+        Ok(self.meta_at(start).sample_tags_len.load(Ordering::Acquire) != 0)
+    }
+
     /// Sample data tags stored with the message starting at `sequence`.
     pub(crate) fn sample_tags(&self, sequence: u64) -> Result<Vec<(String, String)>, &'static str> {
         let Some(start) = self.resolve_start(sequence) else {
@@ -3551,6 +3565,11 @@ impl LocalPubSub {
         sequence_number: u64,
     ) -> Result<Vec<(String, String)>, &'static str> {
         self.ring_buf.sample_tags(sequence_number)
+    }
+
+    /// Whether a published sample carries per-sample DDS data tags.
+    pub(crate) fn has_sample_data_tags(&self, sequence_number: u64) -> Result<bool, &'static str> {
+        self.ring_buf.sample_tags_present(sequence_number)
     }
 
     /// Publish data to the ring buffer and signal readers via eventfd (legacy, no GID).
