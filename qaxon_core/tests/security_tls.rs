@@ -313,6 +313,8 @@ const TLS_ENV: &[&str] = &[
     "QAXON_TLS_REVOCATION_FETCH_TIMEOUT_MS",
     "QAXON_TLS_REVOCATION_HANDSHAKE_WAIT_MS",
     "QAXON_TLS_REVOCATION_ALLOW_PRIVATE",
+    "QAXON_TLS_REVOCATION_CLIENT_CERT_FILE",
+    "QAXON_TLS_REVOCATION_CLIENT_KEY_FILE",
     "QAXON_TLS_REAUTH_INTERVAL_SECS",
     "QAXON_REVOCATION_PUSH_ALLOWED_SENDERS",
     "QAXON_PKCS11_MODULE",
@@ -2006,6 +2008,140 @@ fn mtls_quic_and_tcp_positive_and_negative_cases() {
         "reloaded HTTPS OCSP responder certificate failed: {reloaded_response}"
     );
     drop(tls_responder_handle);
+
+    // Online revocation over a private HTTPS CRL responder: trust comes from
+    // the configured QAXON_TLS_CA_FILE and optional mTLS client credentials.
+    let https_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    https_listener.set_nonblocking(true).unwrap();
+    let https_port = https_listener.local_addr().unwrap().port();
+    let https_crl_url = format!("https://localhost:{https_port}/crl");
+    let (https_leaf_key, https_leaf_cert) = make_leaf_with_urls(
+        &ca1_key,
+        &ca1_cert,
+        "qaxon-https-crl-leaf",
+        "qaxon",
+        -1,
+        30,
+        Some(&https_crl_url),
+        None,
+    );
+    let https_leaf_files =
+        write_cert_pair(root, "https_crl_leaf", &https_leaf_key, &https_leaf_cert);
+    let https_valid_crl = write_crl_file(
+        root,
+        "https_online_valid",
+        &ca1_cert_path,
+        &ca1_key_path,
+        &https_leaf_cert,
+        false,
+        false,
+    );
+    let https_crl_bytes = std::fs::read(&https_valid_crl).unwrap();
+    let (https_srv_key, https_srv_cert) = make_leaf(
+        &ca1_key,
+        &ca1_cert,
+        "qaxon-https-crl-server",
+        "localhost",
+        -1,
+        30,
+    );
+    let https_srv_files = write_cert_pair(root, "https_crl_srv", &https_srv_key, &https_srv_cert);
+    let https_srv_side = Side {
+        ca: Some(&ca1_path),
+        files: &https_srv_files,
+        pin: None,
+        server_name: None,
+    };
+    apply_env(&https_srv_side);
+    let (dummy_cert, dummy_key) = qaxon_core::quic_transport::generate_self_signed_certs();
+    let https_tls =
+        qaxon_core::quic_transport::configure_tcp_server(dummy_cert, dummy_key).unwrap();
+    clear_tls_env();
+    let https_crl_server = runtime.spawn(async move {
+        let acceptor = tokio_rustls::TlsAcceptor::from(https_tls);
+        let listener = tokio::net::TcpListener::from_std(https_listener).unwrap();
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            let acceptor = acceptor.clone();
+            let crl = https_crl_bytes.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match tls.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => request.extend_from_slice(&chunk[..n]),
+                    }
+                    if request.len() > 64 * 1024 {
+                        return;
+                    }
+                }
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/pkix-crl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    crl.len()
+                );
+                let _ = tls.write_all(header.as_bytes()).await;
+                let _ = tls.write_all(&crl).await;
+                let _ = tls.shutdown().await;
+            });
+        }
+    });
+    let https_online_side = Side {
+        ca: Some(&ca1_path),
+        files: &https_leaf_files,
+        pin: None,
+        server_name: None,
+    };
+    let https_server = build_quic_server_online(&https_online_side).unwrap();
+    apply_env_full(&client_valid, None, None, false, true);
+    std::env::set_var("QAXON_TLS_REVOCATION_ALLOW_PRIVATE", "1");
+    let https_client_cfg = qaxon_core::quic_transport::configure_client_for_daemon(None).unwrap();
+    clear_tls_env();
+    std::env::set_var("QAXON_TLS_CA_FILE", &ca1_path);
+    std::env::set_var("QAXON_TLS_REVOCATION_ALLOW_PRIVATE", "1");
+    std::env::set_var("QAXON_TLS_REVOCATION_CLIENT_CERT_FILE", &cli.cert);
+    std::env::set_var("QAXON_TLS_REVOCATION_CLIENT_KEY_FILE", &cli.key);
+    clear_revocation_fetch_cache();
+    let https_authorized = runtime.block_on(quic_accepts(
+        https_server.clone(),
+        https_client_cfg.clone(),
+        "qaxon",
+    ));
+    clear_revocation_fetch_cache();
+    assert!(
+        https_authorized,
+        "online CRL fetch from a private HTTPS responder must trust QAXON_TLS_CA_FILE and present the mTLS client identity"
+    );
+    // Missing revocation client identity must fail the mTLS responder fetch closed.
+    std::env::remove_var("QAXON_TLS_REVOCATION_CLIENT_CERT_FILE");
+    std::env::remove_var("QAXON_TLS_REVOCATION_CLIENT_KEY_FILE");
+    clear_revocation_fetch_cache();
+    assert!(
+        !runtime.block_on(quic_accepts(
+            https_server.clone(),
+            https_client_cfg.clone(),
+            "qaxon"
+        )),
+        "HTTPS revocation fetch without required client credentials must fail closed"
+    );
+    clear_revocation_fetch_cache();
+    // Missing custom CA trust must fail closed instead of trusting a private CA.
+    std::env::set_var("QAXON_TLS_REVOCATION_CLIENT_CERT_FILE", &cli.cert);
+    std::env::set_var("QAXON_TLS_REVOCATION_CLIENT_KEY_FILE", &cli.key);
+    std::env::remove_var("QAXON_TLS_CA_FILE");
+    clear_revocation_fetch_cache();
+    assert!(
+        !runtime.block_on(quic_accepts(https_server, https_client_cfg, "qaxon")),
+        "HTTPS revocation fetch without QAXON_TLS_CA_FILE must not trust a private responder"
+    );
+    clear_revocation_fetch_cache();
+    clear_tls_env();
+    https_crl_server.abort();
 
     // Push revocation updates: a signed CRL push is accepted only from a
     // trusted TLS identity, applies to unconfigured CRL handshakes, and is

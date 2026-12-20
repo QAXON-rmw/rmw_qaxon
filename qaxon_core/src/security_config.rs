@@ -2145,6 +2145,25 @@ fn fetch_revocation_url(
     } else {
         None
     };
+    let ca_file = env_nonempty("QAXON_TLS_CA_FILE").map(PathBuf::from);
+    let revocation_client_cert =
+        env_nonempty("QAXON_TLS_REVOCATION_CLIENT_CERT_FILE").map(PathBuf::from);
+    let revocation_client_key =
+        env_nonempty("QAXON_TLS_REVOCATION_CLIENT_KEY_FILE").map(PathBuf::from);
+    match (&revocation_client_cert, &revocation_client_key) {
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(
+                "QAXON_TLS_REVOCATION_CLIENT_CERT_FILE and QAXON_TLS_REVOCATION_CLIENT_KEY_FILE must be set together"
+                    .into(),
+            )
+        }
+        (Some(_), Some(_)) if !url.starts_with("https://") => {
+            return Err(
+                "QAXON_TLS_REVOCATION_CLIENT_CERT_FILE requires an https revocation URL".into(),
+            )
+        }
+        _ => {}
+    }
     let timeout = revocation_fetch_timeout();
     let resolver = Arc::new(PinnedRevocationResolver {
         host: validated.host,
@@ -2156,11 +2175,48 @@ fn fetch_revocation_url(
         .build()
         .map_err(|error| format!("create revocation fetch runtime: {error}"))?;
     runtime.block_on(async move {
-        let client = reqwest::Client::builder()
+        let mut client_builder = reqwest::Client::builder()
             .timeout(timeout)
             .connect_timeout(timeout.min(Duration::from_secs(2)))
             .redirect(reqwest::redirect::Policy::none())
-            .dns_resolver(resolver)
+            .dns_resolver(resolver);
+        if let Some(ca_path) = ca_file.as_deref() {
+            let pem = std::fs::read(ca_path).map_err(|error| {
+                format!("read revocation CA file {}: {error}", ca_path.display())
+            })?;
+            let certs = reqwest::Certificate::from_pem_bundle(&pem)
+                .map_err(|error| format!("parse revocation CA bundle: {error}"))?;
+            if certs.is_empty() {
+                return Err(format!(
+                    "revocation CA file {} contains no certificates",
+                    ca_path.display()
+                ));
+            }
+            for cert in certs {
+                client_builder = client_builder.add_root_certificate(cert);
+            }
+        }
+        if let (Some(cert_path), Some(key_path)) = (
+            revocation_client_cert.as_deref(),
+            revocation_client_key.as_deref(),
+        ) {
+            let cert = std::fs::read(cert_path).map_err(|error| {
+                format!(
+                    "read revocation client certificate {}: {error}",
+                    cert_path.display()
+                )
+            })?;
+            let key = read_private_key_bytes(key_path, "revocation client key")?;
+            let mut pem = cert;
+            if !pem.ends_with(b"\n") {
+                pem.push(b'\n');
+            }
+            pem.extend_from_slice(&key);
+            let identity = reqwest::Identity::from_pem(&pem)
+                .map_err(|error| format!("invalid revocation client identity: {error}"))?;
+            client_builder = client_builder.identity(identity);
+        }
+        let client = client_builder
             .build()
             .map_err(|error| format!("create revocation HTTP client: {error}"))?;
         let response = if let Some(body) = request_body {
@@ -4199,6 +4255,8 @@ pub fn tls_source_fingerprint(enclave_hint: Option<&str>) -> Result<Option<[u8; 
         "QAXON_TLS_REVOCATION_FETCH_TIMEOUT_MS",
         "QAXON_TLS_REVOCATION_HANDSHAKE_WAIT_MS",
         "QAXON_TLS_REVOCATION_ALLOW_PRIVATE",
+        "QAXON_TLS_REVOCATION_CLIENT_CERT_FILE",
+        "QAXON_TLS_REVOCATION_CLIENT_KEY_FILE",
         "QAXON_REVOCATION_PUSH_FILE",
         "QAXON_REVOCATION_PUSH_KEY_FILE",
         "QAXON_REVOCATION_PUSH_ALLOWED_SENDERS",
@@ -4267,6 +4325,12 @@ pub fn tls_source_fingerprint(enclave_hint: Option<&str>) -> Result<Option<[u8; 
         add_file(&mut context, Path::new(&path));
     }
     if let Some(path) = env_nonempty("QAXON_TLS_OCSP_RESPONSE_FILE") {
+        add_file(&mut context, Path::new(&path));
+    }
+    if let Some(path) = env_nonempty("QAXON_TLS_REVOCATION_CLIENT_CERT_FILE") {
+        add_file(&mut context, Path::new(&path));
+    }
+    if let Some(path) = env_nonempty("QAXON_TLS_REVOCATION_CLIENT_KEY_FILE") {
         add_file(&mut context, Path::new(&path));
     }
     if let Some(path) = env_nonempty("QAXON_TLS_KEY_PASSPHRASE_FILE") {
@@ -4561,6 +4625,8 @@ fn tls_watch_files() -> Vec<PathBuf> {
         "QAXON_TLS_KEY_FILE",
         "QAXON_TLS_CRL_FILE",
         "QAXON_TLS_OCSP_RESPONSE_FILE",
+        "QAXON_TLS_REVOCATION_CLIENT_CERT_FILE",
+        "QAXON_TLS_REVOCATION_CLIENT_KEY_FILE",
         "QAXON_TLS_KEY_PASSPHRASE_FILE",
         "QAXON_REVOCATION_PUSH_FILE",
         "QAXON_REVOCATION_PUSH_KEY_FILE",
