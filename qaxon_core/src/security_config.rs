@@ -400,6 +400,54 @@ fn verify_control_signature_with_scheme(
     }
 }
 
+fn is_ml_dsa_signature_scheme(scheme: SignatureScheme) -> bool {
+    matches!(
+        scheme,
+        SignatureScheme::ML_DSA_44 | SignatureScheme::ML_DSA_65 | SignatureScheme::ML_DSA_87
+    )
+}
+
+fn verify_ml_dsa_tls13_signature(
+    cert_der: &[u8],
+    message: &[u8],
+    dss: &DigitallySignedStruct,
+) -> Result<(), String> {
+    let parsed = crate::pq_x509::parse_certificate(cert_der)?;
+    let algorithm = parsed
+        .ml_dsa_public_key_algorithm()
+        .ok_or_else(|| "certificate does not carry an ML-DSA public key".to_string())?;
+    let expected = crate::pq_x509::ml_dsa_tls_scheme(algorithm);
+    if dss.scheme != expected {
+        return Err(format!(
+            "ML-DSA certificate key requires TLS signature scheme {expected:?}, got {:?}",
+            dss.scheme
+        ));
+    }
+    crate::pq_x509::verify_tls13_ml_dsa_signature(cert_der, message, dss.signature())
+}
+
+fn verify_ml_dsa_tls12_rejected(dss: &DigitallySignedStruct) -> Result<(), RustlsError> {
+    if is_ml_dsa_signature_scheme(dss.scheme) {
+        return Err(RustlsError::General(format!(
+            "{:?} ML-DSA signatures are only supported with TLS 1.3",
+            dss.scheme
+        )));
+    }
+    Ok(())
+}
+
+fn extend_ml_dsa_schemes(schemes: &mut Vec<SignatureScheme>) {
+    for scheme in [
+        SignatureScheme::ML_DSA_44,
+        SignatureScheme::ML_DSA_65,
+        SignatureScheme::ML_DSA_87,
+    ] {
+        if !schemes.contains(&scheme) {
+            schemes.push(scheme);
+        }
+    }
+}
+
 fn verify_control_signature(
     public: &PKey<Public>,
     message: &[u8],
@@ -735,6 +783,7 @@ impl TlsCredentials {
                 pinned_only: false,
             };
             credentials.validate_stapled_ocsp()?;
+            credentials.validate_ml_dsa_revocation_configuration()?;
             return Ok(Some(credentials));
         }
 
@@ -829,6 +878,7 @@ impl TlsCredentials {
                 pinned_only: false,
             };
             credentials.validate_stapled_ocsp()?;
+            credentials.validate_ml_dsa_revocation_configuration()?;
             return Ok(Some(credentials));
         }
 
@@ -875,6 +925,7 @@ impl TlsCredentials {
                 pinned_only: true,
             };
             credentials.validate_stapled_ocsp()?;
+            credentials.validate_ml_dsa_revocation_configuration()?;
             return Ok(Some(credentials));
         }
 
@@ -962,9 +1013,33 @@ impl TlsCredentials {
             pins: self.pins.clone(),
             pinned_only: self.pinned_only,
             crls: self.crls.clone(),
+            require_ocsp: self.require_ocsp,
             online_revocation: self.online_revocation,
             revocation_allow_private: self.revocation_allow_private,
         }))
+    }
+
+    fn validate_ml_dsa_revocation_configuration(&self) -> Result<(), String> {
+        let pq_chain = self
+            .cert_chain
+            .iter()
+            .any(|cert| crate::pq_x509::is_ml_dsa_certificate(cert.as_ref()))
+            || self
+                .root_certs_der
+                .iter()
+                .any(|cert| crate::pq_x509::is_ml_dsa_certificate(cert));
+        if pq_chain
+            && (!self.crls.is_empty()
+                || !self.ocsp_response.is_empty()
+                || self.require_ocsp
+                || self.online_revocation)
+        {
+            return Err(
+                "revocation checking (QAXON_TLS_CRL_FILE, QAXON_TLS_OCSP_RESPONSE_FILE, QAXON_TLS_REQUIRE_OCSP, QAXON_TLS_ONLINE_REVOCATION) is not supported with ML-DSA certificate chains; use classical certificates for CRL/OCSP revocation or remove the revocation configuration"
+                    .into(),
+            );
+        }
+        Ok(())
     }
 
     fn validate_stapled_ocsp(&self) -> Result<(), String> {
@@ -1193,7 +1268,7 @@ pub(crate) fn read_private_key_bytes(path: &Path, label: &str) -> Result<Vec<u8>
     Ok(bytes)
 }
 
-fn read_key_passphrase() -> Result<Option<Vec<u8>>, String> {
+pub(crate) fn read_key_passphrase() -> Result<Option<Vec<u8>>, String> {
     if let Some(path) = env_nonempty("QAXON_TLS_KEY_PASSPHRASE_FILE") {
         let bytes = read_private_key_bytes(Path::new(&path), "key passphrase file")?;
         let bytes = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
@@ -3811,11 +3886,7 @@ impl ServerCertVerifier for QaxonServerVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, RustlsError> {
-        if dss.scheme == SignatureScheme::ML_DSA_65 {
-            return Err(RustlsError::General(
-                "ML-DSA-65 signatures are only supported with TLS 1.3".into(),
-            ));
-        }
+        verify_ml_dsa_tls12_rejected(dss)?;
         match self.inner.as_ref() {
             Some(inner) => inner.verify_tls12_signature(message, cert, dss),
             None => rustls::crypto::verify_tls12_signature(
@@ -3833,14 +3904,10 @@ impl ServerCertVerifier for QaxonServerVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, RustlsError> {
-        if dss.scheme == SignatureScheme::ML_DSA_65 {
-            return crate::pq_x509::verify_tls13_ml_dsa_signature(
-                cert.as_ref(),
-                message,
-                dss.signature(),
-            )
-            .map(|_| HandshakeSignatureValid::assertion())
-            .map_err(RustlsError::General);
+        if is_ml_dsa_signature_scheme(dss.scheme) {
+            return verify_ml_dsa_tls13_signature(cert.as_ref(), message, dss)
+                .map(|_| HandshakeSignatureValid::assertion())
+                .map_err(RustlsError::General);
         }
         match self.inner.as_ref() {
             Some(inner) => inner.verify_tls13_signature(message, cert, dss),
@@ -3861,9 +3928,7 @@ impl ServerCertVerifier for QaxonServerVerifier {
                 .signature_verification_algorithms
                 .supported_schemes(),
         };
-        if !schemes.contains(&SignatureScheme::ML_DSA_65) {
-            schemes.push(SignatureScheme::ML_DSA_65);
-        }
+        extend_ml_dsa_schemes(&mut schemes);
         schemes
     }
 }
@@ -3896,6 +3961,7 @@ struct QaxonClientVerifier {
     pins: Vec<[u8; 32]>,
     pinned_only: bool,
     crls: Vec<Vec<u8>>,
+    require_ocsp: bool,
     online_revocation: bool,
     revocation_allow_private: bool,
 }
@@ -3954,7 +4020,7 @@ impl ClientCertVerifier for QaxonClientVerifier {
                 crate::pq_x509::certificate_current(end_entity.as_ref())
                     .map_err(RustlsError::General)?;
             } else {
-                if !self.crls.is_empty() || self.online_revocation {
+                if !self.crls.is_empty() || self.online_revocation || self.require_ocsp {
                     return Err(RustlsError::General(
                         "revocation checking is not supported for ML-DSA certificates".into(),
                     ));
@@ -4018,11 +4084,7 @@ impl ClientCertVerifier for QaxonClientVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, RustlsError> {
-        if dss.scheme == SignatureScheme::ML_DSA_65 {
-            return Err(RustlsError::General(
-                "ML-DSA-65 signatures are only supported with TLS 1.3".into(),
-            ));
-        }
+        verify_ml_dsa_tls12_rejected(dss)?;
         match self.inner.as_ref() {
             Some(inner) => inner.verify_tls12_signature(message, cert, dss),
             None => rustls::crypto::verify_tls12_signature(
@@ -4040,14 +4102,10 @@ impl ClientCertVerifier for QaxonClientVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, RustlsError> {
-        if dss.scheme == SignatureScheme::ML_DSA_65 {
-            return crate::pq_x509::verify_tls13_ml_dsa_signature(
-                cert.as_ref(),
-                message,
-                dss.signature(),
-            )
-            .map(|_| HandshakeSignatureValid::assertion())
-            .map_err(RustlsError::General);
+        if is_ml_dsa_signature_scheme(dss.scheme) {
+            return verify_ml_dsa_tls13_signature(cert.as_ref(), message, dss)
+                .map(|_| HandshakeSignatureValid::assertion())
+                .map_err(RustlsError::General);
         }
         match self.inner.as_ref() {
             Some(inner) => inner.verify_tls13_signature(message, cert, dss),
@@ -4068,9 +4126,7 @@ impl ClientCertVerifier for QaxonClientVerifier {
                 .signature_verification_algorithms
                 .supported_schemes(),
         };
-        if !schemes.contains(&SignatureScheme::ML_DSA_65) {
-            schemes.push(SignatureScheme::ML_DSA_65);
-        }
+        extend_ml_dsa_schemes(&mut schemes);
         schemes
     }
 }

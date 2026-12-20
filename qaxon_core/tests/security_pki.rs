@@ -1026,7 +1026,9 @@ fn pki_key_types_encrypted_keys_and_mldsa_enrollment() {
         );
     }
 
-    // ML-DSA PKCS#10 enrollment with an ML-DSA CA and leaf certificate.
+    // ML-DSA-44/65/87 PKCS#10 enrollment with an ML-DSA CA, encrypted
+    // ML-DSA PKCS#8 enrollment keys, and CSR verification of the selected
+    // parameter set.
     clear_pki_env();
     let (ca_pkcs8, _) = qaxon_core::pq::generate_ml_dsa_65_keypair().unwrap();
     let ca_signer = Arc::new(qaxon_core::pq::PqSigner::from_pkcs8(&ca_pkcs8).unwrap());
@@ -1061,7 +1063,9 @@ fn pki_key_types_encrypted_keys_and_mldsa_enrollment() {
         let (_, public_bits, _) = test_read_tlv(spki, &mut sp);
         let public_key = &public_bits[1..];
         let signature = &sig_bits[1..];
-        qaxon_core::pq::verify_ml_dsa_65(public_key, request_info_raw, signature).unwrap();
+        let algorithm = qaxon_core::pq::MlDsaAlgorithm::from_public_key_len(public_key.len())
+            .expect("supported ML-DSA CSR public key length");
+        qaxon_core::pq::verify_ml_dsa(algorithm, public_key, request_info_raw, signature).unwrap();
         let leaf = qaxon_core::pq_x509::generate_ml_dsa_leaf_for_public_key(
             &ca_signer,
             &mldsa_ca_der,
@@ -1079,37 +1083,59 @@ fn pki_key_types_encrypted_keys_and_mldsa_enrollment() {
             .header("Content-Type", "application/x-pem-file")
             .body(body)
     });
-    let cert_path = dir.0.join("mldsa.crt");
-    let key_path = dir.0.join("mldsa.key");
-    std::env::set_var(
-        "QAXON_PKI_ENROLL_URL",
-        format!("{}/enroll", mldsa_server.base),
-    );
-    std::env::set_var("QAXON_PKI_ALLOW_INSECURE_HTTP", "1");
-    std::env::set_var("QAXON_PKI_PROTOCOL", "csr");
-    std::env::set_var("QAXON_PKI_CA_FILE", &mldsa_ca_path);
-    std::env::set_var("QAXON_PKI_CERT_FILE", &cert_path);
-    std::env::set_var("QAXON_PKI_KEY_FILE", &key_path);
-    std::env::set_var("QAXON_PKI_SUBJECT_CN", "qaxon");
-    std::env::set_var("QAXON_PKI_SAN_DNS", "qaxon");
-    std::env::set_var("QAXON_PKI_SAN_IPS", "127.0.0.1");
-    std::env::set_var("QAXON_PKI_KEY_TYPE", "mldsa");
-    std::env::set_var("QAXON_PKI_RENEW_BEFORE_SECS", "60");
-    assert!(qaxon_core::pki::maybe_enroll_or_renew_from_env().unwrap());
-    let cert_pem = std::fs::read(&cert_path).unwrap();
-    let leaf_der = pem_der(&cert_pem, "CERTIFICATE");
-    assert!(qaxon_core::pq_x509::is_ml_dsa_certificate(&leaf_der));
-    let key_pem = std::fs::read(&key_path).unwrap();
-    let key_der = pem_der(&key_pem, "PRIVATE KEY");
-    qaxon_core::pq::PqSigner::from_pkcs8(&key_der).unwrap();
-    assert_eq!(
-        std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-    assert!(
-        !qaxon_core::pki::maybe_enroll_or_renew_from_env().unwrap(),
-        "valid ML-DSA certificate/key must pass the validity check"
-    );
+    let mldsa_passphrase = dir.0.join("mldsa.pass");
+    write_secret(&mldsa_passphrase, b"mldsa-passphrase\n");
+    for key_type in ["mldsa44", "mldsa65", "mldsa87"] {
+        clear_pki_env();
+        let cert_path = dir.0.join(format!("{key_type}.crt"));
+        let key_path = dir.0.join(format!("{key_type}.key"));
+        std::env::set_var(
+            "QAXON_PKI_ENROLL_URL",
+            format!("{}/enroll", mldsa_server.base),
+        );
+        std::env::set_var("QAXON_PKI_ALLOW_INSECURE_HTTP", "1");
+        std::env::set_var("QAXON_PKI_PROTOCOL", "csr");
+        std::env::set_var("QAXON_PKI_CA_FILE", &mldsa_ca_path);
+        std::env::set_var("QAXON_PKI_CERT_FILE", &cert_path);
+        std::env::set_var("QAXON_PKI_KEY_FILE", &key_path);
+        std::env::set_var("QAXON_PKI_SUBJECT_CN", "qaxon");
+        std::env::set_var("QAXON_PKI_SAN_DNS", "qaxon");
+        std::env::set_var("QAXON_PKI_SAN_IPS", "127.0.0.1");
+        std::env::set_var("QAXON_PKI_KEY_TYPE", key_type);
+        std::env::set_var("QAXON_PKI_KEY_PASSPHRASE_FILE", &mldsa_passphrase);
+        std::env::set_var("QAXON_PKI_RENEW_BEFORE_SECS", "60");
+        assert!(
+            qaxon_core::pki::maybe_enroll_or_renew_from_env().unwrap(),
+            "{key_type} enrollment failed"
+        );
+        let cert_pem = std::fs::read(&cert_path).unwrap();
+        let leaf_der = pem_der(&cert_pem, "CERTIFICATE");
+        assert!(qaxon_core::pq_x509::is_ml_dsa_certificate(&leaf_der));
+        let key_pem = std::fs::read(&key_path).unwrap();
+        assert!(
+            key_pem
+                .windows(b"ENCRYPTED PRIVATE KEY".len())
+                .any(|window| window == b"ENCRYPTED PRIVATE KEY"),
+            "{key_type} enrollment key must be encrypted at rest"
+        );
+        let signer =
+            qaxon_core::pq::PqSigner::from_pem_or_der(&key_pem, Some(b"mldsa-passphrase")).unwrap();
+        let expected_algorithm = match key_type {
+            "mldsa44" => qaxon_core::pq::MlDsaAlgorithm::MlDsa44,
+            "mldsa65" => qaxon_core::pq::MlDsaAlgorithm::MlDsa65,
+            "mldsa87" => qaxon_core::pq::MlDsaAlgorithm::MlDsa87,
+            _ => unreachable!(),
+        };
+        assert_eq!(signer.algorithm(), expected_algorithm);
+        assert_eq!(
+            std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(
+            !qaxon_core::pki::maybe_enroll_or_renew_from_env().unwrap(),
+            "{key_type} valid ML-DSA certificate/key must pass the validity check"
+        );
+    }
     clear_pki_env();
 }
 

@@ -13,11 +13,122 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use aws_lc_rs::signature::{KeyPair, UnparsedPublicKey, VerificationAlgorithm};
-use aws_lc_rs::unstable::signature::{PqdsaKeyPair, ML_DSA_65, ML_DSA_65_SIGNING};
+use aws_lc_rs::unstable::signature::{
+    PqdsaKeyPair, PqdsaSigningAlgorithm, PqdsaVerificationAlgorithm, ML_DSA_44, ML_DSA_44_SIGNING,
+    ML_DSA_65, ML_DSA_65_SIGNING, ML_DSA_87, ML_DSA_87_SIGNING,
+};
+use openssl::hash::MessageDigest;
+use openssl::pkcs5::pbkdf2_hmac;
+use openssl::rand::rand_bytes;
+use openssl::symm::{decrypt, encrypt, Cipher};
+
+use crate::der::{
+    encode_integer_u64, encode_oid, oid_content, read_exact_tlv, read_tlv, sequence, tlv,
+};
+use base64::Engine as _;
 
 const MAX_PQ_KEY_BYTES: usize = 1024 * 1024;
 const MAX_PQ_TRUST_FILE_BYTES: usize = 4 * 1024 * 1024;
 const COMPOSITE_DOMAIN: &[u8] = b"QAXON-PQ-COMPOSITE-v1\0";
+
+const OID_ML_DSA_44: &str = "2.16.840.1.101.3.4.3.17";
+const OID_ML_DSA_65: &str = "2.16.840.1.101.3.4.3.18";
+const OID_ML_DSA_87: &str = "2.16.840.1.101.3.4.3.19";
+const OID_PBES2: &str = "1.2.840.113549.1.5.13";
+const OID_PBKDF2: &str = "1.2.840.113549.1.5.12";
+const OID_HMAC_SHA256: &str = "1.2.840.113549.2.9";
+const OID_HMAC_SHA1: &str = "1.2.840.113549.2.7";
+const OID_AES128_CBC: &str = "2.16.840.1.101.3.4.1.2";
+const OID_AES192_CBC: &str = "2.16.840.1.101.3.4.1.22";
+const OID_AES256_CBC: &str = "2.16.840.1.101.3.4.1.42";
+const PBKDF2_DEFAULT_ITERATIONS: u32 = 200_000;
+const MAX_PBKDF2_ITERATIONS: u32 = 10_000_000;
+
+/// Supported FIPS 204 ML-DSA parameter sets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MlDsaAlgorithm {
+    MlDsa44,
+    MlDsa65,
+    MlDsa87,
+}
+
+impl MlDsaAlgorithm {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "mldsa44" | "ml-dsa-44" | "ml-dsa44" => Some(Self::MlDsa44),
+            "mldsa65" | "ml-dsa-65" | "ml-dsa65" | "mldsa" | "ml-dsa" => Some(Self::MlDsa65),
+            "mldsa87" | "ml-dsa-87" | "ml-dsa87" => Some(Self::MlDsa87),
+            _ => None,
+        }
+    }
+
+    pub fn oid(self) -> &'static str {
+        match self {
+            Self::MlDsa44 => OID_ML_DSA_44,
+            Self::MlDsa65 => OID_ML_DSA_65,
+            Self::MlDsa87 => OID_ML_DSA_87,
+        }
+    }
+
+    pub fn from_oid(oid: &str) -> Option<Self> {
+        match oid {
+            OID_ML_DSA_44 => Some(Self::MlDsa44),
+            OID_ML_DSA_65 => Some(Self::MlDsa65),
+            OID_ML_DSA_87 => Some(Self::MlDsa87),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MlDsa44 => "mldsa44",
+            Self::MlDsa65 => "mldsa65",
+            Self::MlDsa87 => "mldsa87",
+        }
+    }
+
+    pub fn public_key_len(self) -> usize {
+        match self {
+            Self::MlDsa44 => 1312,
+            Self::MlDsa65 => 1952,
+            Self::MlDsa87 => 2592,
+        }
+    }
+
+    pub fn from_public_key_len(len: usize) -> Option<Self> {
+        match len {
+            1312 => Some(Self::MlDsa44),
+            1952 => Some(Self::MlDsa65),
+            2592 => Some(Self::MlDsa87),
+            _ => None,
+        }
+    }
+
+    fn signing_algorithm(self) -> &'static PqdsaSigningAlgorithm {
+        match self {
+            Self::MlDsa44 => &ML_DSA_44_SIGNING,
+            Self::MlDsa65 => &ML_DSA_65_SIGNING,
+            Self::MlDsa87 => &ML_DSA_87_SIGNING,
+        }
+    }
+
+    fn verification_algorithm(self) -> &'static PqdsaVerificationAlgorithm {
+        match self {
+            Self::MlDsa44 => &ML_DSA_44,
+            Self::MlDsa65 => &ML_DSA_65,
+            Self::MlDsa87 => &ML_DSA_87,
+        }
+    }
+}
+
+fn oid_is(content: &[u8], expected: &str) -> bool {
+    oid_content(expected).is_ok_and(|oid| oid == content)
+}
+
+fn oid_string(content: &[u8]) -> Result<String, String> {
+    crate::pq_x509::oid_to_string_public(content)
+        .ok_or_else(|| "invalid PKCS#8 OID encoding".to_string())
+}
 
 fn env_nonempty(name: &str) -> Option<String> {
     std::env::var(name)
@@ -82,54 +193,128 @@ pub fn pq_signing_configured() -> Result<bool, String> {
     Ok(PqSigner::from_env()?.is_some())
 }
 
-/// Generate a fresh ML-DSA-65 key pair as (PKCS#8 private DER, raw public key).
-pub fn generate_ml_dsa_65_keypair() -> Result<(Vec<u8>, Vec<u8>), String> {
-    let key = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING)
-        .map_err(|_| "generate ML-DSA-65 key pair failed".to_string())?;
+/// Generate a fresh ML-DSA key pair as (PKCS#8 private DER, raw public key).
+pub fn generate_ml_dsa_keypair(algorithm: MlDsaAlgorithm) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let key = PqdsaKeyPair::generate(algorithm.signing_algorithm())
+        .map_err(|_| format!("generate ML-DSA {} key pair failed", algorithm.label()))?;
     let private = key
         .to_pkcs8()
-        .map_err(|_| "serialize ML-DSA-65 private key failed".to_string())?;
+        .map_err(|_| format!("serialize ML-DSA {} private key failed", algorithm.label()))?;
     Ok((
         private.as_ref().to_vec(),
         key.public_key().as_ref().to_vec(),
     ))
 }
 
-/// ML-DSA-65 signing key backed by PKCS#8 DER (optionally PEM-wrapped).
+/// Generate a fresh ML-DSA-65 key pair as (PKCS#8 private DER, raw public key).
+pub fn generate_ml_dsa_65_keypair() -> Result<(Vec<u8>, Vec<u8>), String> {
+    generate_ml_dsa_keypair(MlDsaAlgorithm::MlDsa65)
+}
+
+/// ML-DSA signing key backed by PKCS#8 DER (optionally PEM-wrapped).
 pub struct PqSigner {
+    algorithm: MlDsaAlgorithm,
     key: PqdsaKeyPair,
     public_key: Vec<u8>,
 }
 
 impl PqSigner {
+    pub fn generate(algorithm: MlDsaAlgorithm) -> Result<Self, String> {
+        let (pkcs8, _) = generate_ml_dsa_keypair(algorithm)?;
+        Self::from_pkcs8_with_algorithm(algorithm, &pkcs8)
+    }
+
+    pub fn algorithm(&self) -> MlDsaAlgorithm {
+        self.algorithm
+    }
+
+    fn detect_pkcs8_algorithm(der: &[u8]) -> Result<MlDsaAlgorithm, String> {
+        let outer = read_exact_tlv(der, 0x30, "PKCS#8 PrivateKeyInfo")?;
+        let mut pos = 0;
+        let version = read_tlv(outer.content, &mut pos, "PKCS#8 version")?;
+        if version.tag != 0x02 || (version.content != [0] && version.content != [1]) {
+            return Err("unsupported PKCS#8 version".into());
+        }
+        let alg = read_tlv(outer.content, &mut pos, "PKCS#8 algorithm")?;
+        if alg.tag != 0x30 {
+            return Err("invalid PKCS#8 AlgorithmIdentifier".into());
+        }
+        let mut apos = 0;
+        let oid = read_tlv(alg.content, &mut apos, "PKCS#8 algorithm OID")?;
+        if oid.tag != 0x06 {
+            return Err("invalid PKCS#8 algorithm OID".into());
+        }
+        let oid = oid_string(oid.content)?;
+        MlDsaAlgorithm::from_oid(&oid)
+            .ok_or_else(|| format!("unsupported PKCS#8 algorithm OID {oid}"))
+    }
+
     pub fn from_pkcs8(der: &[u8]) -> Result<Self, String> {
-        let key = PqdsaKeyPair::from_pkcs8(&ML_DSA_65_SIGNING, der)
-            .map_err(|_| "parse ML-DSA-65 PKCS#8 private key failed".to_string())?;
+        let algorithm = Self::detect_pkcs8_algorithm(der)?;
+        Self::from_pkcs8_with_algorithm(algorithm, der)
+    }
+
+    pub fn from_pkcs8_with_algorithm(
+        algorithm: MlDsaAlgorithm,
+        der: &[u8],
+    ) -> Result<Self, String> {
+        let key = PqdsaKeyPair::from_pkcs8(algorithm.signing_algorithm(), der).map_err(|_| {
+            format!(
+                "parse ML-DSA {} PKCS#8 private key failed",
+                algorithm.label()
+            )
+        })?;
         let public_key = key.public_key().as_ref().to_vec();
-        Ok(Self { key, public_key })
+        Ok(Self {
+            algorithm,
+            key,
+            public_key,
+        })
+    }
+
+    pub fn from_pem_or_der(bytes: &[u8], passphrase: Option<&[u8]>) -> Result<Self, String> {
+        let (label, decoded) = decode_key_container(bytes)?;
+        let der = match label.as_deref() {
+            Some("ENCRYPTED PRIVATE KEY") => {
+                let pass = passphrase.ok_or_else(|| {
+                    "encrypted ML-DSA PKCS#8 key requires QAXON_TLS_KEY_PASSPHRASE_FILE/QAXON_TLS_KEY_PASSPHRASE (or QAXON_PKI_KEY_PASSPHRASE_FILE during enrollment)".to_string()
+                })?;
+                decrypt_pkcs8_der(&decoded, pass)?
+            }
+            Some("PRIVATE KEY") | None => {
+                if is_encrypted_pkcs8_der(&decoded) {
+                    let pass = passphrase.ok_or_else(|| {
+                        "encrypted ML-DSA PKCS#8 key requires a passphrase".to_string()
+                    })?;
+                    decrypt_pkcs8_der(&decoded, pass)?
+                } else {
+                    decoded
+                }
+            }
+            Some(other) => {
+                return Err(format!(
+                    "unsupported ML-DSA private key PEM label '{other}'"
+                ))
+            }
+        };
+        Self::from_pkcs8(&der)
     }
 
     pub fn from_file(path: &Path) -> Result<Self, String> {
+        Self::from_file_with_passphrase(path, None)
+    }
+
+    pub fn from_file_with_passphrase(
+        path: &Path,
+        passphrase: Option<&[u8]>,
+    ) -> Result<Self, String> {
         let bytes = read_pq_private_key(path, "PQ signing key")?;
-        let der = if bytes.starts_with(b"-----BEGIN") {
-            let text = std::str::from_utf8(&bytes)
-                .map_err(|_| "PQ signing key PEM is not UTF-8".to_string())?;
-            let mut b64 = String::new();
-            for line in text.lines() {
-                let line = line.trim();
-                if line.starts_with("-----") {
-                    continue;
-                }
-                b64.push_str(line);
-            }
-            use base64::Engine as _;
-            base64::engine::general_purpose::STANDARD
-                .decode(b64.as_bytes())
-                .map_err(|_| "PQ signing key PEM base64 is invalid".to_string())?
+        let env_passphrase = if passphrase.is_none() {
+            crate::security_config::read_key_passphrase()?
         } else {
-            bytes
+            None
         };
-        Self::from_pkcs8(&der)
+        Self::from_pem_or_der(&bytes, passphrase.or(env_passphrase.as_deref()))
     }
 
     pub fn from_env() -> Result<Option<Self>, String> {
@@ -144,24 +329,275 @@ impl PqSigner {
     }
 
     pub fn sign(&self, message: &[u8]) -> Result<Vec<u8>, String> {
-        let mut signature = vec![0u8; ML_DSA_65_SIGNING.signature_len()];
+        let mut signature = vec![0u8; self.algorithm.signing_algorithm().signature_len()];
         let len = self
             .key
             .sign(message, &mut signature)
-            .map_err(|_| "ML-DSA-65 sign failed".to_string())?;
+            .map_err(|_| format!("ML-DSA {} sign failed", self.algorithm.label()))?;
         signature.truncate(len);
         Ok(signature)
     }
+
+    pub fn private_key_der(&self) -> Result<Vec<u8>, String> {
+        self.key
+            .to_pkcs8()
+            .map(|der| der.as_ref().to_vec())
+            .map_err(|_| {
+                format!(
+                    "serialize ML-DSA {} private key failed",
+                    self.algorithm.label()
+                )
+            })
+    }
+}
+
+/// Verify a raw ML-DSA signature for the selected parameter set.
+pub fn verify_ml_dsa(
+    algorithm: MlDsaAlgorithm,
+    public_key: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> Result<(), String> {
+    if public_key.is_empty() || signature.is_empty() {
+        return Err(format!(
+            "empty ML-DSA {} public key or signature",
+            algorithm.label()
+        ));
+    }
+    if public_key.len() != algorithm.public_key_len() {
+        return Err(format!(
+            "ML-DSA {} public key has invalid length {}",
+            algorithm.label(),
+            public_key.len()
+        ));
+    }
+    let key = UnparsedPublicKey::new(
+        algorithm.verification_algorithm() as &dyn VerificationAlgorithm,
+        public_key,
+    );
+    key.verify(message, signature)
+        .map_err(|_| format!("invalid ML-DSA {} signature", algorithm.label()))
 }
 
 /// Verify a raw ML-DSA-65 signature over `message`.
 pub fn verify_ml_dsa_65(public_key: &[u8], message: &[u8], signature: &[u8]) -> Result<(), String> {
-    if public_key.is_empty() || signature.is_empty() {
-        return Err("empty ML-DSA-65 public key or signature".into());
+    verify_ml_dsa(MlDsaAlgorithm::MlDsa65, public_key, message, signature)
+}
+
+fn decode_key_container(bytes: &[u8]) -> Result<(Option<String>, Vec<u8>), String> {
+    if bytes.starts_with(b"-----BEGIN") {
+        let text = std::str::from_utf8(bytes).map_err(|_| "key PEM is not UTF-8")?;
+        let mut label = None;
+        let mut b64 = String::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix("-----BEGIN ") {
+                label = Some(
+                    rest.strip_suffix("-----")
+                        .ok_or_else(|| "invalid private key PEM header".to_string())?
+                        .to_string(),
+                );
+            } else if line.starts_with("-----") {
+                continue;
+            } else {
+                b64.push_str(line);
+            }
+        }
+        let label = label.ok_or_else(|| "private key PEM has no header".to_string())?;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(b64.as_bytes())
+            .map_err(|error| format!("decode private key PEM: {error}"))?;
+        Ok((Some(label), decoded))
+    } else {
+        Ok((None, bytes.to_vec()))
     }
-    let key = UnparsedPublicKey::new(&ML_DSA_65 as &dyn VerificationAlgorithm, public_key);
-    key.verify(message, signature)
-        .map_err(|_| "invalid ML-DSA-65 signature".to_string())
+}
+
+fn is_encrypted_pkcs8_der(der: &[u8]) -> bool {
+    let Ok(outer) = read_exact_tlv(der, 0x30, "PKCS#8 container") else {
+        return false;
+    };
+    let mut pos = 0;
+    read_tlv(outer.content, &mut pos, "PKCS#8 container field").is_ok_and(|field| field.tag == 0x30)
+}
+
+/// Encrypt a PKCS#8 PrivateKeyInfo with PBES2/PBKDF2-HMAC-SHA256/AES-256-CBC.
+pub fn encrypt_pkcs8_der(plain_der: &[u8], passphrase: &[u8]) -> Result<Vec<u8>, String> {
+    if passphrase.is_empty() {
+        return Err("PKCS#8 encryption passphrase is empty".into());
+    }
+    let _ = read_exact_tlv(plain_der, 0x30, "PKCS#8 PrivateKeyInfo")?;
+    let mut salt = [0u8; 16];
+    let mut iv = [0u8; 16];
+    rand_bytes(&mut salt).map_err(|error| format!("generate PBKDF2 salt: {error}"))?;
+    rand_bytes(&mut iv).map_err(|error| format!("generate AES-CBC IV: {error}"))?;
+    let mut key = [0u8; 32];
+    pbkdf2_hmac(
+        passphrase,
+        &salt,
+        PBKDF2_DEFAULT_ITERATIONS as usize,
+        MessageDigest::sha256(),
+        &mut key,
+    )
+    .map_err(|error| format!("derive PKCS#8 encryption key: {error}"))?;
+    let ciphertext = encrypt(Cipher::aes_256_cbc(), &key, Some(&iv), plain_der)
+        .map_err(|error| format!("encrypt PKCS#8 private key: {error}"))?;
+    let prf = sequence(&[&encode_oid(OID_HMAC_SHA256)?, &tlv(0x05, &[])]);
+    let pbkdf2_params = sequence(&[
+        &tlv(0x04, &salt),
+        &encode_integer_u64(PBKDF2_DEFAULT_ITERATIONS as u64),
+        &encode_integer_u64(32),
+        &prf,
+    ]);
+    let kdf = sequence(&[&encode_oid(OID_PBKDF2)?, &pbkdf2_params]);
+    let aes = sequence(&[&encode_oid(OID_AES256_CBC)?, &tlv(0x04, &iv)]);
+    let pbes2_params = sequence(&[&kdf, &aes]);
+    let alg = sequence(&[&encode_oid(OID_PBES2)?, &pbes2_params]);
+    Ok(sequence(&[&alg, &tlv(0x04, &ciphertext)]))
+}
+
+/// Decrypt a PBES2/PBKDF2/AES-CBC EncryptedPrivateKeyInfo into PKCS#8 DER.
+pub fn decrypt_pkcs8_der(encrypted_der: &[u8], passphrase: &[u8]) -> Result<Vec<u8>, String> {
+    if passphrase.is_empty() {
+        return Err("PKCS#8 decryption passphrase is empty".into());
+    }
+    let outer = read_exact_tlv(encrypted_der, 0x30, "EncryptedPrivateKeyInfo")?;
+    let mut pos = 0;
+    let alg = read_tlv(outer.content, &mut pos, "EncryptedPrivateKeyInfo algorithm")?;
+    if alg.tag != 0x30 {
+        return Err("invalid EncryptedPrivateKeyInfo algorithm".into());
+    }
+    let ciphertext = read_tlv(
+        outer.content,
+        &mut pos,
+        "EncryptedPrivateKeyInfo encryptedData",
+    )?;
+    if ciphertext.tag != 0x04 || pos != outer.content.len() {
+        return Err("invalid EncryptedPrivateKeyInfo encryptedData".into());
+    }
+    let mut apos = 0;
+    let alg_oid = read_tlv(alg.content, &mut apos, "PBES2 OID")?;
+    if alg_oid.tag != 0x06 || !oid_is(alg_oid.content, OID_PBES2) {
+        return Err("encrypted PKCS#8 is not PBES2".into());
+    }
+    let params = read_tlv(alg.content, &mut apos, "PBES2 params")?;
+    if params.tag != 0x30 || apos != alg.content.len() {
+        return Err("invalid PBES2 parameters".into());
+    }
+    let mut ppos = 0;
+    let kdf = read_tlv(params.content, &mut ppos, "PBES2 KDF")?;
+    let scheme = read_tlv(params.content, &mut ppos, "PBES2 encryption scheme")?;
+    if kdf.tag != 0x30 || scheme.tag != 0x30 || ppos != params.content.len() {
+        return Err("invalid PBES2 KDF/encryption scheme".into());
+    }
+    let mut kpos = 0;
+    let kdf_oid = read_tlv(kdf.content, &mut kpos, "PBES2 KDF OID")?;
+    if kdf_oid.tag != 0x06 || !oid_is(kdf_oid.content, OID_PBKDF2) {
+        return Err("unsupported PBES2 KDF (expected PBKDF2)".into());
+    }
+    let kdf_params = read_tlv(kdf.content, &mut kpos, "PBKDF2 params")?;
+    if kdf_params.tag != 0x30 || kpos != kdf.content.len() {
+        return Err("invalid PBKDF2 parameters".into());
+    }
+    let mut pp = 0;
+    let salt = read_tlv(kdf_params.content, &mut pp, "PBKDF2 salt")?;
+    if salt.tag != 0x04 {
+        return Err("invalid PBKDF2 salt".into());
+    }
+    let iterations = read_tlv(kdf_params.content, &mut pp, "PBKDF2 iterationCount")?;
+    if iterations.tag != 0x02 || iterations.content.is_empty() {
+        return Err("invalid PBKDF2 iterationCount".into());
+    }
+    let mut iter_value = 0u32;
+    for byte in iterations.content {
+        iter_value = iter_value
+            .checked_mul(256)
+            .and_then(|value| value.checked_add(*byte as u32))
+            .ok_or_else(|| "PBKDF2 iterationCount overflow".to_string())?;
+    }
+    if iter_value == 0 || iter_value > MAX_PBKDF2_ITERATIONS {
+        return Err("PBKDF2 iterationCount is out of range".into());
+    }
+    let mut key_length: Option<usize> = None;
+    let mut digest = MessageDigest::sha1();
+    while pp < kdf_params.content.len() {
+        let field = read_tlv(kdf_params.content, &mut pp, "PBKDF2 optional field")?;
+        match field.tag {
+            0x02 => {
+                if field.content.is_empty() || key_length.is_some() {
+                    return Err("invalid PBKDF2 keyLength".into());
+                }
+                let mut value = 0usize;
+                for byte in field.content {
+                    value = value
+                        .checked_mul(256)
+                        .and_then(|v| v.checked_add(*byte as usize))
+                        .ok_or_else(|| "PBKDF2 keyLength overflow".to_string())?;
+                }
+                key_length = Some(value);
+            }
+            0x30 => {
+                let mut rp = 0;
+                let prf_oid = read_tlv(field.content, &mut rp, "PBKDF2 PRF OID")?;
+                if prf_oid.tag != 0x06 {
+                    return Err("invalid PBKDF2 PRF OID".into());
+                }
+                if rp < field.content.len() {
+                    let null = read_tlv(field.content, &mut rp, "PBKDF2 PRF params")?;
+                    if null.tag != 0x05 || !null.content.is_empty() {
+                        return Err("invalid PBKDF2 PRF parameters".into());
+                    }
+                }
+                if rp != field.content.len() {
+                    return Err("trailing PBKDF2 PRF parameters".into());
+                }
+                if oid_is(prf_oid.content, OID_HMAC_SHA256) {
+                    digest = MessageDigest::sha256();
+                } else if oid_is(prf_oid.content, OID_HMAC_SHA1) {
+                    digest = MessageDigest::sha1();
+                } else {
+                    return Err("unsupported PBKDF2 PRF".into());
+                }
+            }
+            _ => return Err("unsupported PBKDF2 parameter".into()),
+        }
+    }
+    let mut spos = 0;
+    let scheme_oid = read_tlv(scheme.content, &mut spos, "AES-CBC OID")?;
+    if scheme_oid.tag != 0x06 {
+        return Err("invalid PBES2 encryption scheme OID".into());
+    }
+    let (cipher, expected_key_len) = if oid_is(scheme_oid.content, OID_AES256_CBC) {
+        (Cipher::aes_256_cbc(), 32usize)
+    } else if oid_is(scheme_oid.content, OID_AES192_CBC) {
+        (Cipher::aes_192_cbc(), 24usize)
+    } else if oid_is(scheme_oid.content, OID_AES128_CBC) {
+        (Cipher::aes_128_cbc(), 16usize)
+    } else {
+        return Err("unsupported PBES2 encryption cipher".into());
+    };
+    let iv = read_tlv(scheme.content, &mut spos, "AES-CBC IV")?;
+    if iv.tag != 0x04 || iv.content.len() != 16 || spos != scheme.content.len() {
+        return Err("invalid AES-CBC IV".into());
+    }
+    if let Some(declared) = key_length {
+        if declared != expected_key_len {
+            return Err("PBKDF2 keyLength does not match AES key size".into());
+        }
+    }
+    let mut key = vec![0u8; expected_key_len];
+    pbkdf2_hmac(
+        passphrase,
+        salt.content,
+        iter_value as usize,
+        digest,
+        &mut key,
+    )
+    .map_err(|error| format!("derive PKCS#8 decryption key: {error}"))?;
+    let plaintext = decrypt(cipher, &key, Some(iv.content), ciphertext.content)
+        .map_err(|error| format!("decrypt PKCS#8 private key: {error}"))?;
+    let _ = read_exact_tlv(&plaintext, 0x30, "decrypted PKCS#8 PrivateKeyInfo")?;
+    Ok(plaintext)
 }
 
 fn decode_hex(value: &str) -> Result<Vec<u8>, String> {
@@ -464,4 +900,52 @@ pub fn trust_entry_line(daemon_id: u64, public_key: &[u8]) -> String {
         out.push_str(&format!("{byte:02x}"));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ml_dsa_variants_and_encrypted_pkcs8_roundtrip() {
+        for algorithm in [
+            MlDsaAlgorithm::MlDsa44,
+            MlDsaAlgorithm::MlDsa65,
+            MlDsaAlgorithm::MlDsa87,
+        ] {
+            let (pkcs8, public) = generate_ml_dsa_keypair(algorithm).unwrap();
+            assert_eq!(public.len(), algorithm.public_key_len());
+            let signer = PqSigner::from_pkcs8(&pkcs8).unwrap();
+            assert_eq!(signer.algorithm(), algorithm);
+            assert_eq!(signer.public_key(), public.as_slice());
+            let signature = signer.sign(b"ml-dsa roundtrip").unwrap();
+            verify_ml_dsa(algorithm, &public, b"ml-dsa roundtrip", &signature).unwrap();
+            assert!(verify_ml_dsa(algorithm, &public, b"tampered", &signature).is_err());
+            assert!(
+                verify_ml_dsa(
+                    MlDsaAlgorithm::MlDsa65,
+                    &public,
+                    b"ml-dsa roundtrip",
+                    &signature
+                )
+                .is_err()
+                    || algorithm == MlDsaAlgorithm::MlDsa65
+            );
+
+            let encrypted = encrypt_pkcs8_der(&pkcs8, b"correct horse battery staple").unwrap();
+            let decrypted = decrypt_pkcs8_der(&encrypted, b"correct horse battery staple").unwrap();
+            assert_eq!(decrypted, pkcs8);
+            assert!(decrypt_pkcs8_der(&encrypted, b"wrong passphrase").is_err());
+            let mut tampered = encrypted.clone();
+            let last = tampered.len() - 1;
+            tampered[last] ^= 1;
+            assert!(decrypt_pkcs8_der(&tampered, b"correct horse battery staple").is_err());
+            let pem = crate::pq_x509::der_to_pem(&encrypted, "ENCRYPTED PRIVATE KEY");
+            let loaded =
+                PqSigner::from_pem_or_der(pem.as_bytes(), Some(b"correct horse battery staple"))
+                    .unwrap();
+            assert_eq!(loaded.algorithm(), algorithm);
+            assert_eq!(loaded.public_key(), public.as_slice());
+        }
+    }
 }

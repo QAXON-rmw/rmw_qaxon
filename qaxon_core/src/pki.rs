@@ -41,7 +41,6 @@ const OID_ECDSA_SHA256: &str = "1.2.840.10045.4.3.2";
 const OID_SHA256: &str = "2.16.840.1.101.3.4.2.1";
 const OID_RSA_SHA256: &str = "1.2.840.113549.1.1.11";
 const OID_ED25519: &str = "1.3.101.112";
-const OID_ML_DSA_65: &str = "2.16.840.1.101.3.4.3.18";
 const OID_CHALLENGE_PASSWORD: &str = "1.2.840.113549.1.9.7";
 const OID_EXTENSION_REQUEST: &str = "1.2.840.113549.1.9.14";
 const OID_SAN: &str = "2.5.29.17";
@@ -110,7 +109,7 @@ enum PkiKeyType {
     P256,
     Rsa3072,
     Ed25519,
-    MlDsa65,
+    MlDsa(crate::pq::MlDsaAlgorithm),
 }
 
 impl PkiKeyType {
@@ -119,9 +118,17 @@ impl PkiKeyType {
             "p256" | "p-256" | "ecdsa" | "ec" => Ok(Self::P256),
             "rsa" | "rsa3072" => Ok(Self::Rsa3072),
             "ed25519" | "ed" => Ok(Self::Ed25519),
-            "mldsa" | "mldsa65" | "ml-dsa" | "ml-dsa-65" | "pq" => Ok(Self::MlDsa65),
+            "mldsa" | "mldsa65" | "ml-dsa" | "ml-dsa-65" | "pq" => {
+                Ok(Self::MlDsa(crate::pq::MlDsaAlgorithm::MlDsa65))
+            }
+            "mldsa44" | "ml-dsa-44" | "ml-dsa44" => {
+                Ok(Self::MlDsa(crate::pq::MlDsaAlgorithm::MlDsa44))
+            }
+            "mldsa87" | "ml-dsa-87" | "ml-dsa87" => {
+                Ok(Self::MlDsa(crate::pq::MlDsaAlgorithm::MlDsa87))
+            }
             other => Err(format!(
-                "unsupported QAXON_PKI_KEY_TYPE '{other}' (supported: p256, rsa, ed25519, mldsa)"
+                "unsupported QAXON_PKI_KEY_TYPE '{other}' (supported: p256, rsa, ed25519, mldsa, mldsa44, mldsa65, mldsa87)"
             )),
         }
     }
@@ -131,7 +138,14 @@ impl PkiKeyType {
             Self::P256 => "p256",
             Self::Rsa3072 => "rsa3072",
             Self::Ed25519 => "ed25519",
-            Self::MlDsa65 => "mldsa65",
+            Self::MlDsa(algorithm) => algorithm.label(),
+        }
+    }
+
+    fn ml_dsa_algorithm(self) -> Option<crate::pq::MlDsaAlgorithm> {
+        match self {
+            Self::MlDsa(algorithm) => Some(algorithm),
+            _ => None,
         }
     }
 }
@@ -282,7 +296,7 @@ impl PkiConfig {
         let key_type = PkiKeyType::parse(
             &env_nonempty("QAXON_PKI_KEY_TYPE").unwrap_or_else(|| "p256".to_string()),
         )?;
-        if protocol == PkiProtocol::Scep && key_type == PkiKeyType::MlDsa65 {
+        if protocol == PkiProtocol::Scep && key_type.ml_dsa_algorithm().is_some() {
             return Err(
                 "SCEP enrollment does not support QAXON_PKI_KEY_TYPE=mldsa because the SCEP requester certificate is signed through OpenSSL X.509"
                     .into(),
@@ -874,7 +888,7 @@ fn existing_certificate_valid(config: &PkiConfig) -> bool {
     let Some(leaf_der) = cert_ders.first() else {
         return false;
     };
-    if config.key_type == PkiKeyType::MlDsa65
+    if config.key_type.ml_dsa_algorithm().is_some()
         || cert_ders
             .iter()
             .any(|der| crate::pq_x509::is_ml_dsa_certificate(der))
@@ -905,7 +919,8 @@ fn existing_certificate_valid(config: &PkiConfig) -> bool {
 
 enum EnrollmentKey {
     PKey(PKey<Private>),
-    MlDsa65 {
+    MlDsa {
+        algorithm: crate::pq::MlDsaAlgorithm,
         signer: crate::pq::PqSigner,
         pkcs8_der: Vec<u8>,
     },
@@ -925,10 +940,14 @@ impl EnrollmentKey {
             PkiKeyType::Ed25519 => PKey::generate_ed25519()
                 .map(Self::PKey)
                 .map_err(|error| format!("generate Ed25519 key: {error}")),
-            PkiKeyType::MlDsa65 => {
-                let (pkcs8_der, _) = crate::pq::generate_ml_dsa_65_keypair()?;
-                let signer = crate::pq::PqSigner::from_pkcs8(&pkcs8_der)?;
-                Ok(Self::MlDsa65 { signer, pkcs8_der })
+            PkiKeyType::MlDsa(algorithm) => {
+                let (pkcs8_der, _) = crate::pq::generate_ml_dsa_keypair(algorithm)?;
+                let signer = crate::pq::PqSigner::from_pkcs8_with_algorithm(algorithm, &pkcs8_der)?;
+                Ok(Self::MlDsa {
+                    algorithm,
+                    signer,
+                    pkcs8_der,
+                })
             }
         }
     }
@@ -939,18 +958,20 @@ impl EnrollmentKey {
         passphrase: Option<&[u8]>,
     ) -> Result<Self, String> {
         match key_type {
-            PkiKeyType::MlDsa65 => {
-                if passphrase.is_some() {
-                    return Err(
-                        "encrypted ML-DSA PKCS#8 enrollment keys are not supported by the AWS-LC parser"
-                            .into(),
-                    );
+            PkiKeyType::MlDsa(algorithm) => {
+                let signer = crate::pq::PqSigner::from_pem_or_der(pem, passphrase)?;
+                if signer.algorithm() != algorithm {
+                    return Err(format!(
+                        "PKI enrollment key is ML-DSA {} but QAXON_PKI_KEY_TYPE selects {}",
+                        signer.algorithm().label(),
+                        algorithm.label()
+                    ));
                 }
-                let der = decode_pem_block(pem, "PRIVATE KEY")?;
-                let signer = crate::pq::PqSigner::from_pkcs8(&der)?;
-                Ok(Self::MlDsa65 {
+                let pkcs8_der = signer.private_key_der()?;
+                Ok(Self::MlDsa {
+                    algorithm,
                     signer,
-                    pkcs8_der: der,
+                    pkcs8_der,
                 })
             }
             _ => {
@@ -970,7 +991,7 @@ impl EnrollmentKey {
     fn as_pkey(&self) -> Option<&PKey<Private>> {
         match self {
             Self::PKey(key) => Some(key),
-            Self::MlDsa65 { .. } => None,
+            Self::MlDsa { .. } => None,
         }
     }
 
@@ -979,8 +1000,10 @@ impl EnrollmentKey {
             Self::PKey(key) => key
                 .public_key_to_der()
                 .map_err(|error| format!("encode enrollment public key: {error}")),
-            Self::MlDsa65 { signer, .. } => {
-                let alg = pki_der_sequence(&[&pki_der_oid(OID_ML_DSA_65)?]);
+            Self::MlDsa {
+                algorithm, signer, ..
+            } => {
+                let alg = pki_der_sequence(&[&pki_der_oid(algorithm.oid())?]);
                 let mut bits = Vec::with_capacity(1 + signer.public_key().len());
                 bits.push(0);
                 bits.extend_from_slice(signer.public_key());
@@ -998,15 +1021,16 @@ impl EnrollmentKey {
                 None => key.private_key_to_pem_pkcs8(),
             }
             .map_err(|error| format!("encode PKI private key: {error}")),
-            Self::MlDsa65 { pkcs8_der, .. } => {
-                if passphrase.is_some() {
-                    return Err(
-                        "encrypted ML-DSA PKCS#8 enrollment keys are not supported by the AWS-LC parser"
-                            .into(),
-                    );
+            Self::MlDsa { pkcs8_der, .. } => match passphrase {
+                Some(passphrase) => {
+                    let encrypted = crate::pq::encrypt_pkcs8_der(pkcs8_der, passphrase)?;
+                    Ok(der_to_private_key_pem_label(
+                        &encrypted,
+                        "ENCRYPTED PRIVATE KEY",
+                    ))
                 }
-                Ok(der_to_private_key_pem(pkcs8_der))
-            }
+                None => Ok(der_to_private_key_pem(pkcs8_der)),
+            },
         }
     }
 
@@ -1035,9 +1059,9 @@ impl EnrollmentKey {
                 }
                 other => Err(format!("unsupported PKI CSR key type {other:?}")),
             },
-            Self::MlDsa65 { signer, .. } => {
+            Self::MlDsa { signer, .. } => {
                 let signature = signer.sign(request_info)?;
-                let alg = pki_der_sequence(&[&pki_der_oid(OID_ML_DSA_65)?]);
+                let alg = pki_der_sequence(&[&pki_der_oid(signer.algorithm().oid())?]);
                 Ok((signature, alg))
             }
         }
@@ -1059,22 +1083,22 @@ fn sign_with_digest(
         .map_err(|error| format!("sign CSR: {error}"))
 }
 
-fn der_to_private_key_pem(der: &[u8]) -> Vec<u8> {
-    base64::engine::general_purpose::STANDARD
+fn der_to_private_key_pem_label(der: &[u8], label: &str) -> Vec<u8> {
+    let mut out = format!("-----BEGIN {label}-----\n").into_bytes();
+    for chunk in base64::engine::general_purpose::STANDARD
         .encode(der)
         .as_bytes()
         .chunks(64)
-        .fold(
-            b"-----BEGIN PRIVATE KEY-----\n".to_vec(),
-            |mut out, chunk| {
-                out.extend_from_slice(chunk);
-                out.push(b'\n');
-                out
-            },
-        )
-        .into_iter()
-        .chain(b"-----END PRIVATE KEY-----\n".iter().copied())
-        .collect()
+    {
+        out.extend_from_slice(chunk);
+        out.push(b'\n');
+    }
+    out.extend_from_slice(format!("-----END {label}-----\n").as_bytes());
+    out
+}
+
+fn der_to_private_key_pem(der: &[u8]) -> Vec<u8> {
+    der_to_private_key_pem_label(der, "PRIVATE KEY")
 }
 
 fn decode_pem_block(pem: &[u8], label: &str) -> Result<Vec<u8>, String> {
@@ -4816,7 +4840,7 @@ fn enroll_or_renew(config: &PkiConfig, allow_existing_valid: bool) -> Result<boo
             chain_rest_ders.push(extra_der);
         }
     }
-    let ml_dsa = config.key_type == PkiKeyType::MlDsa65
+    let ml_dsa = config.key_type.ml_dsa_algorithm().is_some()
         || cert_ders
             .iter()
             .any(|der| crate::pq_x509::is_ml_dsa_certificate(der));

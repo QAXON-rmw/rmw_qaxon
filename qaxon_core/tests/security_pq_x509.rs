@@ -5,9 +5,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use qaxon_core::pq::PqSigner;
+use qaxon_core::pq::{encrypt_pkcs8_der, MlDsaAlgorithm, PqSigner};
 use qaxon_core::pq_x509::{
-    der_to_pem, encode_ml_dsa_cms_signed_data, encode_ml_dsa_smime_clear_signed,
+    der_to_pem, encode_ml_dsa_cms_signed_data, encode_ml_dsa_cms_signed_data_detached,
+    encode_ml_dsa_cms_signed_data_with_signers, encode_ml_dsa_smime_clear_signed,
     generate_ml_dsa_ca, generate_ml_dsa_leaf, is_ml_dsa_certificate, verify_ml_dsa_client_chain,
     verify_ml_dsa_cms_signed_data, verify_ml_dsa_server_chain, verify_ml_dsa_smime_clear_signed,
 };
@@ -56,6 +57,8 @@ fn tls_env_names() -> Vec<&'static str> {
         "QAXON_TLS_KEY_FILE",
         "QAXON_TLS_KEY_PROVIDER",
         "QAXON_TLS_PQ_KEY_FILE",
+        "QAXON_TLS_KEY_PASSPHRASE",
+        "QAXON_TLS_KEY_PASSPHRASE_FILE",
         "QAXON_PQ_SIGNING_KEY_FILE",
         "QAXON_TLS_SERVER_NAME",
         "QAXON_TLS_CRL_FILE",
@@ -429,4 +432,388 @@ fn ml_dsa_smime_signed_keystore_artifact_verifies() {
     );
     std::fs::write(&p7s_path, original).unwrap();
     assert!(keystore.refresh_now().is_ok());
+}
+
+#[test]
+fn ml_dsa_44_65_87_cms_profiles_and_multi_signer_verification() {
+    let now = now_unix();
+    let mut signers = Vec::new();
+    let mut certs = Vec::new();
+    for algorithm in [
+        MlDsaAlgorithm::MlDsa44,
+        MlDsaAlgorithm::MlDsa65,
+        MlDsaAlgorithm::MlDsa87,
+    ] {
+        let signer = PqSigner::generate(algorithm).unwrap();
+        let ca_cert = generate_ml_dsa_ca(
+            &signer,
+            &format!("ML-DSA {} CA", algorithm.label()),
+            now - 3600,
+            now + 3650 * 86400,
+        )
+        .unwrap();
+        let leaf_signer = PqSigner::generate(algorithm).unwrap();
+        let leaf_cert = generate_ml_dsa_leaf(
+            &signer,
+            &ca_cert,
+            &leaf_signer,
+            "qaxon",
+            &["qaxon"],
+            &[],
+            now - 3600,
+            now + 30 * 86400,
+        )
+        .unwrap();
+        verify_ml_dsa_server_chain(
+            &leaf_cert,
+            &[],
+            std::slice::from_ref(&ca_cert),
+            "qaxon",
+            now,
+            false,
+        )
+        .unwrap();
+        let content = format!("content for {}", algorithm.label());
+        let cms =
+            encode_ml_dsa_cms_signed_data(&leaf_cert, &leaf_signer, content.as_bytes()).unwrap();
+        verify_ml_dsa_cms_signed_data(&cms, content.as_bytes(), std::slice::from_ref(&leaf_cert))
+            .unwrap();
+        let detached =
+            encode_ml_dsa_cms_signed_data_detached(&leaf_cert, &leaf_signer, content.as_bytes())
+                .unwrap();
+        verify_ml_dsa_cms_signed_data(
+            &detached,
+            content.as_bytes(),
+            std::slice::from_ref(&leaf_cert),
+        )
+        .unwrap();
+        assert!(verify_ml_dsa_cms_signed_data(
+            &detached,
+            b"wrong detached content",
+            std::slice::from_ref(&leaf_cert)
+        )
+        .is_err());
+        let timed = encode_ml_dsa_cms_signed_data_with_signers(
+            &[(&leaf_cert, &leaf_signer)],
+            content.as_bytes(),
+            false,
+            Some(now),
+        )
+        .unwrap();
+        verify_ml_dsa_cms_signed_data(&timed, content.as_bytes(), std::slice::from_ref(&leaf_cert))
+            .unwrap();
+        signers.push(leaf_signer);
+        certs.push(leaf_cert);
+    }
+
+    // Mixed ML-DSA-44 leaf under an ML-DSA-87 CA verifies.
+    let ca87 = PqSigner::generate(MlDsaAlgorithm::MlDsa87).unwrap();
+    let ca87_cert =
+        generate_ml_dsa_ca(&ca87, "ML-DSA 87 Root", now - 3600, now + 3650 * 86400).unwrap();
+    let leaf44 = PqSigner::generate(MlDsaAlgorithm::MlDsa44).unwrap();
+    let mixed_leaf = generate_ml_dsa_leaf(
+        &ca87,
+        &ca87_cert,
+        &leaf44,
+        "mixed",
+        &["mixed"],
+        &[],
+        now - 60,
+        now + 3600,
+    )
+    .unwrap();
+    verify_ml_dsa_server_chain(
+        &mixed_leaf,
+        &[],
+        std::slice::from_ref(&ca87_cert),
+        "mixed",
+        now,
+        false,
+    )
+    .unwrap();
+
+    // Multiple signers: all are verified and all must be trusted.
+    let content = b"multi-signer CMS content";
+    let cms = encode_ml_dsa_cms_signed_data_with_signers(
+        &[
+            (certs[0].as_slice(), &signers[0]),
+            (certs[2].as_slice(), &signers[2]),
+        ],
+        content,
+        true,
+        Some(now),
+    )
+    .unwrap();
+    verify_ml_dsa_cms_signed_data(&cms, content, &certs).unwrap();
+    assert!(verify_ml_dsa_cms_signed_data(&cms, content, std::slice::from_ref(&certs[0])).is_err());
+
+    // SigningTime outside certificate validity is rejected.
+    let expired_time = encode_ml_dsa_cms_signed_data_with_signers(
+        &[(&certs[1], &signers[1])],
+        content,
+        false,
+        Some(now - 86400),
+    )
+    .unwrap();
+    assert!(
+        verify_ml_dsa_cms_signed_data(&expired_time, content, std::slice::from_ref(&certs[1]))
+            .is_err()
+    );
+}
+
+#[test]
+fn ml_dsa_encrypted_tls_key_quic_handshake_hello_and_revocation_boundaries() {
+    let _guard = NEXT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clear_env();
+    let dir = temp_dir("quic_hello");
+    let now = now_unix();
+    let (ca_signer, _ca_key) = new_signer();
+    let ca_cert =
+        generate_ml_dsa_ca(&ca_signer, "ML-DSA QUIC CA", now - 3600, now + 3650 * 86400).unwrap();
+    let (server_signer, server_key_plain) = new_signer();
+    let server_cert = generate_ml_dsa_leaf(
+        &ca_signer,
+        &ca_cert,
+        &server_signer,
+        "qaxon",
+        &["qaxon"],
+        &[],
+        now - 3600,
+        now + 30 * 86400,
+    )
+    .unwrap();
+    let (client_signer, client_key_plain) = new_signer();
+    let client_cert = generate_ml_dsa_leaf(
+        &ca_signer,
+        &ca_cert,
+        &client_signer,
+        "client",
+        &["client"],
+        &[],
+        now - 3600,
+        now + 30 * 86400,
+    )
+    .unwrap();
+    let passphrase = b"ml-dsa-tls-passphrase";
+    let pass_file = dir.0.join("pass.txt");
+    write_mode_600(&pass_file, b"ml-dsa-tls-passphrase\n");
+    let ca_path = dir.0.join("ca.pem");
+    std::fs::write(&ca_path, der_to_pem(&ca_cert, "CERTIFICATE")).unwrap();
+    let server_cert_path = dir.0.join("server.pem");
+    std::fs::write(&server_cert_path, der_to_pem(&server_cert, "CERTIFICATE")).unwrap();
+    let server_key_path = dir.0.join("server.key");
+    let encrypted_server_key = encrypt_pkcs8_der(&server_key_plain, passphrase).unwrap();
+    write_mode_600(
+        &server_key_path,
+        der_to_pem(&encrypted_server_key, "ENCRYPTED PRIVATE KEY").as_bytes(),
+    );
+    let client_cert_path = dir.0.join("client.pem");
+    std::fs::write(&client_cert_path, der_to_pem(&client_cert, "CERTIFICATE")).unwrap();
+    let client_key_path = dir.0.join("client.key");
+    write_mode_600(
+        &client_key_path,
+        der_to_pem(&client_key_plain, "PRIVATE KEY").as_bytes(),
+    );
+
+    qaxon_core::quic_transport::install_quic_crypto();
+    std::env::set_var("QAXON_TLS_CA_FILE", &ca_path);
+    std::env::set_var("QAXON_TLS_CERT_FILE", &server_cert_path);
+    std::env::set_var("QAXON_TLS_KEY_PROVIDER", "mldsa");
+    std::env::set_var("QAXON_TLS_PQ_KEY_FILE", &server_key_path);
+    std::env::set_var("QAXON_TLS_KEY_PASSPHRASE_FILE", &pass_file);
+    std::env::set_var("QAXON_TLS_SERVER_NAME", "qaxon");
+    qaxon_core::security_config::clear_tls_credentials_cache();
+
+    // Discovery HELLO end-to-end with the ML-DSA TLS identity.
+    let base = b"ml-dsa hello end-to-end";
+    let payload = qaxon_core::security_config::tls_hello_auth_payload(base)
+        .unwrap()
+        .unwrap();
+    assert_eq!(payload[0], 1);
+    let daemon_id =
+        qaxon_core::security_config::daemon_id_from_certificate_fingerprint(server_cert.as_slice());
+    qaxon_core::security_config::verify_tls_signed_payload(base, &payload, daemon_id).unwrap();
+    assert!(qaxon_core::security_config::verify_tls_signed_payload(
+        b"tampered",
+        &payload,
+        daemon_id
+    )
+    .is_err());
+    assert!(
+        qaxon_core::security_config::verify_tls_signed_payload(base, &payload, daemon_id ^ 1)
+            .is_err()
+    );
+
+    // Revocation configuration with ML-DSA chains is an explicit startup error.
+    std::env::set_var("QAXON_TLS_REQUIRE_OCSP", "1");
+    qaxon_core::security_config::clear_tls_credentials_cache();
+    let error = match qaxon_core::security_config::TlsCredentials::from_env(None) {
+        Ok(_) => panic!("ML-DSA revocation configuration must fail at startup"),
+        Err(error) => error,
+    };
+    assert!(
+        error.contains("not supported with ML-DSA"),
+        "unexpected revocation error: {error}"
+    );
+    std::env::remove_var("QAXON_TLS_REQUIRE_OCSP");
+    qaxon_core::security_config::clear_tls_credentials_cache();
+
+    // QUIC handshake with the encrypted server key and ML-DSA CertificateVerify.
+    let server_config = qaxon_core::quic_transport::configure_server_from_env().unwrap();
+    std::env::set_var("QAXON_TLS_CERT_FILE", &client_cert_path);
+    std::env::set_var("QAXON_TLS_PQ_KEY_FILE", &client_key_path);
+    std::env::remove_var("QAXON_TLS_KEY_PASSPHRASE_FILE");
+    qaxon_core::security_config::clear_tls_credentials_cache();
+    let client_config = qaxon_core::quic_transport::configure_client_for_daemon(None).unwrap();
+    clear_env();
+    qaxon_core::security_config::clear_tls_credentials_cache();
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async move {
+        let server =
+            quinn::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = server.local_addr().unwrap();
+        let accept = tokio::spawn(async move {
+            let incoming = tokio::time::timeout(std::time::Duration::from_secs(5), server.accept())
+                .await
+                .ok()
+                .flatten()?;
+            let connection = incoming.await.ok()?;
+            let (mut send, mut recv) = connection.accept_bi().await.ok()?;
+            let mut buffer = [0u8; 11];
+            recv.read_exact(&mut buffer).await.ok()?;
+            send.write_all(&buffer).await.ok()?;
+            send.finish().ok()?;
+            Some(connection)
+        });
+        let client_endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let connecting = client_endpoint
+            .connect_with(client_config, addr, "qaxon")
+            .unwrap();
+        let connection = tokio::time::timeout(std::time::Duration::from_secs(5), connecting)
+            .await
+            .unwrap()
+            .unwrap();
+        let (mut send, mut recv) = connection.open_bi().await.unwrap();
+        send.write_all(b"ml-dsa quic").await.unwrap();
+        send.finish().unwrap();
+        let mut received = vec![0u8; 11];
+        recv.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received, b"ml-dsa quic");
+        let server_connection = accept.await.unwrap();
+        assert!(server_connection.is_some());
+    });
+}
+
+#[derive(serde::Deserialize)]
+struct InteropFixture {
+    source: String,
+    variants: Vec<InteropVariant>,
+}
+
+#[derive(serde::Deserialize)]
+struct InteropVariant {
+    name: String,
+    root_der: String,
+    leaf_der: String,
+    public_key: String,
+    message: String,
+    signature: String,
+    cert_verify_message: String,
+    cert_verify_signature: String,
+    cms_content: String,
+    cms_der: String,
+    cms_detached_der: String,
+}
+
+fn decode_fixture(value: &str) -> Vec<u8> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD
+        .decode(value.as_bytes())
+        .unwrap()
+}
+
+#[test]
+fn go_1_27_mldsa_x509_certificate_verify_and_cms_interop_vectors() {
+    let fixture: InteropFixture =
+        serde_json::from_str(include_str!("data/mldsa_interop.json")).unwrap();
+    assert!(fixture.source.contains("Go 1.27"));
+    assert_eq!(fixture.variants.len(), 3);
+    let now = now_unix();
+    for variant in fixture.variants {
+        let algorithm = MlDsaAlgorithm::parse(&variant.name).unwrap();
+        let root = decode_fixture(&variant.root_der);
+        let leaf = decode_fixture(&variant.leaf_der);
+        let public_key = decode_fixture(&variant.public_key);
+        let message = decode_fixture(&variant.message);
+        let signature = decode_fixture(&variant.signature);
+        qaxon_core::pq::verify_ml_dsa(algorithm, &public_key, &message, &signature).unwrap();
+        let mut bad_signature = signature.clone();
+        bad_signature[0] ^= 1;
+        assert!(
+            qaxon_core::pq::verify_ml_dsa(algorithm, &public_key, &message, &bad_signature)
+                .is_err()
+        );
+
+        verify_ml_dsa_server_chain(&leaf, &[], std::slice::from_ref(&root), "qaxon", now, false)
+            .unwrap();
+        verify_ml_dsa_client_chain(&leaf, &[], std::slice::from_ref(&root), now).unwrap();
+        let cert_verify_message = decode_fixture(&variant.cert_verify_message);
+        let cert_verify_signature = decode_fixture(&variant.cert_verify_signature);
+        qaxon_core::pq_x509::verify_tls13_ml_dsa_signature(
+            &leaf,
+            &cert_verify_message,
+            &cert_verify_signature,
+        )
+        .unwrap();
+        let mut tampered_cv = cert_verify_signature.clone();
+        tampered_cv[0] ^= 1;
+        assert!(qaxon_core::pq_x509::verify_tls13_ml_dsa_signature(
+            &leaf,
+            &cert_verify_message,
+            &tampered_cv
+        )
+        .is_err());
+
+        let content = decode_fixture(&variant.cms_content);
+        let cms = decode_fixture(&variant.cms_der);
+        let cms_detached = decode_fixture(&variant.cms_detached_der);
+        verify_ml_dsa_cms_signed_data(&cms, &content, std::slice::from_ref(&leaf)).unwrap();
+        verify_ml_dsa_cms_signed_data(&cms_detached, &content, std::slice::from_ref(&leaf))
+            .unwrap();
+        assert!(verify_ml_dsa_cms_signed_data(
+            &cms,
+            b"not the Go content",
+            std::slice::from_ref(&leaf)
+        )
+        .is_err());
+
+        // Wrap the external Go CMS in a standard S/MIME clear-signed envelope.
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&cms);
+        let boundary = "go-mldsa-interop";
+        let mut smime = Vec::new();
+        smime.extend_from_slice(
+            format!(
+                "MIME-Version: 1.0\r\nContent-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; micalg=sha-256; boundary=\"{boundary}\"\r\n\r\n--{boundary}\r\nContent-Type: text/xml\r\nContent-Transfer-Encoding: binary\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        smime.extend_from_slice(&content);
+        smime.extend_from_slice(
+            format!(
+                "\r\n--{boundary}\r\nContent-Type: application/pkcs7-signature; name=\"smime.p7s\"\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        for chunk in encoded.as_bytes().chunks(64) {
+            smime.extend_from_slice(chunk);
+            smime.extend_from_slice(b"\r\n");
+        }
+        smime.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        verify_ml_dsa_smime_clear_signed(&smime, &content, std::slice::from_ref(&leaf)).unwrap();
+    }
 }

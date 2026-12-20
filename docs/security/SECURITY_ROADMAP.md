@@ -130,12 +130,18 @@ shared-memory protection. The exact claims and residual limits are documented in
   key rollover), optional pinned ML-DSA SROS2 CMS sidecars (`permissions.pqsig`,
   `governance.pqsig` via `QAXON_PQ_CA_TRUST_FILE`), and `QAXON_PQ_REQUIRE=1`
   rejects classical-only control messages (with
-  `QAXON_PQ_REQUIRE_KEYSTORE=1` requiring CMS sidecars). Opt-in ML-DSA-65 X.509
-  certificate chains, TLS 1.3 CertificateVerify, and standard CMS
-  SignedData/S/MIME signatures are implemented via
-  `QAXON_TLS_KEY_PROVIDER=mldsa`/`QAXON_TLS_PQ_KEY_FILE`, and CT SCT
-  verification via `QAXON_CT_*` (embedded, TLS-extension, and OCSP-stapled
-  SCTs with STH/Merkle auditing primitives and validity/operator policy).
+  `QAXON_PQ_REQUIRE_KEYSTORE=1` requiring CMS sidecars). Opt-in ML-DSA-44/65/87
+  X.509 certificate chains, TLS 1.3 CertificateVerify, and standard CMS
+  SignedData/S/MIME signatures (multi-signer, detached content, optional
+  signingTime; encrypted PKCS#8 keys; hardened pathLen/NameConstraints/keyUsage
+  chain validation and explicit trust-anchor policy) are implemented via
+  `QAXON_TLS_KEY_PROVIDER=mldsa`/`QAXON_TLS_PQ_KEY_FILE` and
+  `QAXON_PKI_KEY_TYPE=mldsa44|mldsa65|mldsa87`; Go 1.27 interoperability
+  vectors and ML-DSA QUIC/HELLO tests are included. ML-DSA revocation
+  configuration is rejected explicitly at startup and fails closed at runtime.
+  CT SCT verification uses `QAXON_CT_*` (embedded, TLS-extension, and
+  OCSP-stapled SCTs with STH/Merkle auditing primitives and
+  validity/operator policy).
 - **Protocol compatibility.** Graph sync and broker framing changes are gated by
   `GATEWAY_VERSION=7`; graph sync uses `QXSYNC03` frames carrying per-endpoint
   DDS metadata, and mixed versions fail closed.
@@ -171,10 +177,13 @@ shared-memory protection. The exact claims and residual limits are documented in
   connection (directly mapped SHM rings and network/direct-session peers still
   require deployment UID/namespace isolation). Pinned-only
   mode without an issuer chain cannot validate CRL/OCSP and fails closed.
-- **Default PKI/TLS signatures and DDS transport limits.** ML-DSA X.509/TLS/CMS
-  is opt-in (`QAXON_TLS_KEY_PROVIDER=mldsa`); default PKI generates P-256 keys
-  and ML-DSA certificate verification does not use OpenSSL CRL/OCSP/stapled OCSP
-  checks (fails closed if configured). Standard ROS 2 QoS has no partition or
+- **Default PKI/TLS signatures and DDS transport limits.** ML-DSA-44/65/87
+  X.509/TLS/CMS is opt-in (`QAXON_TLS_KEY_PROVIDER=mldsa` or
+  `QAXON_PKI_KEY_TYPE=mldsa44|mldsa65|mldsa87`); default PKI generates P-256
+  keys and ML-DSA certificate verification does not use OpenSSL CRL/OCSP/stapled
+  OCSP checks (revocation configuration is rejected at startup and runtime
+  material fails closed). Native PKCS#11 ML-DSA signing is not supported because
+  available SoftHSM/PKCS#11 deployments lack ML-DSA mechanisms. Standard ROS 2 QoS has no partition or
   per-sample-tag fields, so dynamic partitions (`QAXON_DDS_DYNAMIC_PARTITIONS=1`)
   and per-sample tags use QAXON extension APIs/C ABI; per-sample tags are local
   SHM only (local-only publishes work in gateway sessions when no remote

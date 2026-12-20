@@ -9,7 +9,6 @@
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -25,9 +24,11 @@ use rustls_pki_types::SubjectPublicKeyInfoDer;
 use crate::der::{
     encode_integer_u64, encode_oid, oid_content, read_exact_tlv, read_tlv, sequence, tlv, DerTlv,
 };
-use crate::pq::{verify_ml_dsa_65, PqSigner};
+use crate::pq::{verify_ml_dsa, MlDsaAlgorithm, PqSigner};
 
+const ML_DSA_44_OID: &str = "2.16.840.1.101.3.4.3.17";
 const ML_DSA_65_OID: &str = "2.16.840.1.101.3.4.3.18";
+const ML_DSA_87_OID: &str = "2.16.840.1.101.3.4.3.19";
 const OID_SHA256: &str = "2.16.840.1.101.3.4.2.1";
 const OID_SIGNED_DATA: &str = "1.2.840.113549.1.7.2";
 const OID_DATA: &str = "1.2.840.113549.1.7.1";
@@ -37,6 +38,7 @@ const OID_BASIC_CONSTRAINTS: &str = "2.5.29.19";
 const OID_KEY_USAGE: &str = "2.5.29.15";
 const OID_EKU: &str = "2.5.29.37";
 const OID_SAN: &str = "2.5.29.17";
+const OID_NAME_CONSTRAINTS: &str = "2.5.29.30";
 const OID_SERVER_AUTH: &str = "1.3.6.1.5.5.7.3.1";
 const OID_CLIENT_AUTH: &str = "1.3.6.1.5.5.7.3.2";
 const OID_COMMON_NAME: &str = "2.5.4.3";
@@ -71,8 +73,20 @@ fn oid_is(content: &[u8], dotted: &str) -> bool {
     oid_content(dotted).is_ok_and(|expected| expected == content)
 }
 
-fn ml_dsa_alg_identifier() -> Vec<u8> {
-    sequence(&[&encode_oid(ML_DSA_65_OID).expect("constant OID")])
+fn ml_dsa_oid_algorithm(oid: &[u8]) -> Option<MlDsaAlgorithm> {
+    if oid_is(oid, ML_DSA_44_OID) {
+        Some(MlDsaAlgorithm::MlDsa44)
+    } else if oid_is(oid, ML_DSA_65_OID) {
+        Some(MlDsaAlgorithm::MlDsa65)
+    } else if oid_is(oid, ML_DSA_87_OID) {
+        Some(MlDsaAlgorithm::MlDsa87)
+    } else {
+        None
+    }
+}
+
+fn ml_dsa_alg_identifier(algorithm: MlDsaAlgorithm) -> Vec<u8> {
+    sequence(&[&encode_oid(algorithm.oid()).expect("constant OID")])
 }
 
 fn sha256_alg_identifier() -> Vec<u8> {
@@ -223,18 +237,161 @@ fn parse_alg_identifier(content: &[u8]) -> Result<Vec<u8>, String> {
     Ok(oid.content.to_vec())
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct ParsedNameConstraints {
+    permitted_dns: Vec<String>,
+    excluded_dns: Vec<String>,
+    permitted_ips: Vec<(Vec<u8>, Vec<u8>)>,
+    excluded_ips: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
 #[derive(Default)]
 struct ParsedExtensions {
     is_ca: bool,
+    path_len: Option<u32>,
+    has_key_usage: bool,
     has_digital_signature: bool,
+    key_cert_sign: bool,
+    crl_sign: bool,
     eku: Option<Vec<String>>,
     san_dns: Vec<String>,
     san_ips: Vec<IpAddr>,
+    name_constraints: ParsedNameConstraints,
+}
+
+fn key_usage_bit(bits: &DerTlv<'_>, index: usize) -> Result<bool, String> {
+    if bits.tag != 0x03 || bits.content.len() < 2 || bits.content[0] > 7 {
+        return Err("invalid KeyUsage BIT STRING".into());
+    }
+    let byte_index = 1 + index / 8;
+    if byte_index >= bits.content.len() {
+        return Ok(false);
+    }
+    Ok(bits.content[byte_index] & (0x80 >> (index % 8)) != 0)
+}
+
+fn parse_u32_der_integer(tlv: &DerTlv<'_>, label: &str) -> Result<u32, String> {
+    if tlv.tag != 0x02 || tlv.content.is_empty() || tlv.content[0] & 0x80 != 0 {
+        return Err(format!("invalid {label}"));
+    }
+    let mut value = 0u32;
+    for byte in tlv.content {
+        value = value
+            .checked_mul(256)
+            .and_then(|v| v.checked_add(*byte as u32))
+            .ok_or_else(|| format!("{label} overflow"))?;
+    }
+    Ok(value)
+}
+
+fn parse_subtrees(
+    wrapper: &DerTlv<'_>,
+    label: &str,
+    dns: &mut Vec<String>,
+    ips: &mut Vec<(Vec<u8>, Vec<u8>)>,
+) -> Result<(), String> {
+    if wrapper.content.is_empty() {
+        return Err(format!("{label} GeneralSubtrees is empty"));
+    }
+    let mut pos = 0;
+    while pos < wrapper.content.len() {
+        let subtree = read_tlv(wrapper.content, &mut pos, "GeneralSubtree")?;
+        if subtree.tag != 0x30 {
+            return Err(format!("invalid {label} GeneralSubtree tag"));
+        }
+        let mut sp = 0;
+        let base = read_tlv(subtree.content, &mut sp, "GeneralSubtree base")?;
+        while sp < subtree.content.len() {
+            let option = read_tlv(subtree.content, &mut sp, "GeneralSubtree option")?;
+            match option.tag {
+                0x80 => {
+                    let minimum = parse_u32_der_integer(&option, "GeneralSubtree minimum")?;
+                    if minimum != 0 {
+                        return Err("non-zero NameConstraints minimum is unsupported".into());
+                    }
+                }
+                0x81 => {
+                    let _maximum = parse_u32_der_integer(&option, "GeneralSubtree maximum")?;
+                }
+                _ => return Err("invalid GeneralSubtree option".into()),
+            }
+        }
+        match base.tag {
+            0x82 => {
+                let name = std::str::from_utf8(base.content)
+                    .map_err(|_| "invalid NameConstraints dNSName".to_string())?
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase();
+                if name.is_empty() || name.len() > 253 || name.contains('\0') {
+                    return Err("invalid NameConstraints dNSName length".into());
+                }
+                dns.push(name);
+            }
+            0x87 => match base.content.len() {
+                8 | 32 => {
+                    let half = base.content.len() / 2;
+                    ips.push((base.content[..half].to_vec(), base.content[half..].to_vec()));
+                }
+                _ => return Err("invalid NameConstraints iPAddress length".into()),
+            },
+            _ => {
+                return Err(format!(
+                    "unsupported NameConstraints GeneralName tag 0x{:02x}",
+                    base.tag
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_name_constraints(value: &[u8]) -> Result<ParsedNameConstraints, String> {
+    let seq = read_exact_tlv(value, 0x30, "NameConstraints")?;
+    let mut parsed = ParsedNameConstraints::default();
+    let mut pos = 0;
+    let mut saw_permitted = false;
+    let mut saw_excluded = false;
+    while pos < seq.content.len() {
+        let field = read_tlv(seq.content, &mut pos, "NameConstraints field")?;
+        match field.tag {
+            0xa0 => {
+                if saw_permitted {
+                    return Err("duplicate NameConstraints permittedSubtrees".into());
+                }
+                saw_permitted = true;
+                parse_subtrees(
+                    &field,
+                    "permittedSubtrees",
+                    &mut parsed.permitted_dns,
+                    &mut parsed.permitted_ips,
+                )?;
+            }
+            0xa1 => {
+                if saw_excluded {
+                    return Err("duplicate NameConstraints excludedSubtrees".into());
+                }
+                saw_excluded = true;
+                parse_subtrees(
+                    &field,
+                    "excludedSubtrees",
+                    &mut parsed.excluded_dns,
+                    &mut parsed.excluded_ips,
+                )?;
+            }
+            other => {
+                return Err(format!(
+                    "unsupported NameConstraints field tag 0x{other:02x}"
+                ))
+            }
+        }
+    }
+    Ok(parsed)
 }
 
 fn parse_extensions(wrapper_content: &[u8]) -> Result<ParsedExtensions, String> {
     let extensions = read_exact_tlv(wrapper_content, 0x30, "Extensions")?;
     let mut parsed = ParsedExtensions::default();
+    let mut seen_oids = std::collections::HashSet::new();
     let mut pos = 0;
     while pos < extensions.content.len() {
         let ext = read_tlv(extensions.content, &mut pos, "Extension")?;
@@ -245,6 +402,9 @@ fn parse_extensions(wrapper_content: &[u8]) -> Result<ParsedExtensions, String> 
         let oid = read_tlv(ext.content, &mut xpos, "extension OID")?;
         if oid.tag != 0x06 {
             return Err("invalid extension OID tag".into());
+        }
+        if !seen_oids.insert(oid.content.to_vec()) {
+            return Err("duplicate certificate extension".into());
         }
         let mut next = read_tlv(ext.content, &mut xpos, "extension value")?;
         if next.tag == 0x01 {
@@ -269,18 +429,21 @@ fn parse_extensions(wrapper_content: &[u8]) -> Result<ParsedExtensions, String> 
             }
             if p < seq.content.len() {
                 let path_len = read_tlv(seq.content, &mut p, "BasicConstraints pathLen")?;
-                if path_len.tag != 0x02 {
-                    return Err("invalid BasicConstraints pathLenConstraint".into());
+                let value = parse_u32_der_integer(&path_len, "BasicConstraints pathLenConstraint")?;
+                if !parsed.is_ca {
+                    return Err("BasicConstraints pathLenConstraint requires cA".into());
                 }
+                parsed.path_len = Some(value);
             }
             if p != seq.content.len() {
                 return Err("trailing fields in BasicConstraints".into());
             }
         } else if oid_is(oid.content, OID_KEY_USAGE) {
             let bits = read_exact_tlv(value, 0x03, "KeyUsage")?;
-            if bits.content.len() >= 2 && bits.content[1] & 0x80 != 0 {
-                parsed.has_digital_signature = true;
-            }
+            parsed.has_key_usage = true;
+            parsed.has_digital_signature = key_usage_bit(&bits, 0)?;
+            parsed.key_cert_sign = key_usage_bit(&bits, 5)?;
+            parsed.crl_sign = key_usage_bit(&bits, 6)?;
         } else if oid_is(oid.content, OID_EKU) {
             let seq = read_exact_tlv(value, 0x30, "ExtendedKeyUsage")?;
             let mut p = 0;
@@ -326,6 +489,8 @@ fn parse_extensions(wrapper_content: &[u8]) -> Result<ParsedExtensions, String> 
                     _ => {}
                 }
             }
+        } else if oid_is(oid.content, OID_NAME_CONSTRAINTS) {
+            parsed.name_constraints = parse_name_constraints(value)?;
         }
     }
     Ok(parsed)
@@ -373,7 +538,11 @@ pub struct ParsedMlDsaCertificate {
     pub spki_oid: Vec<u8>,
     pub public_key: Vec<u8>,
     pub is_ca: bool,
+    pub path_len: Option<u32>,
+    pub has_key_usage: bool,
     pub has_digital_signature: bool,
+    pub key_cert_sign: bool,
+    pub crl_sign: bool,
     pub eku: Option<Vec<String>>,
     pub san_dns: Vec<String>,
     pub san_ips: Vec<IpAddr>,
@@ -381,12 +550,29 @@ pub struct ParsedMlDsaCertificate {
     pub signature_algorithm_oid: Vec<u8>,
     pub tbs_signature_algorithm_oid: Vec<u8>,
     pub signature: Vec<u8>,
+    pub(crate) name_constraints: ParsedNameConstraints,
 }
 
 impl ParsedMlDsaCertificate {
     pub fn is_ml_dsa(&self) -> bool {
-        oid_is(&self.spki_oid, ML_DSA_65_OID)
-            || oid_is(&self.signature_algorithm_oid, ML_DSA_65_OID)
+        self.ml_dsa_algorithm().is_some()
+    }
+
+    /// Signature algorithm parameter set if this certificate is signed with
+    /// ML-DSA.
+    pub fn ml_dsa_signature_algorithm(&self) -> Option<MlDsaAlgorithm> {
+        ml_dsa_oid_algorithm(&self.signature_algorithm_oid)
+    }
+
+    /// Public-key parameter set if this certificate carries an ML-DSA key.
+    pub fn ml_dsa_algorithm(&self) -> Option<MlDsaAlgorithm> {
+        ml_dsa_oid_algorithm(&self.spki_oid)
+            .or_else(|| ml_dsa_oid_algorithm(&self.signature_algorithm_oid))
+    }
+
+    /// ML-DSA public-key parameter set if the SubjectPublicKeyInfo is ML-DSA.
+    pub fn ml_dsa_public_key_algorithm(&self) -> Option<MlDsaAlgorithm> {
+        ml_dsa_oid_algorithm(&self.spki_oid)
     }
 
     pub fn is_current_at(&self, now: i64) -> Result<(), String> {
@@ -533,7 +719,11 @@ pub fn parse_certificate(der: &[u8]) -> Result<ParsedMlDsaCertificate, String> {
         spki_oid,
         public_key,
         is_ca: extensions.is_ca,
+        path_len: extensions.path_len,
+        has_key_usage: extensions.has_key_usage,
         has_digital_signature: extensions.has_digital_signature,
+        key_cert_sign: extensions.key_cert_sign,
+        crl_sign: extensions.crl_sign,
         eku: extensions.eku,
         san_dns: extensions.san_dns,
         san_ips: extensions.san_ips,
@@ -541,6 +731,7 @@ pub fn parse_certificate(der: &[u8]) -> Result<ParsedMlDsaCertificate, String> {
         signature_algorithm_oid,
         tbs_signature_algorithm_oid,
         signature,
+        name_constraints: extensions.name_constraints,
     })
 }
 
@@ -621,11 +812,20 @@ fn verify_signed_by(
     child: &ParsedMlDsaCertificate,
     issuer: &ParsedMlDsaCertificate,
 ) -> Result<(), String> {
-    if oid_is(&child.signature_algorithm_oid, ML_DSA_65_OID) {
-        if !oid_is(&issuer.spki_oid, ML_DSA_65_OID) {
-            return Err("ML-DSA certificate is not issued by an ML-DSA key".into());
+    if let Some(algorithm) = child.ml_dsa_signature_algorithm() {
+        if !oid_is(&issuer.spki_oid, algorithm.oid()) {
+            return Err(format!(
+                "ML-DSA {} certificate is not issued by a matching ML-DSA {} key",
+                algorithm.label(),
+                algorithm.label()
+            ));
         }
-        return verify_ml_dsa_65(&issuer.public_key, &child.tbs_raw, &child.signature);
+        return verify_ml_dsa(
+            algorithm,
+            &issuer.public_key,
+            &child.tbs_raw,
+            &child.signature,
+        );
     }
     verify_classical_certificate_signature(
         &issuer.der,
@@ -651,6 +851,112 @@ fn dns_name_matches(pattern: &str, expected: &str) -> bool {
     pattern == expected
 }
 
+fn dns_constraint_matches(constraint: &str, name: &str) -> bool {
+    let constraint = constraint.trim_end_matches('.').to_ascii_lowercase();
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    if let Some(suffix) = constraint.strip_prefix('.') {
+        return !suffix.is_empty() && name.ends_with(&format!(".{suffix}"));
+    }
+    if name == constraint {
+        return true;
+    }
+    !constraint.is_empty() && name.ends_with(&format!(".{constraint}"))
+}
+
+fn ip_constraint_matches(base: &[u8], mask: &[u8], ip: &IpAddr) -> bool {
+    let octets: Vec<u8> = match ip {
+        IpAddr::V4(v4) => v4.octets().to_vec(),
+        IpAddr::V6(v6) => v6.octets().to_vec(),
+    };
+    base.len() == mask.len()
+        && octets.len() == base.len()
+        && octets
+            .iter()
+            .zip(base)
+            .zip(mask)
+            .all(|((ip_byte, base_byte), mask_byte)| {
+                (ip_byte & mask_byte) == (base_byte & mask_byte)
+            })
+}
+
+fn verify_name_constraints(
+    leaf: &ParsedMlDsaCertificate,
+    constraints: &ParsedNameConstraints,
+) -> Result<(), String> {
+    let mut dns_names: Vec<String> = leaf.san_dns.clone();
+    if leaf.san_dns.is_empty() && leaf.san_ips.is_empty() {
+        if let Some(cn) = leaf.common_name.as_ref() {
+            dns_names.push(cn.to_ascii_lowercase());
+        }
+    }
+    for name in &dns_names {
+        if constraints
+            .excluded_dns
+            .iter()
+            .any(|constraint| dns_constraint_matches(constraint, name))
+        {
+            return Err(format!(
+                "leaf DNS name '{name}' is excluded by issuer NameConstraints"
+            ));
+        }
+        if !constraints.permitted_dns.is_empty()
+            && !constraints
+                .permitted_dns
+                .iter()
+                .any(|constraint| dns_constraint_matches(constraint, name))
+        {
+            return Err(format!(
+                "leaf DNS name '{name}' is outside issuer permitted NameConstraints"
+            ));
+        }
+    }
+    for ip in &leaf.san_ips {
+        if constraints
+            .excluded_ips
+            .iter()
+            .any(|(base, mask)| ip_constraint_matches(base, mask, ip))
+        {
+            return Err(format!(
+                "leaf IP address '{ip}' is excluded by issuer NameConstraints"
+            ));
+        }
+        if !constraints.permitted_ips.is_empty()
+            && !constraints
+                .permitted_ips
+                .iter()
+                .any(|(base, mask)| ip_constraint_matches(base, mask, ip))
+        {
+            return Err(format!(
+                "leaf IP address '{ip}' is outside issuer permitted NameConstraints"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_issuer_constraints(
+    leaf: &ParsedMlDsaCertificate,
+    issuer: &ParsedMlDsaCertificate,
+    now: i64,
+    intermediates_below: usize,
+) -> Result<(), String> {
+    issuer.is_current_at(now)?;
+    if !issuer.is_ca {
+        return Err("issuer certificate is not a CA".into());
+    }
+    if !issuer.has_key_usage || !issuer.key_cert_sign {
+        return Err("issuer certificate KeyUsage lacks keyCertSign".into());
+    }
+    if let Some(limit) = issuer.path_len {
+        if intermediates_below > limit as usize {
+            return Err(format!(
+                "certificate chain violates pathLenConstraint {limit} (found {intermediates_below} intermediate CA certificates)"
+            ));
+        }
+    }
+    verify_name_constraints(leaf, &issuer.name_constraints)
+}
+
 fn verify_leaf_constraints(
     leaf: &ParsedMlDsaCertificate,
     issuer: &ParsedMlDsaCertificate,
@@ -661,11 +967,8 @@ fn verify_leaf_constraints(
     if leaf.is_ca {
         return Err("leaf certificate must not be a CA".into());
     }
-    if !oid_is(&leaf.spki_oid, ML_DSA_65_OID) {
-        // The ML-DSA TLS path expects an ML-DSA leaf key for CertificateVerify.
-        if !oid_is(&leaf.signature_algorithm_oid, ML_DSA_65_OID) {
-            return Err("certificate is not an ML-DSA certificate".into());
-        }
+    if leaf.ml_dsa_algorithm().is_none() {
+        return Err("certificate is not an ML-DSA certificate".into());
     }
     if !leaf.has_digital_signature {
         return Err("leaf certificate KeyUsage lacks digitalSignature".into());
@@ -690,6 +993,7 @@ fn verify_chain_inner(
     let mut current = leaf.clone();
     let mut leaf_issuer: Option<ParsedMlDsaCertificate> = None;
     let mut visited: Vec<Vec<u8>> = vec![current.der.clone()];
+    let mut ca_below = 0usize;
     for depth in 0..MAX_CERT_CHAIN_DEPTH {
         current.is_current_at(now)?;
         if roots
@@ -699,9 +1003,8 @@ fn verify_chain_inner(
             if depth == 0 {
                 return Err("leaf certificate is directly a trust anchor".into());
             }
-            if !current.is_ca {
-                return Err("trust anchor is not a CA certificate".into());
-            }
+            verify_issuer_constraints(&leaf, &current, now, ca_below)
+                .map_err(|error| format!("invalid trust anchor: {error}"))?;
             // A self-issued trust anchor must present a valid self-signature.
             // Pinned cross-signed roots (issuer != subject) are accepted as
             // explicit trust anchors without chasing their external issuer.
@@ -715,6 +1018,8 @@ fn verify_chain_inner(
         if !current.is_ca && depth > 0 {
             return Err("non-CA certificate appears in chain".into());
         }
+        let next_ca_below =
+            ca_below + usize::from(current.is_ca && current.issuer_raw != current.subject_raw);
         let issuer_index = candidates.iter().position(|candidate| {
             candidate.subject_raw == current.issuer_raw
                 && candidate.is_ca
@@ -725,6 +1030,7 @@ fn verify_chain_inner(
             .ok_or_else(|| {
                 format!("no trusted CA certificate issued the certificate at depth {depth}")
             })?;
+        verify_issuer_constraints(&leaf, &issuer, now, next_ca_below)?;
         if visited.iter().any(|der| der == &issuer.der) {
             return Err("certificate chain loop detected".into());
         }
@@ -733,6 +1039,7 @@ fn verify_chain_inner(
         }
         visited.push(issuer.der.clone());
         current = issuer;
+        ca_below = next_ca_below;
     }
     Err("certificate chain exceeds maximum depth".into())
 }
@@ -817,11 +1124,15 @@ fn build_name_common_name(common_name: &str) -> Result<Vec<u8>, String> {
     Ok(sequence(&[&rdn]))
 }
 
-fn ml_dsa_spki_der(public_key: &[u8]) -> Result<Vec<u8>, String> {
-    if public_key.is_empty() {
-        return Err("ML-DSA public key is empty".into());
+fn ml_dsa_spki_der(public_key: &[u8], algorithm: MlDsaAlgorithm) -> Result<Vec<u8>, String> {
+    if public_key.len() != algorithm.public_key_len() {
+        return Err(format!(
+            "ML-DSA {} public key has invalid length {}",
+            algorithm.label(),
+            public_key.len()
+        ));
     }
-    let alg = ml_dsa_alg_identifier();
+    let alg = ml_dsa_alg_identifier(algorithm);
     let mut bits = Vec::with_capacity(1 + public_key.len());
     bits.push(0);
     bits.extend_from_slice(public_key);
@@ -851,9 +1162,11 @@ fn next_serial() -> Vec<u8> {
     encode_integer_u64(value.max(1))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_certificate(
     issuer_signer: &PqSigner,
     subject_public_key: &[u8],
+    subject_algorithm: MlDsaAlgorithm,
     issuer_name: &[u8],
     subject_name: &[u8],
     not_before: i64,
@@ -865,12 +1178,12 @@ fn build_certificate(
     }
     let version = tlv(0xa0, &encode_integer_u64(2));
     let serial = next_serial();
-    let sig_alg = ml_dsa_alg_identifier();
+    let sig_alg = ml_dsa_alg_identifier(issuer_signer.algorithm());
     let validity = sequence(&[
         &encode_asn1_time(not_before)?,
         &encode_asn1_time(not_after)?,
     ]);
-    let spki = ml_dsa_spki_der(subject_public_key)?;
+    let spki = ml_dsa_spki_der(subject_public_key, subject_algorithm)?;
     let extensions = build_extensions(extensions);
     let tbs = sequence(&[
         &version,
@@ -889,7 +1202,7 @@ fn build_certificate(
     Ok(sequence(&[&tbs, &sig_alg, &tlv(0x03, &sig_bits)]))
 }
 
-/// Build an ML-DSA-65 self-signed CA certificate.
+/// Build a self-signed ML-DSA CA certificate using the signer's parameter set.
 pub fn generate_ml_dsa_ca(
     signer: &PqSigner,
     common_name: &str,
@@ -904,9 +1217,11 @@ pub fn generate_ml_dsa_ca(
         build_extension(OID_BASIC_CONSTRAINTS, true, &basic_constraints)?,
         build_extension(OID_KEY_USAGE, true, &key_usage)?,
     ];
+    let algorithm = signer.algorithm();
     let cert = build_certificate(
         signer,
         signer.public_key(),
+        algorithm,
         &name,
         &name,
         not_before,
@@ -918,7 +1233,7 @@ pub fn generate_ml_dsa_ca(
     Ok(cert)
 }
 
-/// Build an ML-DSA-65 leaf certificate signed by `ca_signer`/`ca_cert_der`.
+/// Build an ML-DSA leaf certificate signed by `ca_signer`/`ca_cert_der`.
 #[allow(clippy::too_many_arguments)]
 pub fn generate_ml_dsa_leaf(
     ca_signer: &PqSigner,
@@ -930,10 +1245,11 @@ pub fn generate_ml_dsa_leaf(
     not_before: i64,
     not_after: i64,
 ) -> Result<Vec<u8>, String> {
-    generate_ml_dsa_leaf_for_public_key(
+    generate_ml_dsa_leaf_for_public_key_with_algorithm(
         ca_signer,
         ca_cert_der,
         leaf_signer.public_key(),
+        leaf_signer.algorithm(),
         common_name,
         san_dns,
         san_ips,
@@ -942,8 +1258,9 @@ pub fn generate_ml_dsa_leaf(
     )
 }
 
-/// Build an ML-DSA-65 leaf certificate for an externally supplied raw ML-DSA
-/// public key (for example, the public key parsed from a PKCS#10 CSR).
+/// Build an ML-DSA leaf certificate for an externally supplied raw ML-DSA
+/// public key (for example, the public key parsed from a PKCS#10 CSR). The
+/// parameter set is inferred from the public-key length.
 #[allow(clippy::too_many_arguments)]
 pub fn generate_ml_dsa_leaf_for_public_key(
     ca_signer: &PqSigner,
@@ -955,11 +1272,46 @@ pub fn generate_ml_dsa_leaf_for_public_key(
     not_before: i64,
     not_after: i64,
 ) -> Result<Vec<u8>, String> {
+    let algorithm =
+        MlDsaAlgorithm::from_public_key_len(subject_public_key.len()).ok_or_else(|| {
+            format!(
+                "unsupported ML-DSA public key length {}",
+                subject_public_key.len()
+            )
+        })?;
+    generate_ml_dsa_leaf_for_public_key_with_algorithm(
+        ca_signer,
+        ca_cert_der,
+        subject_public_key,
+        algorithm,
+        common_name,
+        san_dns,
+        san_ips,
+        not_before,
+        not_after,
+    )
+}
+
+/// Build an ML-DSA leaf certificate for an externally supplied public key and
+/// explicit ML-DSA parameter set.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_ml_dsa_leaf_for_public_key_with_algorithm(
+    ca_signer: &PqSigner,
+    ca_cert_der: &[u8],
+    subject_public_key: &[u8],
+    subject_algorithm: MlDsaAlgorithm,
+    common_name: &str,
+    san_dns: &[&str],
+    san_ips: &[&str],
+    not_before: i64,
+    not_after: i64,
+) -> Result<Vec<u8>, String> {
     let ca = parse_certificate(ca_cert_der)?;
+    let ca_algorithm = ca_signer.algorithm();
     if !ca.is_ca {
         return Err("issuer certificate is not a CA".into());
     }
-    if !oid_is(&ca.spki_oid, ML_DSA_65_OID) || ca.public_key != ca_signer.public_key() {
+    if !oid_is(&ca.spki_oid, ca_algorithm.oid()) || ca.public_key != ca_signer.public_key() {
         return Err("ca_signer does not match the CA certificate public key".into());
     }
     let subject = build_name_common_name(common_name)?;
@@ -999,6 +1351,7 @@ pub fn generate_ml_dsa_leaf_for_public_key(
     let cert = build_certificate(
         ca_signer,
         subject_public_key,
+        subject_algorithm,
         &ca.subject_raw,
         &subject,
         not_before,
@@ -1032,19 +1385,30 @@ pub fn verify_tls13_ml_dsa_signature(
     signature: &[u8],
 ) -> Result<(), String> {
     let cert = parse_certificate(cert_der)?;
-    if !oid_is(&cert.spki_oid, ML_DSA_65_OID) {
-        return Err("certificate does not carry an ML-DSA-65 public key".into());
+    let algorithm = ml_dsa_oid_algorithm(&cert.spki_oid)
+        .ok_or_else(|| "certificate does not carry an ML-DSA public key".to_string())?;
+    verify_ml_dsa(algorithm, &cert.public_key, message, signature)
+}
+
+/// Map an ML-DSA parameter set to its TLS 1.3 SignatureScheme code point.
+pub fn ml_dsa_tls_scheme(algorithm: MlDsaAlgorithm) -> SignatureScheme {
+    match algorithm {
+        MlDsaAlgorithm::MlDsa44 => SignatureScheme::ML_DSA_44,
+        MlDsaAlgorithm::MlDsa65 => SignatureScheme::ML_DSA_65,
+        MlDsaAlgorithm::MlDsa87 => SignatureScheme::ML_DSA_87,
     }
-    verify_ml_dsa_65(&cert.public_key, message, signature)
 }
 
 struct MlDsaSignerInstance {
+    algorithm: MlDsaAlgorithm,
     signer: Arc<PqSigner>,
 }
 
 impl fmt::Debug for MlDsaSignerInstance {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MlDsaSignerInstance").finish()
+        f.debug_struct("MlDsaSignerInstance")
+            .field("scheme", &ml_dsa_tls_scheme(self.algorithm))
+            .finish()
     }
 }
 
@@ -1054,12 +1418,13 @@ impl Signer for MlDsaSignerInstance {
     }
 
     fn scheme(&self) -> SignatureScheme {
-        SignatureScheme::ML_DSA_65
+        ml_dsa_tls_scheme(self.algorithm)
     }
 }
 
-/// rustls `SigningKey` backed by an ML-DSA-65 key.
+/// rustls `SigningKey` backed by an ML-DSA key.
 pub struct MlDsaTlsSigner {
+    algorithm: MlDsaAlgorithm,
     signer: Arc<PqSigner>,
     spki: SubjectPublicKeyInfoDer<'static>,
 }
@@ -1067,15 +1432,17 @@ pub struct MlDsaTlsSigner {
 impl fmt::Debug for MlDsaTlsSigner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MlDsaTlsSigner")
-            .field("scheme", &SignatureScheme::ML_DSA_65)
+            .field("scheme", &ml_dsa_tls_scheme(self.algorithm))
             .finish()
     }
 }
 
 impl SigningKey for MlDsaTlsSigner {
     fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
-        offered.contains(&SignatureScheme::ML_DSA_65).then(|| {
+        let scheme = ml_dsa_tls_scheme(self.algorithm);
+        offered.contains(&scheme).then(|| {
             Box::new(MlDsaSignerInstance {
+                algorithm: self.algorithm,
                 signer: self.signer.clone(),
             }) as Box<dyn Signer>
         })
@@ -1090,60 +1457,19 @@ impl SigningKey for MlDsaTlsSigner {
     }
 }
 
-fn read_pq_tls_key_file(path: &Path) -> Result<Vec<u8>, String> {
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-        .map_err(|error| format!("open ML-DSA TLS key {}: {error}", path.display()))?;
-    let metadata = file
-        .metadata()
-        .map_err(|error| format!("stat ML-DSA TLS key {}: {error}", path.display()))?;
-    if !metadata.file_type().is_file() {
-        return Err(format!(
-            "ML-DSA TLS key {} is not a regular file",
-            path.display()
-        ));
-    }
-    let euid = unsafe { libc::geteuid() };
-    if metadata.uid() != euid && euid != 0 {
-        return Err(format!(
-            "ML-DSA TLS key {} is not owned by the current user",
-            path.display()
-        ));
-    }
-    let mode = metadata.permissions().mode() & 0o777;
-    if mode & 0o077 != 0 {
-        return Err(format!(
-            "ML-DSA TLS key {} has permissions {mode:04o}; restrict it to 0600",
-            path.display()
-        ));
-    }
-    use std::io::Read;
-    let mut bytes = Vec::new();
-    file.by_ref()
-        .take((1024 * 1024 + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("read ML-DSA TLS key {}: {error}", path.display()))?;
-    if bytes.is_empty() || bytes.len() > 1024 * 1024 {
-        return Err("ML-DSA TLS key is empty or too large".into());
-    }
-    Ok(bytes)
-}
-
 /// Load an ML-DSA TLS signing key from `QAXON_TLS_PQ_KEY_FILE` (falling back
 /// to `QAXON_PQ_SIGNING_KEY_FILE`) and bind it to the certificate public key.
+/// Supports plain or PBES2-encrypted PKCS#8 (passphrase from
+/// `QAXON_TLS_KEY_PASSPHRASE_FILE` / `QAXON_TLS_KEY_PASSPHRASE`).
 pub fn load_ml_dsa_tls_signer(
     cert_der: &[u8],
     certificate_path: &str,
 ) -> Result<(Arc<dyn SigningKey>, SignatureScheme), String> {
     let cert = parse_certificate(cert_der)
         .map_err(|error| format!("parse ML-DSA certificate {certificate_path}: {error}"))?;
-    if !oid_is(&cert.spki_oid, ML_DSA_65_OID) {
-        return Err(format!(
-            "certificate {certificate_path} does not carry an ML-DSA-65 public key"
-        ));
-    }
+    let algorithm = ml_dsa_oid_algorithm(&cert.spki_oid).ok_or_else(|| {
+        format!("certificate {certificate_path} does not carry an ML-DSA public key")
+    })?;
     cert.is_current_at(now_unix())
         .map_err(|error| format!("ML-DSA certificate {certificate_path} is invalid: {error}"))?;
     let key_path = env_nonempty("QAXON_TLS_PQ_KEY_FILE")
@@ -1153,14 +1479,8 @@ pub fn load_ml_dsa_tls_signer(
                 .to_string()
         })?;
     let key_path = Path::new(&key_path);
-    // Enforce file checks before handing the PKCS#8 bytes to PqSigner.
-    let bytes = read_pq_tls_key_file(key_path)?;
-    let signer = if bytes.starts_with(b"-----BEGIN") {
-        PqSigner::from_pkcs8(&decode_pem_pkcs8(&bytes)?)?
-    } else {
-        PqSigner::from_pkcs8(&bytes)?
-    };
-    if signer.public_key() != cert.public_key.as_slice() {
+    let signer = PqSigner::from_file_with_passphrase(key_path, None)?;
+    if signer.algorithm() != algorithm || signer.public_key() != cert.public_key.as_slice() {
         return Err(format!(
             "ML-DSA TLS key {} does not match certificate {certificate_path}",
             key_path.display()
@@ -1168,31 +1488,17 @@ pub fn load_ml_dsa_tls_signer(
     }
     let test = b"QAXON-MLDSA-TLS-SELFTEST-v1";
     let signature = signer.sign(test)?;
-    verify_ml_dsa_65(signer.public_key(), test, &signature)
+    verify_ml_dsa(algorithm, signer.public_key(), test, &signature)
         .map_err(|error| format!("ML-DSA TLS signer self-test failed: {error}"))?;
     let spki = SubjectPublicKeyInfoDer::from(cert.spki_raw.clone()).into_owned();
     Ok((
         Arc::new(MlDsaTlsSigner {
+            algorithm,
             signer: Arc::new(signer),
             spki,
         }),
-        SignatureScheme::ML_DSA_65,
+        ml_dsa_tls_scheme(algorithm),
     ))
-}
-
-fn decode_pem_pkcs8(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let text = std::str::from_utf8(bytes).map_err(|_| "ML-DSA key PEM is not UTF-8")?;
-    let mut b64 = String::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with("-----") {
-            continue;
-        }
-        b64.push_str(line);
-    }
-    base64::engine::general_purpose::STANDARD
-        .decode(b64.as_bytes())
-        .map_err(|error| format!("decode ML-DSA key PEM: {error}"))
 }
 
 fn canonicalize_crlf(data: &[u8]) -> Vec<u8> {
@@ -1208,49 +1514,121 @@ fn canonicalize_crlf(data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Encode a standard CMS SignedData structure (RFC 5652) with an ML-DSA-65
-/// signature over signed attributes.
+const OID_SIGNING_TIME: &str = "1.2.840.113549.1.9.5";
+
+fn encode_cms_signer_info(
+    signer_cert_der: &[u8],
+    signer: &PqSigner,
+    content_digest: &[u8],
+    signing_time: Option<i64>,
+) -> Result<Vec<u8>, String> {
+    let cert = parse_certificate(signer_cert_der)?;
+    let algorithm = ml_dsa_oid_algorithm(&cert.spki_oid)
+        .ok_or_else(|| "CMS ML-DSA signer certificate has no ML-DSA public key".to_string())?;
+    if signer.algorithm() != algorithm || cert.public_key != signer.public_key() {
+        return Err("CMS ML-DSA signer key does not match signer certificate".into());
+    }
+    let sha256_alg = sha256_alg_identifier();
+    let mut attribute_encodings = vec![
+        sequence(&[
+            &encode_oid(OID_CONTENT_TYPE)?,
+            &tlv(0x31, &encode_oid(OID_DATA)?),
+        ]),
+        sequence(&[
+            &encode_oid(OID_MESSAGE_DIGEST)?,
+            &tlv(0x31, &tlv(0x04, content_digest)),
+        ]),
+    ];
+    if let Some(timestamp) = signing_time {
+        attribute_encodings.push(sequence(&[
+            &encode_oid(OID_SIGNING_TIME)?,
+            &tlv(0x31, &encode_asn1_time(timestamp)?),
+        ]));
+    }
+    attribute_encodings.sort();
+    let attrs_content: Vec<u8> = attribute_encodings
+        .iter()
+        .flat_map(|attr| attr.iter().copied())
+        .collect();
+    let signed_attrs_set = tlv(0x31, &attrs_content);
+    let signature = signer.sign(&signed_attrs_set)?;
+    Ok(sequence(&[
+        &encode_integer_u64(1),
+        &sequence(&[&cert.issuer_raw, &cert.serial_raw]),
+        &sha256_alg,
+        &tlv(0xa0, &attrs_content),
+        &ml_dsa_alg_identifier(algorithm),
+        &tlv(0x04, &signature),
+    ]))
+}
+
+/// Encode a standard CMS SignedData structure (RFC 5652) with one ML-DSA
+/// signature over signed attributes and embedded id-data content.
 pub fn encode_ml_dsa_cms_signed_data(
     signer_cert_der: &[u8],
     signer: &PqSigner,
     content: &[u8],
 ) -> Result<Vec<u8>, String> {
-    let cert = parse_certificate(signer_cert_der)?;
-    if !oid_is(&cert.spki_oid, ML_DSA_65_OID) {
-        return Err("CMS ML-DSA signer certificate has no ML-DSA public key".into());
-    }
-    if cert.public_key != signer.public_key() {
-        return Err("CMS ML-DSA signer key does not match signer certificate".into());
+    encode_ml_dsa_cms_signed_data_with_signers(&[(signer_cert_der, signer)], content, false, None)
+}
+
+/// Encode a detached CMS SignedData (no encapsulated eContent) with one
+/// ML-DSA signer.
+pub fn encode_ml_dsa_cms_signed_data_detached(
+    signer_cert_der: &[u8],
+    signer: &PqSigner,
+    content: &[u8],
+) -> Result<Vec<u8>, String> {
+    encode_ml_dsa_cms_signed_data_with_signers(&[(signer_cert_der, signer)], content, true, None)
+}
+
+/// Encode a CMS SignedData with one or more ML-DSA signers. All signer
+/// certificates are embedded; `detached` omits eContent, and `signing_time`
+/// optionally adds an RFC 5652 signingTime signed attribute.
+pub fn encode_ml_dsa_cms_signed_data_with_signers(
+    signers: &[(&[u8], &PqSigner)],
+    content: &[u8],
+    detached: bool,
+    signing_time: Option<i64>,
+) -> Result<Vec<u8>, String> {
+    if signers.is_empty() {
+        return Err("CMS SignedData requires at least one signer".into());
     }
     let digest = hash(MessageDigest::sha256(), content)
         .map_err(|error| format!("hash CMS content: {error}"))?;
-    let content_octet = tlv(0x04, content);
-    let encap = sequence(&[&encode_oid(OID_DATA)?, &tlv(0xa0, &content_octet)]);
+    let encap = if detached {
+        sequence(&[&encode_oid(OID_DATA)?])
+    } else {
+        let content_octet = tlv(0x04, content);
+        sequence(&[&encode_oid(OID_DATA)?, &tlv(0xa0, &content_octet)])
+    };
     let sha256_alg = sha256_alg_identifier();
     let digest_set = tlv(0x31, &sha256_alg);
-    let certs = tlv(0xa0, signer_cert_der);
-    let attr_content_type = sequence(&[
-        &encode_oid(OID_CONTENT_TYPE)?,
-        &tlv(0x31, &encode_oid(OID_DATA)?),
-    ]);
-    let attr_message_digest = sequence(&[
-        &encode_oid(OID_MESSAGE_DIGEST)?,
-        &tlv(0x31, &tlv(0x04, digest.as_ref())),
-    ]);
-    let mut attrs_content = Vec::new();
-    attrs_content.extend_from_slice(&attr_content_type);
-    attrs_content.extend_from_slice(&attr_message_digest);
-    let signed_attrs_set = tlv(0x31, &attrs_content);
-    let signature = signer.sign(&signed_attrs_set)?;
-    let signer_info = sequence(&[
-        &encode_integer_u64(1),
-        &sequence(&[&cert.issuer_raw, &cert.serial_raw]),
-        &sha256_alg,
-        &tlv(0xa0, &attrs_content),
-        &ml_dsa_alg_identifier(),
-        &tlv(0x04, &signature),
-    ]);
-    let signer_infos = tlv(0x31, &signer_info);
+    let mut cert_bytes = Vec::new();
+    let mut seen_certs = Vec::new();
+    let mut signer_infos = Vec::new();
+    for (cert_der, signer) in signers {
+        if !seen_certs
+            .iter()
+            .any(|seen: &Vec<u8>| seen.as_slice() == *cert_der)
+        {
+            seen_certs.push(cert_der.to_vec());
+            cert_bytes.extend_from_slice(cert_der);
+        }
+        signer_infos.push(encode_cms_signer_info(
+            cert_der,
+            signer,
+            digest.as_ref(),
+            signing_time,
+        )?);
+    }
+    signer_infos.sort();
+    let certs = tlv(0xa0, &cert_bytes);
+    let signer_infos_content: Vec<u8> = signer_infos
+        .iter()
+        .flat_map(|info| info.iter().copied())
+        .collect();
+    let signer_infos = tlv(0x31, &signer_infos_content);
     let signed_data = sequence(&[
         &encode_integer_u64(1),
         &digest_set,
@@ -1307,8 +1685,17 @@ fn parse_signer_info(content: &[u8]) -> Result<ParsedCmsSignerInfo, String> {
     }
     let signature_algorithm_oid = parse_alg_identifier(sig_alg.content)?;
     let signature = read_tlv(content, &mut pos, "SignerInfo signature")?;
-    if signature.tag != 0x04 || pos != content.len() {
+    if signature.tag != 0x04 {
         return Err("invalid CMS SignerInfo signature".into());
+    }
+    if pos != content.len() {
+        let unsigned = read_tlv(content, &mut pos, "SignerInfo unsignedAttrs")?;
+        if unsigned.tag != 0xa1 || pos != content.len() {
+            return Err("invalid CMS SignerInfo trailing fields".into());
+        }
+        return Err(
+            "CMS unsignedAttrs (countersignatures/timestamp tokens) are not supported".into(),
+        );
     }
     Ok(ParsedCmsSignerInfo {
         issuer_raw: issuer.raw.to_vec(),
@@ -1320,10 +1707,11 @@ fn parse_signer_info(content: &[u8]) -> Result<ParsedCmsSignerInfo, String> {
     })
 }
 
-fn parse_signed_attributes(content: &[u8], content_digest: &[u8]) -> Result<(), String> {
+fn parse_signed_attributes(content: &[u8], content_digest: &[u8]) -> Result<Option<i64>, String> {
     let mut pos = 0;
     let mut saw_content_type = false;
     let mut saw_digest = false;
+    let mut signing_time: Option<i64> = None;
     while pos < content.len() {
         let attr = read_tlv(content, &mut pos, "CMS Attribute")?;
         if attr.tag != 0x30 {
@@ -1360,17 +1748,29 @@ fn parse_signed_attributes(content: &[u8], content_digest: &[u8]) -> Result<(), 
                 return Err("duplicate CMS messageDigest signedAttribute".into());
             }
             saw_digest = true;
+        } else if oid_is(oid.content, OID_SIGNING_TIME) {
+            if signing_time.is_some() {
+                return Err("duplicate CMS signingTime signedAttribute".into());
+            }
+            let mut vpos = 0;
+            let value = read_tlv(values.content, &mut vpos, "signingTime value")?;
+            if !matches!(value.tag, 0x17 | 0x18) || vpos != values.content.len() {
+                return Err("invalid CMS signingTime signedAttribute".into());
+            }
+            signing_time = Some(parse_asn1_time(&value)?);
         }
     }
     if !saw_content_type || !saw_digest {
         return Err("CMS signedAttrs must include contentType and messageDigest".into());
     }
-    Ok(())
+    Ok(signing_time)
 }
 
-/// Verify a standard CMS SignedData structure signed with ML-DSA-65.
+/// Verify a standard CMS SignedData structure signed with ML-DSA-44/65/87.
 /// Returns `Ok(())` when `content` matches the signed encapsulated/provided
-/// content and the single signer certificate is in `allowed_signer_certs`.
+/// content and every signer certificate is embedded and present in
+/// `allowed_signer_certs`. Detached SignedData (no eContent) is accepted when
+/// `content` is supplied by the caller.
 pub fn verify_ml_dsa_cms_signed_data(
     cms_der: &[u8],
     content: &[u8],
@@ -1467,48 +1867,62 @@ pub fn verify_ml_dsa_cms_signed_data(
         }
         signers.push(parse_signer_info(info.content)?);
     }
-    if signers.len() != 1 {
-        return Err(format!(
-            "CMS SignedData must have exactly one signer (found {})",
-            signers.len()
-        ));
-    }
-    let signer_info = signers.remove(0);
-    if !oid_is(&signer_info.digest_algorithm_oid, OID_SHA256) {
-        return Err("CMS SignerInfo digestAlgorithm is not SHA-256".into());
-    }
-    if !oid_is(&signer_info.signature_algorithm_oid, ML_DSA_65_OID) {
-        return Err("CMS SignerInfo signatureAlgorithm is not ML-DSA-65".into());
-    }
-    let signer_cert_der = certs
-        .iter()
-        .find(|cert_der| {
-            parse_certificate(cert_der).is_ok_and(|cert| {
-                cert.issuer_raw == signer_info.issuer_raw
-                    && cert.serial_raw == signer_info.serial_raw
-            })
-        })
-        .ok_or_else(|| "CMS SignerInfo certificate is not embedded in SignedData".to_string())?;
-    if !allowed_signer_certs
-        .iter()
-        .any(|allowed| allowed.as_slice() == signer_cert_der.as_slice())
-    {
-        return Err("CMS ML-DSA signer certificate is not trusted".into());
-    }
-    let signer_cert = parse_certificate(signer_cert_der)?;
-    signer_cert.is_current_at(now_unix())?;
-    if !oid_is(&signer_cert.spki_oid, ML_DSA_65_OID) {
-        return Err("CMS ML-DSA signer certificate has no ML-DSA public key".into());
+    if signers.is_empty() {
+        return Err("CMS SignedData has no signers".into());
     }
     let digest = hash(MessageDigest::sha256(), content)
         .map_err(|error| format!("hash CMS signed content: {error}"))?;
-    parse_signed_attributes(&signer_info.signed_attrs_content, digest.as_ref())?;
-    let signed_attrs_set = tlv(0x31, &signer_info.signed_attrs_content);
-    verify_ml_dsa_65(
-        &signer_cert.public_key,
-        &signed_attrs_set,
-        &signer_info.signature,
-    )
+    let now = now_unix();
+    for signer_info in signers {
+        if !oid_is(&signer_info.digest_algorithm_oid, OID_SHA256) {
+            return Err("CMS SignerInfo digestAlgorithm is not SHA-256".into());
+        }
+        let signer_cert_der = certs
+            .iter()
+            .find(|cert_der| {
+                parse_certificate(cert_der).is_ok_and(|cert| {
+                    cert.issuer_raw == signer_info.issuer_raw
+                        && cert.serial_raw == signer_info.serial_raw
+                })
+            })
+            .ok_or_else(|| {
+                "CMS SignerInfo certificate is not embedded in SignedData".to_string()
+            })?;
+        if !allowed_signer_certs
+            .iter()
+            .any(|allowed| allowed.as_slice() == signer_cert_der.as_slice())
+        {
+            return Err("CMS ML-DSA signer certificate is not trusted".into());
+        }
+        let signer_cert = parse_certificate(signer_cert_der)?;
+        signer_cert.is_current_at(now)?;
+        let signer_algorithm = ml_dsa_oid_algorithm(&signer_cert.spki_oid)
+            .ok_or_else(|| "CMS ML-DSA signer certificate has no ML-DSA public key".to_string())?;
+        if !oid_is(&signer_info.signature_algorithm_oid, signer_algorithm.oid()) {
+            return Err(format!(
+                "CMS SignerInfo signatureAlgorithm does not match {} signer certificate",
+                signer_algorithm.label()
+            ));
+        }
+        let signing_time =
+            parse_signed_attributes(&signer_info.signed_attrs_content, digest.as_ref())?;
+        if let Some(timestamp) = signing_time {
+            if timestamp < signer_cert.not_before || timestamp > signer_cert.not_after {
+                return Err("CMS signingTime is outside the signer certificate validity".into());
+            }
+            if timestamp > now.saturating_add(300) {
+                return Err("CMS signingTime is in the future".into());
+            }
+        }
+        let signed_attrs_set = tlv(0x31, &signer_info.signed_attrs_content);
+        verify_ml_dsa(
+            signer_algorithm,
+            &signer_cert.public_key,
+            &signed_attrs_set,
+            &signer_info.signature,
+        )?;
+    }
+    Ok(())
 }
 
 /// Build an S/MIME clear-signed multipart message containing an ML-DSA CMS
@@ -1709,7 +2123,334 @@ mod tests {
 
     #[test]
     fn oid_helpers_roundtrip() {
-        let oid = oid_content(ML_DSA_65_OID).unwrap();
-        assert_eq!(oid_to_string(&oid).as_deref(), Some(ML_DSA_65_OID));
+        for (algorithm, oid) in [
+            (MlDsaAlgorithm::MlDsa44, ML_DSA_44_OID),
+            (MlDsaAlgorithm::MlDsa65, ML_DSA_65_OID),
+            (MlDsaAlgorithm::MlDsa87, ML_DSA_87_OID),
+        ] {
+            let content = oid_content(oid).unwrap();
+            assert_eq!(oid_to_string(&content).as_deref(), Some(oid));
+            assert_eq!(ml_dsa_oid_algorithm(&content), Some(algorithm));
+            assert_eq!(algorithm.oid(), oid);
+        }
+    }
+
+    fn ca_basic_constraints(path_len: Option<u32>) -> Vec<u8> {
+        let mut parts = vec![tlv(0x01, &[0xff])];
+        if let Some(value) = path_len {
+            parts.push(encode_integer_u64(value as u64));
+        }
+        let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+        build_extension(OID_BASIC_CONSTRAINTS, true, &sequence(&refs)).unwrap()
+    }
+
+    fn key_usage_extension(bits: &[u8]) -> Vec<u8> {
+        build_extension(OID_KEY_USAGE, true, &tlv(0x03, bits)).unwrap()
+    }
+
+    fn name_constraints_extension(
+        permitted_dns: &[&str],
+        excluded_dns: &[&str],
+        permitted_ips: &[(&[u8], &[u8])],
+        excluded_ips: &[(&[u8], &[u8])],
+    ) -> Vec<u8> {
+        fn subtrees_dns(names: &[&str]) -> Vec<u8> {
+            let entries: Vec<Vec<u8>> = names
+                .iter()
+                .map(|name| sequence(&[&tlv(0x82, name.as_bytes())]))
+                .collect();
+            entries
+                .iter()
+                .flat_map(|entry| entry.iter().copied())
+                .collect()
+        }
+        fn subtrees_ips(ips: &[(&[u8], &[u8])]) -> Vec<u8> {
+            let entries: Vec<Vec<u8>> = ips
+                .iter()
+                .map(|(base, mask)| {
+                    let mut encoded = base.to_vec();
+                    encoded.extend_from_slice(mask);
+                    sequence(&[&tlv(0x87, &encoded)])
+                })
+                .collect();
+            entries
+                .iter()
+                .flat_map(|entry| entry.iter().copied())
+                .collect()
+        }
+        let mut parts = Vec::new();
+        if !permitted_dns.is_empty() || !permitted_ips.is_empty() {
+            let mut content = subtrees_dns(permitted_dns);
+            content.extend_from_slice(&subtrees_ips(permitted_ips));
+            parts.push(tlv(0xa0, &content));
+        }
+        if !excluded_dns.is_empty() || !excluded_ips.is_empty() {
+            let mut content = subtrees_dns(excluded_dns);
+            content.extend_from_slice(&subtrees_ips(excluded_ips));
+            parts.push(tlv(0xa1, &content));
+        }
+        let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+        build_extension(OID_NAME_CONSTRAINTS, true, &sequence(&refs)).unwrap()
+    }
+
+    fn custom_ca(signer: &PqSigner, name: &str, extensions: &[Vec<u8>], now: i64) -> Vec<u8> {
+        let name = build_name_common_name(name).unwrap();
+        build_certificate(
+            signer,
+            signer.public_key(),
+            signer.algorithm(),
+            &name,
+            &name,
+            now - 3600,
+            now + 86_400,
+            extensions,
+        )
+        .unwrap()
+    }
+
+    fn signed_intermediate(
+        issuer_signer: &PqSigner,
+        issuer_cert_der: &[u8],
+        subject_signer: &PqSigner,
+        name: &str,
+        extensions: &[Vec<u8>],
+        now: i64,
+    ) -> Vec<u8> {
+        let issuer = parse_certificate(issuer_cert_der).unwrap();
+        let subject = build_name_common_name(name).unwrap();
+        build_certificate(
+            issuer_signer,
+            subject_signer.public_key(),
+            subject_signer.algorithm(),
+            &issuer.subject_raw,
+            &subject,
+            now - 3600,
+            now + 86_400,
+            extensions,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn ml_dsa_chain_enforces_pathlen_keyusage_name_constraints_and_anchor_policy() {
+        let now = now_unix();
+        let ca_signer = PqSigner::generate(MlDsaAlgorithm::MlDsa65).unwrap();
+        let leaf_signer = PqSigner::generate(MlDsaAlgorithm::MlDsa65).unwrap();
+
+        // pathLenConstraint=0 forbids an intermediate CA below the root.
+        let root_pathlen0 = custom_ca(
+            &ca_signer,
+            "PathLen Root",
+            &[
+                ca_basic_constraints(Some(0)),
+                key_usage_extension(&[1, 0x06]),
+            ],
+            now,
+        );
+        let intermediate_signer = PqSigner::generate(MlDsaAlgorithm::MlDsa65).unwrap();
+        let intermediate = signed_intermediate(
+            &ca_signer,
+            &root_pathlen0,
+            &intermediate_signer,
+            "Intermediate",
+            &[ca_basic_constraints(None), key_usage_extension(&[1, 0x06])],
+            now,
+        );
+        let leaf_via_intermediate = generate_ml_dsa_leaf(
+            &intermediate_signer,
+            &intermediate,
+            &leaf_signer,
+            "qaxon",
+            &["qaxon"],
+            &[],
+            now - 60,
+            now + 3600,
+        )
+        .unwrap();
+        let error = verify_ml_dsa_server_chain(
+            &leaf_via_intermediate,
+            std::slice::from_ref(&intermediate),
+            std::slice::from_ref(&root_pathlen0),
+            "qaxon",
+            now,
+            false,
+        )
+        .unwrap_err();
+        assert!(error.contains("pathLenConstraint"), "{error}");
+        let direct_leaf = generate_ml_dsa_leaf(
+            &ca_signer,
+            &root_pathlen0,
+            &leaf_signer,
+            "qaxon",
+            &["qaxon"],
+            &[],
+            now - 60,
+            now + 3600,
+        )
+        .unwrap();
+        verify_ml_dsa_server_chain(
+            &direct_leaf,
+            &[],
+            std::slice::from_ref(&root_pathlen0),
+            "qaxon",
+            now,
+            false,
+        )
+        .unwrap();
+
+        // CA keyUsage without keyCertSign is rejected.
+        let bad_ku_ca = custom_ca(
+            &ca_signer,
+            "Bad KU Root",
+            &[ca_basic_constraints(None), key_usage_extension(&[7, 0x80])],
+            now,
+        );
+        let bad_ku_leaf = generate_ml_dsa_leaf(
+            &ca_signer,
+            &bad_ku_ca,
+            &leaf_signer,
+            "qaxon",
+            &["qaxon"],
+            &[],
+            now - 60,
+            now + 3600,
+        )
+        .unwrap();
+        let error = verify_ml_dsa_server_chain(
+            &bad_ku_leaf,
+            &[],
+            std::slice::from_ref(&bad_ku_ca),
+            "qaxon",
+            now,
+            false,
+        )
+        .unwrap_err();
+        assert!(error.contains("keyCertSign"), "{error}");
+
+        // NameConstraints permit example.com and 10.0.0.0/8, excluding
+        // bad.example.com.
+        let constrained_ca = custom_ca(
+            &ca_signer,
+            "Name Constraints Root",
+            &[
+                ca_basic_constraints(None),
+                key_usage_extension(&[1, 0x06]),
+                name_constraints_extension(
+                    &["example.com"],
+                    &["bad.example.com"],
+                    &[(&[10, 0, 0, 0], &[255, 0, 0, 0])],
+                    &[],
+                ),
+            ],
+            now,
+        );
+        let allowed_leaf = generate_ml_dsa_leaf(
+            &ca_signer,
+            &constrained_ca,
+            &leaf_signer,
+            "qaxon",
+            &["good.example.com"],
+            &["10.1.2.3"],
+            now - 60,
+            now + 3600,
+        )
+        .unwrap();
+        verify_ml_dsa_server_chain(
+            &allowed_leaf,
+            &[],
+            std::slice::from_ref(&constrained_ca),
+            "good.example.com",
+            now,
+            false,
+        )
+        .unwrap();
+        for (dns, ip) in [
+            ("evil.test", None),
+            ("bad.example.com", None),
+            ("good.example.com", Some("192.168.1.5")),
+        ] {
+            let dns_names: Vec<&str> = dns_exists(dns).into_iter().collect();
+            let ip_names: Vec<&str> = ip.into_iter().collect();
+            let leaf = generate_ml_dsa_leaf(
+                &ca_signer,
+                &constrained_ca,
+                &leaf_signer,
+                "qaxon",
+                &dns_names,
+                &ip_names,
+                now - 60,
+                now + 3600,
+            )
+            .unwrap();
+            let error = verify_ml_dsa_server_chain(
+                &leaf,
+                &[],
+                std::slice::from_ref(&constrained_ca),
+                dns,
+                now,
+                false,
+            )
+            .unwrap_err();
+            assert!(error.contains("NameConstraints"), "{error}");
+        }
+
+        // Leaf certificate cannot be a trust anchor.
+        let error = verify_ml_dsa_server_chain(
+            &direct_leaf,
+            &[],
+            std::slice::from_ref(&direct_leaf),
+            "qaxon",
+            now,
+            false,
+        )
+        .unwrap_err();
+        assert!(error.contains("trust anchor"), "{error}");
+
+        // A pinned cross-signed root is accepted as an explicit trust anchor,
+        // even though its issuer is not part of the trust store.
+        let cross_signer = PqSigner::generate(MlDsaAlgorithm::MlDsa65).unwrap();
+        let root_a = custom_ca(
+            &ca_signer,
+            "Cross Root A",
+            &[ca_basic_constraints(None), key_usage_extension(&[1, 0x06])],
+            now,
+        );
+        let root_a_parsed = parse_certificate(&root_a).unwrap();
+        let cross_name = build_name_common_name("External Cross CA").unwrap();
+        let cross_signed_root = build_certificate(
+            &cross_signer,
+            ca_signer.public_key(),
+            ca_signer.algorithm(),
+            &cross_name,
+            &root_a_parsed.subject_raw,
+            now - 3600,
+            now + 86_400,
+            &[ca_basic_constraints(None), key_usage_extension(&[1, 0x06])],
+        )
+        .unwrap();
+        let leaf_by_root_a = generate_ml_dsa_leaf(
+            &ca_signer,
+            &root_a,
+            &leaf_signer,
+            "qaxon",
+            &["qaxon"],
+            &[],
+            now - 60,
+            now + 3600,
+        )
+        .unwrap();
+        verify_ml_dsa_server_chain(
+            &leaf_by_root_a,
+            &[],
+            std::slice::from_ref(&cross_signed_root),
+            "qaxon",
+            now,
+            false,
+        )
+        .unwrap();
+    }
+
+    fn dns_exists(name: &str) -> Option<&str> {
+        (!name.is_empty()).then_some(name)
     }
 }

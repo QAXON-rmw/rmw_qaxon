@@ -59,12 +59,13 @@ Explicit configuration:
 | `QAXON_REVOCATION_PUSH_TTL_SECS` | Lifetime of in-memory pushed revocation entries (default `3600`). |
 | `QAXON_TLS_REVOCATION_HANDSHAKE_WAIT_MS` | Handshake wait budget for online revocation (default `400` ms); single-flight fetches continue in the background, resolved IPs are pinned against DNS rebinding, and URL counts are capped. |
 | `QAXON_OCSP_RESPONDER_LISTEN` | Optional `host:port` where `qaxon_daemon`/standalone `qaxon_broker` hosts an OCSP HTTP responder (daemon-spawned brokers disable themselves to avoid a bind race). Requires `QAXON_OCSP_RESPONDER_CA_CERT`, `QAXON_OCSP_RESPONDER_CERT`, `QAXON_OCSP_RESPONDER_KEY`, and `QAXON_OCSP_RESPONDER_INDEX`. Key permissions/matching and responder chain/EKU are validated; HTTP must remain on a private management network. |
-| `QAXON_PKI_ENROLL_URL` | Optional HTTPS certificate enrollment/renewal endpoint. QAXON generates a fresh P-256 key and CSR, validates the returned chain/CN/DNS+IP SAN/EKU/key match and CRL/online-revocation status, and installs cert/key transactionally. `QAXON_PKI_PROTOCOL=csr|est|acme|scep` selects direct PKCS#10 POST, RFC 7030 EST (`/cacerts`, `/csrattrs`, multipart), ACME v2 http-01, or SCEP encrypted PKCS#7/CertRep. With a keystore it auto-enrolls the selected enclave's cert/key; SAN mismatch and revoked/rotated-CA certificates fail closed. Certificate Transparency SCT enforcement is configured with `QAXON_CT_LOG_TRUST_FILE`/`QAXON_CT_REQUIRE`. |
+| `QAXON_PKI_ENROLL_URL` | Optional HTTPS certificate enrollment/renewal endpoint. QAXON generates a fresh configurable-key-type key (`QAXON_PKI_KEY_TYPE=p256|rsa|ed25519|mldsa44|mldsa65|mldsa87`) and CSR, validates the returned chain/CN/DNS+IP SAN/EKU/key match and CRL/online-revocation status, and installs cert/key transactionally. `QAXON_PKI_PROTOCOL=csr|est|acme|scep` selects direct PKCS#10 POST, RFC 7030 EST (`/cacerts`, `/csrattrs`, multipart), ACME v2 http-01, or SCEP encrypted PKCS#7/CertRep. With a keystore it auto-enrolls the selected enclave's cert/key; SAN mismatch and revoked/rotated-CA certificates fail closed. Certificate Transparency SCT enforcement is configured with `QAXON_CT_LOG_TRUST_FILE`/`QAXON_CT_REQUIRE`. |
 | `QAXON_PKI_CA_FILE` / `QAXON_PKI_CERT_FILE` / `QAXON_PKI_KEY_FILE` | Enrollment trust and target files (fall back to `QAXON_TLS_CA_FILE`/`CERT_FILE`/`KEY_FILE`, keystore CA/enclave paths). |
 | `QAXON_PKI_TOKEN_FILE` | Optional bearer token file for the enrollment endpoint (mode `0600`, no symlinks). |
+| `QAXON_PKI_KEY_TYPE` / `QAXON_PKI_KEY_PASSPHRASE_FILE` | Enrollment key type (`p256` default, `rsa`, `ed25519`, `mldsa44`, `mldsa65`, `mldsa87`) and optional `0600` passphrase file for encrypted PKCS#8 enrollment keys (including ML-DSA). |
 | `QAXON_PKI_RENEW_BEFORE_SECS` / `QAXON_PKI_CRL_FILE` | Renewal window (default `30` days) and optional CRL bundle checked against existing/issued certificates. |
 | `QAXON_TLS_KEY_PASSPHRASE_FILE` / `QAXON_TLS_KEY_PASSPHRASE` | Passphrase source for encrypted PKCS#8 private keys. The file form is checked like private-key files and is preferred. Inline passphrases preserve leading/trailing whitespace. |
-| `QAXON_TLS_KEY_PROVIDER` | `file` (default) or `external`/`command`/`hsm`/`tpm`/`pkcs11`. `pkcs11`/`hsm` load `QAXON_PKCS11_MODULE` natively (session/login/key-label-or-ID, PIN file `0600`, EC/RSA-PSS/Ed25519, startup key-match self-test); other non-file providers delegate to `QAXON_EXTERNAL_SIGNER_CMD`. `QAXON_TLS_KEY_FILE` must not be supplied. |
+| `QAXON_TLS_KEY_PROVIDER` | `file` (default) or `external`/`command`/`hsm`/`tpm`/`pkcs11`/`mldsa`. `pkcs11`/`hsm` load `QAXON_PKCS11_MODULE` natively (session/login/key-label-or-ID, PIN file `0600`, EC/RSA-PSS/Ed25519, startup key-match self-test); `mldsa` loads an ML-DSA-44/65/87 PKCS#8 key from `QAXON_TLS_PQ_KEY_FILE` (plain or encrypted); other non-file providers delegate to `QAXON_EXTERNAL_SIGNER_CMD`. `QAXON_TLS_KEY_FILE` must not be supplied. |
 | `QAXON_EXTERNAL_SIGNER_CMD` | Executable invoked as `<cmd> sign <scheme>`, reading the unhashed message on stdin and writing the raw signature to stdout. Used with TPM/HSM bridge wrappers; startup self-tests RSA-PSS/Ed25519/ECDSA signatures against the certificate public key. |
 | `QAXON_EXTERNAL_SIGNER_TIMEOUT_MS` | External signer process timeout (default `3000`, clamped `100..60000`). |
 | `QAXON_PKCS11_MODULE` / `TOKEN_LABEL` / `SLOT_ID` / `KEY_LABEL` / `KEY_ID` / `PIN_FILE` | Native PKCS#11 token/session/key selection and optional PIN (file form strict `0600`); loaded modules/key parsing are cached and invalidated on configuration/file changes. |
@@ -180,12 +181,27 @@ Behavior:
   enables optional/fail-closed ML-DSA sidecar assertions (`permissions.pqsig`,
   `governance.pqsig`) binding signed SROS2 CMS artifacts to a pinned ML-DSA CA
   key per permissions CA fingerprint (`QAXON_PQ_REQUIRE_KEYSTORE=1` requires
-  them). In addition, `QAXON_TLS_KEY_PROVIDER=mldsa` supports ML-DSA-65 X.509
-  certificate chains (custom DER parser/builder, chain/signature/SAN/EKU/time
-  verification), TLS 1.3 `ML_DSA_65` CertificateVerify in both server and
-  client roles, and standard RFC 5652 CMS SignedData/S/MIME signatures with
-  ML-DSA-65 signed attributes (`QAXON_TLS_PQ_KEY_FILE`); SROS2 `p7s` artifacts
-  may use standard ML-DSA CMS directly instead of a `.pqsig` sidecar.
+  them). In addition, `QAXON_TLS_KEY_PROVIDER=mldsa` supports ML-DSA-44,
+  ML-DSA-65, and ML-DSA-87 X.509 certificate chains (custom DER
+  parser/builder, chain/signature/SAN/EKU/time verification with
+  pathLenConstraints, DNS/IP NameConstraints, issuer CA BasicConstraints and
+  keyCertSign enforcement, and explicit trust-anchor policy), TLS 1.3
+  `ML_DSA_44`/`ML_DSA_65`/`ML_DSA_87` CertificateVerify in both server and
+  client roles, and standard RFC 5652 CMS SignedData/S/MIME signatures
+  (`QAXON_TLS_PQ_KEY_FILE`, plain or PBES2-encrypted PKCS#8 using
+  `QAXON_TLS_KEY_PASSPHRASE_FILE`/`QAXON_TLS_KEY_PASSPHRASE`). PKI enrollment
+  supports `QAXON_PKI_KEY_TYPE=mldsa44|mldsa65|mldsa87` with encrypted PKCS#8
+  enrollment keys. CMS supports SHA-256 ML-DSA signers, embedded or detached
+  id-data content, optional signingTime attributes, and multiple signers (all
+  signers must chain to an allowed signer certificate and verify);
+  unsignedAttrs/countersignatures/timestamp tokens are rejected. External Go
+  1.27 `crypto/mldsa` + `crypto/x509` interoperability vectors for X.509,
+  CertificateVerify, CMS, and S/MIME live in `qaxon_core/tests/data/`. SROS2
+  `p7s` artifacts may use standard ML-DSA CMS directly instead of a `.pqsig`
+  sidecar. Native PKCS#11 ML-DSA signing is not provided because available
+  SoftHSM/PKCS#11 deployments lack ML-DSA mechanisms; selecting `pkcs11` with
+  an ML-DSA certificate fails closed and directs operators to the ML-DSA file
+  signer or external signer bridge.
 - Certificate Transparency (RFC 6962) verifies SCTs presented through all
   three RFC mechanisms: embedded certificate SCT extensions, the
   `signed_certificate_timestamp` TLS extension (type 18; QAXON clients request
@@ -523,15 +539,20 @@ Connection setup rejects:
 
 - **Post-quantum X.509/TLS is opt-in.** The default OpenSSL/rustls/webpki path
   uses classical X.509 certificate-chain and CertificateVerify signatures
-  alongside hybrid X25519+ML-KEM-768 key establishment. ML-DSA-65 X.509 chains,
-  TLS 1.3 CertificateVerify, and standard CMS SignedData are implemented and
-  selected with `QAXON_TLS_KEY_PROVIDER=mldsa`/`QAXON_TLS_PQ_KEY_FILE` (or
-  standard ML-DSA SROS2 CMS p7s); ML-DSA certificate verification is handled by
-  QAXON's DER verifier rather than webpki and does not support OpenSSL-based
-  CRL/OCSP/stapled-OCSP checks, and default PKI key generation remains P-256.
-  Self-issued trust anchors must present a valid self-signature; pinned
-  cross-signed roots (issuer != subject) are accepted as explicit trust anchors
-  without chasing their external issuer.
+  alongside hybrid X25519+ML-KEM-768 key establishment. ML-DSA-44/65/87 X.509
+  chains, TLS 1.3 CertificateVerify, and standard CMS SignedData are
+  implemented and selected with `QAXON_TLS_KEY_PROVIDER=mldsa`/
+  `QAXON_TLS_PQ_KEY_FILE` (or standard ML-DSA SROS2 CMS p7s); ML-DSA
+  certificate verification is handled by QAXON's DER verifier rather than
+  webpki. ML-DSA revocation checking (CRL/OCSP/stapled OCSP) is not supported
+  by the custom verifier: configuring `QAXON_TLS_CRL_FILE`,
+  `QAXON_TLS_OCSP_RESPONSE_FILE`, `QAXON_TLS_REQUIRE_OCSP`, or
+  `QAXON_TLS_ONLINE_REVOCATION` with an ML-DSA chain is an explicit startup
+  error, and runtime verification also fails closed if revocation material is
+  presented. Default PKI key generation remains P-256. Self-issued trust
+  anchors must present a valid self-signature; pinned cross-signed roots
+  (issuer != subject) are accepted as explicit trust anchors without chasing
+  their external issuer.
 - **Revocation/rotation bounds.** Configured CRLs (including delta CRLs),
   stapled OCSP, opt-in online CRL-DP/AIA fetching, hosted OCSP responder,
   authenticated push revocation, event-driven TLS/keystore reload, and periodic
@@ -561,9 +582,9 @@ Connection setup rejects:
   directly mapped SHM rings and network/direct-session peers still require
   deployment-level UID/namespace isolation)
   remain deployment components. OCSP response generation still
-  invokes the system `openssl` CLI. ML-DSA revocation uses classical X.509
-  revocation infrastructure and is not supported by the custom ML-DSA verifier
-  when CRL/OCSP stapling is configured (it fails closed).
+  invokes the system `openssl` CLI. ML-DSA revocation is not supported by the
+  custom ML-DSA verifier: revocation configuration with ML-DSA chains is
+  rejected at startup and revocation material fails closed at runtime.
 - **DDS-Security coverage.** Standard ROS topics, services, action topics,
   named partitions (`QAXON_DDS_PARTITION`), static data tags
   (`QAXON_DDS_DATA_TAGS`), governance protection kinds, and SROS2 permission
@@ -631,7 +652,9 @@ Connection setup rejects:
   `security_dds`, `security_audit`, `security_env`, and `security_hardening`
   integration tests cover CT SCT enforcement (including real-shaped poison
   precertificates, cross-signed issuer selection, classical HELLOs, direct peer
-  verification, and keystore loading), ML-DSA X.509/TLS/CMS handshakes and
+  verification, and keystore loading), ML-DSA-44/65/87 X.509/TLS/CMS/QUIC
+  handshakes, discovery HELLO authentication, encrypted keys, chain hardening,
+  revoked-config startup rejection, Go 1.27 interoperability vectors, and
   keystore p7s, ACME/EST/SCEP enrollment, per-topic crypto/per-sample
   tags/dynamic partitions, remote audit durability/hardening, QKD persistent
   replay/peer keys, and process/UID-isolation startup rejection.
