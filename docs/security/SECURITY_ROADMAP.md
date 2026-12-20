@@ -20,14 +20,17 @@ shared-memory protection. The exact claims and residual limits are documented in
   optional `messages10` envelope). Peer authentication comes from the PSK with
   forward secrecy; no certificate-only or plaintext fallback exists.
   Pre-session key-announcement/ACK/error datagrams require a TLS/ML-DSA
-  signature or shared HMAC key (`QAXON_QKD_CONTROL_KEY_FILE` plus
-  `QAXON_QKD_CONTROL_ALLOWED_SENDERS`) and reject unsigned, stale, replayed,
-  tampered, or sender-spoofed input (v2 timestamps/nonces and replay cache).
+  signature or per-sender HMAC keys (`QAXON_QKD_CONTROL_PEER_KEYS_FILE`); the
+  shared `QAXON_QKD_CONTROL_KEY_FILE` + `QAXON_QKD_CONTROL_ALLOWED_SENDERS`
+  mode and unauthenticated opt-out are simulator-only. V2 `\x9aQKDCTL2`
+  envelopes carry timestamps/nonces with default-on persistent replay storage
+  and reject unsigned, stale, replayed, tampered, or sender-spoofed input.
   SAE certificates must chain to the QKD CA and carry `id-kp-clientAuth` EKU;
   TLS external PSKs require `psk_dhe_ke` and never fall back to `psk_ke`.
-  Production SAE profiles are validated and provisioned with
-  `qaxon_qkd_provision`; beta profiles are marked simulator-only and can be
-  rejected with `QAXON_QKD_REQUIRE_PRODUCTION=1`.
+  SAE CA/certificate/key rotations trigger event-driven inotify reloads and
+  invalid replacements fail closed. Production SAE profiles are validated and
+  provisioned with `qaxon_qkd_provision`; beta profiles are marked
+  `simulator_only` and can be rejected with `QAXON_QKD_REQUIRE_PRODUCTION=1`.
 - **Daemon and graph-sync identity.** Daemon ids are derived from certificate
   fingerprints when TLS is configured. Broker HELLO, TCP/TLS links, and
   `QXSYNC03` graph-sync frames verify the claimed daemon id against the
@@ -45,13 +48,18 @@ shared-memory protection. The exact claims and residual limits are documented in
   `QAXON_TLS_ONLINE_REVOCATION=1` fetches CRL distribution points and AIA OCSP
   responses with single-flight background workers, bounded handshake budget,
   positive/negative caches, pinned resolved IPs against DNS rebinding, URL count
-  caps, and SSRF URL/IP filtering (opt-in private targets); it fails closed
-  without valid material. `QAXON_OCSP_RESPONDER_LISTEN` hosts a bounded OCSP
-  HTTP responder from a CA index with responder key/ownership, key-match,
-  chain/EKU validation and single-binder daemon/broker coordination.
-  Authenticated UDP/file revocation pushes with chunking for large messages,
-  sender pinning, per-peer ACK tracking, durable retry queue, and install-time
-  OCSP signer verification invalidate active links. `qaxon_daemon`, `qaxon_broker`, broker TCP/TLS links, and direct
+  caps, SSRF URL/IP filtering (opt-in private targets), and configured
+  `QAXON_TLS_CA_FILE` trust plus optional mTLS client credentials for private
+  HTTPS responders; it fails closed without valid material.
+  `QAXON_OCSP_RESPONDER_LISTEN` hosts an in-process OCSP HTTP responder from a
+  CA index with responder key/ownership, key-match, chain/EKU validation,
+  nonce echo, cache invalidation on material rotation, optional HTTPS mTLS,
+  per-client rate limiting, and single-binder daemon/broker coordination.
+  Authenticated UDP/file revocation pushes with composite chunks for large
+  messages, random 128-bit request IDs, request-id-bound per-peer ACK tracking,
+  authenticated `QXRPF002` durable files, durable retry queue, and install-time
+  OCSP signer verification invalidate active links; legacy push packets/ACKs
+  and `QXRPF001` files are rejected. `qaxon_daemon`, `qaxon_broker`, broker TCP/TLS links, and direct
   session/bulk TLS contexts reload trust material on inotify events (with poll
   fallback); changed/rejected reloads close tracked connections and force
   re-authentication, malformed/removed reloads fail closed, and
@@ -134,11 +142,13 @@ shared-memory protection. The exact claims and residual limits are documented in
   decrypted per take.
 - **Audit events.** Rejected peers, graph-sync rejections, failed reloads,
   insecure key permissions, and permission denials are logged through tracing
-  and optional `QAXON_AUDIT_LOG`. Local audit lines are hash/HMAC-chained and
-  verifiable (strict `0600` HMAC key validation); `QAXON_AUDIT_REMOTE_URL`
-  anchors chained events asynchronously with optional custom CA/mTLS, bounded
-  retry/backoff, HTTP 2xx acknowledgement, and a synchronously appended durable
-  bounded spool file.
+  and optional `QAXON_AUDIT_LOG`. Local audit lines are hash/HMAC-chained,
+  `fsync`ed per event, and verifiable (strict `0600` HMAC key validation; long
+  tail lines are handled); `QAXON_AUDIT_REMOTE_URL` anchors chained events
+  asynchronously with batch POSTs, optional application ACK
+  (`QAXON_AUDIT_REMOTE_REQUIRE_ACK=1`), optional hot-reloaded custom CA/mTLS,
+  bounded retry/backoff, and a synchronously appended durable bounded spool
+  file.
 - **Post-quantum signatures and X.509/TLS/CMS.** Optional composite ML-DSA-65
   signatures (AWS-LC FIPS 204) protect discovery HELLOs and revocation pushes
   alongside the classical certificate signature; public keys are pinned per
@@ -223,7 +233,13 @@ shared-memory protection. The exact claims and residual limits are documented in
 - TLS material, keystore permissions/revocation, and graph-sync/discovery
   authentication are fail-closed when configured. Deploy the same gateway
   version on all hosts; mixed versions are rejected rather than silently falling
-  back.
+  back. Explicit compatibility markers: SHM rings require
+  `RING_LAYOUT_VERSION=8`, graph sync requires authenticated `QXSYNC03`, QKD
+  control requires v2 `\x9aQKDCTL2` with default persistent replay, signed
+  HELLOs use kind-3 OCSP-aware envelopes by default (`QAXON_TLS_HELLO_LEGACY_COMPAT=1`
+  emits legacy kind-1 and cannot satisfy OCSP-required peers), and revocation
+  pushes/ACKs require request IDs plus authenticated `QXRPF002` files. See
+  [`CONFIGURATION.md`](../reference/CONFIGURATION.md#mixed-fleet-compatibility).
 - Provide keystores using standard `ros2 security create_keystore`,
   `create_enclave`, and `create_permission`; mount the keystore read-only where
   possible, keep private keys `0600` and enable `QAXON_STRICT_KEY_PERMISSIONS=1`

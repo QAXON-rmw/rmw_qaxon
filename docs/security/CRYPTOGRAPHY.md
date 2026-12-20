@@ -41,7 +41,7 @@ Explicit configuration:
 
 | Variable | Purpose |
 | --- | --- |
-| `QAXON_TLS_CA_FILE` | PEM CA bundle used to verify peers. |
+| `QAXON_TLS_CA_FILE` | PEM CA bundle used to verify peers and (when set) private HTTPS CRL/OCSP responders fetched by online revocation. |
 | `QAXON_TLS_CERT_FILE` | PEM certificate chain for this host/process. |
 | `QAXON_TLS_KEY_FILE` | PEM private key for this host/process. |
 | `QAXON_TLS_SERVER_NAME` | Expected DNS SAN/name used by clients (default `qaxon`). |
@@ -54,11 +54,12 @@ Explicit configuration:
 | `QAXON_TLS_REVOCATION_NEGATIVE_CACHE_SECS` | Online revocation failure cache lifetime (default `10`, `0` disables negative caching). |
 | `QAXON_TLS_REVOCATION_FETCH_TIMEOUT_MS` | Per-fetch timeout for online revocation requests (default `1500`, clamped `100..10000`). |
 | `QAXON_TLS_REVOCATION_ALLOW_PRIVATE` | Permit loopback/private/link-local revocation URLs (for local or private-PKI responders); rejected by default as an SSRF mitigation. |
-| `QAXON_REVOCATION_PUSH_FILE` | Local file updated atomically by daemon revocation pushes so broker/session processes observe the same pushed CRLs/OCSP responses. |
-| `QAXON_REVOCATION_PUSH_KEY_FILE` | Optional shared HMAC-SHA256 key for authenticated revocation pushes when local TLS credentials are unavailable; use mode `0600`. `QAXON_REVOCATION_PUSH_ALLOWED_SENDERS` is required to pin HMAC sender identities; retries use a bounded datagram and wait for authenticated ACKs. |
+| `QAXON_TLS_REVOCATION_CLIENT_CERT_FILE` / `QAXON_TLS_REVOCATION_CLIENT_KEY_FILE` | Optional mTLS client identity (key `0600`, both required together) for private HTTPS CRL/AIA OCSP responders. |
+| `QAXON_REVOCATION_PUSH_FILE` | `QXRPF002` durable file written atomically by daemon revocation pushes so broker/session processes observe the same pushed CRLs/OCSP responses. Entries store the original TLS/HMAC/composite-authenticated push packets and are re-verified on load; tampered or legacy unauthenticated `QXRPF001` files fail closed. |
+| `QAXON_REVOCATION_PUSH_KEY_FILE` | Optional shared HMAC-SHA256 key for authenticated revocation pushes when local TLS credentials are unavailable; use mode `0600`. `QAXON_REVOCATION_PUSH_ALLOWED_SENDERS` is required to pin HMAC sender identities; push packets carry a random 128-bit request id, retries wait for authenticated ACKs bound to that request id, and legacy request-id-less packets/ACKs are rejected. |
 | `QAXON_REVOCATION_PUSH_TTL_SECS` | Lifetime of in-memory pushed revocation entries (default `3600`). |
 | `QAXON_TLS_REVOCATION_HANDSHAKE_WAIT_MS` | Handshake wait budget for online revocation (default `400` ms); single-flight fetches continue in the background, resolved IPs are pinned against DNS rebinding, and URL counts are capped. |
-| `QAXON_OCSP_RESPONDER_LISTEN` | Optional `host:port` where `qaxon_daemon`/standalone `qaxon_broker` hosts an OCSP HTTP responder (daemon-spawned brokers disable themselves to avoid a bind race). Requires `QAXON_OCSP_RESPONDER_CA_CERT`, `QAXON_OCSP_RESPONDER_CERT`, `QAXON_OCSP_RESPONDER_KEY`, and `QAXON_OCSP_RESPONDER_INDEX`. Key permissions/matching and responder chain/EKU are validated; HTTP must remain on a private management network. |
+| `QAXON_OCSP_RESPONDER_LISTEN` | Optional `host:port` where `qaxon_daemon`/standalone `qaxon_broker` hosts an in-process OCSP HTTP responder (daemon-spawned brokers disable themselves to avoid a bind race). Requires `QAXON_OCSP_RESPONDER_CA_CERT`, `QAXON_OCSP_RESPONDER_CERT`, `QAXON_OCSP_RESPONDER_KEY`, and `QAXON_OCSP_RESPONDER_INDEX`; optional TLS 1.3, mTLS client CA (`QAXON_OCSP_RESPONDER_TLS_CLIENT_CA`), bearer token auth, and per-client-IP rate limiting (`QAXON_OCSP_RESPONDER_RATE_LIMIT_PER_MIN`, default `120`). Key permissions/matching, responder chain/EKU, request bounds, and nonce echoing are validated; response cache entries are invalidated on CA/index/responder cert/key/chain rotation. Plain HTTP must remain on a private management network. |
 | `QAXON_PKI_ENROLL_URL` | Optional HTTPS certificate enrollment/renewal endpoint. QAXON generates a fresh configurable-key-type key (`QAXON_PKI_KEY_TYPE=p256|rsa|ed25519|mldsa44|mldsa65|mldsa87`) and CSR, validates the returned chain/CN/DNS+IP SAN/EKU/key match and CRL/online-revocation status, and installs cert/key transactionally. `QAXON_PKI_PROTOCOL=csr|est|acme|scep` selects direct PKCS#10 POST, RFC 7030 EST (`/cacerts`, `/csrattrs`, multipart), ACME v2 http-01, or SCEP encrypted PKCS#7/CertRep. With a keystore it auto-enrolls the selected enclave's cert/key; SAN mismatch and revoked/rotated-CA certificates fail closed. Certificate Transparency SCT enforcement is configured with `QAXON_CT_LOG_TRUST_FILE`/`QAXON_CT_REQUIRE`. |
 | `QAXON_PKI_CA_FILE` / `QAXON_PKI_CERT_FILE` / `QAXON_PKI_KEY_FILE` | Enrollment trust and target files (fall back to `QAXON_TLS_CA_FILE`/`CERT_FILE`/`KEY_FILE`, keystore CA/enclave paths). |
 | `QAXON_PKI_TOKEN_FILE` | Optional bearer token file for the enrollment endpoint (mode `0600`, no symlinks). |
@@ -132,22 +133,31 @@ Behavior:
   handshake fails closed. URL validation rejects credentials, non-HTTP(S)
   schemes, control characters, and loopback/private/link-local/metadata
   addresses unless `QAXON_TLS_REVOCATION_ALLOW_PRIVATE=1` is explicitly set for
-  private PKI; redirects are disabled.
+  private PKI; redirects are disabled. Configured `QAXON_TLS_CA_FILE` is
+  added as the trust root for private HTTPS responders, and optional
+  `QAXON_TLS_REVOCATION_CLIENT_CERT_FILE/KEY_FILE` supply mTLS client
+  credentials (loaded per fetch, fail-closed when misconfigured or rotated to
+  malformed material).
 - Delta CRLs are supported: X.509 CRL Number and Delta CRL Indicator extensions
   are parsed; a complete issuer-signed base CRL is required, the newest base and
   matching delta are selected, and delta revocations/RemoveFromCRL entries are
   applied on top of the base. A delta without a base fails closed.
 - `QAXON_OCSP_RESPONDER_LISTEN` lets `qaxon_daemon` or a standalone
-  `qaxon_broker` host an OCSP HTTP responder backed by an OpenSSL CA index and
-  responder certificate/key. Requests are bounded to 64 KiB, concurrency is
-  capped, and every generated response is parsed/validated before returning.
-  Responder keys are ownership/mode checked and must match the certificate; a
-  delegated responder certificate must chain to the configured CA and carry the
+  `qaxon_broker` host an in-process OCSP HTTP responder backed by an OpenSSL
+  CA index and responder certificate/key. Responses are built and signed
+  directly through the OpenSSL C API (no `openssl` CLI subprocess), copy the
+  request nonce, and are parsed/validated before returning. Requests are
+  bounded to 64 KiB, concurrency is capped, concurrent request IDs are bounded,
+  and per-client-IP rate limits return HTTP 429 with `Retry-After`. Responder
+  keys are ownership/mode checked and must match the certificate; a delegated
+  responder certificate must chain to the configured CA and carry the
   `id-kp-OCSPSigning` EKU. Daemon-spawned brokers set
   `QAXON_OCSP_RESPONDER_DISABLE=1` so only one process binds. Optional TLS 1.3
-  (`QAXON_OCSP_RESPONDER_TLS_CERT/KEY`, hot-reloaded per connection) and bearer
-  token auth (`QAXON_OCSP_RESPONDER_AUTH_TOKEN_FILE`; matching
-  `QAXON_TLS_OCSP_AUTH_TOKEN_FILE` for online OCSP fetch over HTTPS) are
+  (`QAXON_OCSP_RESPONDER_TLS_CERT/KEY`, hot-reloaded per connection with
+  `QAXON_OCSP_RESPONDER_TLS_CLIENT_CA` mTLS trust), bearer token auth
+  (`QAXON_OCSP_RESPONDER_AUTH_TOKEN_FILE`; matching
+  `QAXON_TLS_OCSP_AUTH_TOKEN_FILE` for online OCSP fetch over HTTPS), and
+  response-cache invalidation on responder cert/key/chain/CA/index rotation are
   supported; the managed handle provides graceful shutdown. The
   `qaxon_core::pki` module provides private-PKI enrollment/renewal via
   transactional CSR POST, RFC 7030 EST (`/cacerts`, `/csrattrs`, multipart,
@@ -160,12 +170,18 @@ Behavior:
   transport requires an RSA CA/RA encryption certificate.
 - Authenticated revocation pushes travel as signed `0x54` discovery UDP control
   datagrams (TLS certificate signature, optional ML-DSA composite trailer, or
-  HMAC-SHA256 with `QAXON_REVOCATION_PUSH_KEY_FILE`). The daemon validates the
-  CRL/OCSP material, installs it in memory, writes `QAXON_REVOCATION_PUSH_FILE`
-  atomically when configured, audits the event, and closes active peer
-  connections so they reauthenticate; local CRL/OCSP file changes are likewise
-  pushed to peers. Broker/session processes consume the push file through the
-  normal TLS reload path.
+  HMAC-SHA256 with `QAXON_REVOCATION_PUSH_KEY_FILE`). Each push carries a
+  random 128-bit request id; large pushes split into individually authenticated
+  chunks that retain the composite trailer, and ACKs bind to the push request
+  id and per-peer sender identity (preventing ACK replay across pushes with the
+  same payload). Legacy request-id-less push/ACK packets are rejected. The
+  daemon validates the CRL/OCSP material, installs it in memory, writes the
+  authenticated packets to `QAXON_REVOCATION_PUSH_FILE` (`QXRPF002`) atomically
+  when configured, audits the event, and closes active peer connections so they
+  reauthenticate; local CRL/OCSP file changes are likewise pushed to peers.
+  Broker/session processes re-verify the stored push authentication before
+  consuming the file (tampered/legacy files fail closed) through the normal TLS
+  reload path.
 - External/HSM/TPM/PKCS#11 signing is supported through
   `QAXON_TLS_KEY_PROVIDER`: native PKCS#11 (`QAXON_PKCS11_MODULE`) or the
   external command bridge (`QAXON_EXTERNAL_SIGNER_CMD`). QAXON never loads a
@@ -454,7 +470,15 @@ for mixed-version peers that do not understand the kind-3 OCSP trailer, at the
 cost of not carrying an OCSP staple in HELLOs.
 
 Graph sync uses versioned `QXSYNC03` frames carrying frame kind, domain id, per-endpoint DDS partition/data-tag metadata,
-sender daemon id, monotonic sequence number, and the node payload. On each
+sender daemon id, monotonic sequence number, and the node payload. Mixed-fleet
+compatibility is fail-closed: `QXSYNC02` and other older frame magics are
+rejected, SHM rings require layout `RING_LAYOUT_VERSION=8` (older/newer layouts
+fail with `InvalidData`), QKD control requires v2 magic `\x9aQKDCTL2`, signed
+HELLOs default to the kind-3 OCSP-aware envelope (legacy kind-1 only via
+`QAXON_TLS_HELLO_LEGACY_COMPAT=1`, never satisfying an OCSP-requiring peer),
+and revocation pushes/ACKs require the request-id format plus authenticated
+`QXRPF002` files. Update all hosts/processes together; see
+[`CONFIGURATION.md`](../reference/CONFIGURATION.md#mixed-fleet-compatibility). On each
 connection the receiver requires a strictly increasing nonzero sequence,
 rejects legacy unversioned sync requests, and verifies the sender daemon id
 against the authenticated peer certificate identity. Replays, out-of-order
@@ -496,20 +520,30 @@ Per-message envelopes likewise carry only a key identifier and SAE metadata;
 the raw KME keys are never sent between QAXON peers. Pre-session QKD control
 datagrams (key announcement/ACK/error) are authenticated by default with a TLS
 certificate signature (`tls_hello_auth_payload`) or HMAC-SHA256 using
-`QAXON_QKD_CONTROL_KEY_FILE` plus `QAXON_QKD_CONTROL_ALLOWED_SENDERS`; v2
-envelopes carry a timestamp and nonce with a freshness window and replay cache,
-so unsigned, stale, replayed, or sender-spoofed control datagrams are rejected
-and audited. `QAXON_QKD_ALLOW_UNAUTHENTICATED_CONTROL=1` is an explicit
-simulator-only opt-out. A spoofed announcement or ACK cannot create the TLS
-binder without the KME key, and the authenticated envelope prevents spoofing
-and retry/DoS injection in production deployments.
+per-sender `QAXON_QKD_CONTROL_PEER_KEYS_FILE` keys. The v2 `\x9aQKDCTL2`
+envelopes carry a timestamp and 16-byte nonce with a freshness window and
+default-on persistent replay journal (override path with
+`QAXON_QKD_CONTROL_REPLAY_FILE`), so unsigned, stale, replayed, or
+sender-spoofed control datagrams are rejected and audited. Production profiles
+(production profile directory or explicit HTTPS) enforce per-sender keys when
+HMAC is used and reject the shared `QAXON_QKD_CONTROL_KEY_FILE` +
+`QAXON_QKD_CONTROL_ALLOWED_SENDERS` mode and
+`QAXON_QKD_ALLOW_UNAUTHENTICATED_CONTROL=1`; those are explicitly
+simulator-only for the beta profile or insecure-HTTP tests. Legacy v1 control
+magic is rejected fail-closed. A spoofed announcement or ACK cannot create the
+TLS binder without the KME key, and the authenticated envelope prevents
+spoofing and retry/DoS injection in production deployments. SAE CA/certificate/
+key rotations are detected by an inotify watcher and rebuild the KME HTTPS
+client immediately (malformed replacements fail closed instead of using stale
+credentials).
 
 The bundled QuKayDee beta credentials favor rapid simulator deployment. They
-are installed mode `0600`, announced as non-production, and can be rejected with
-`QAXON_QKD_REQUIRE_PRODUCTION=1`. Use the `qaxon_qkd_provision` tool or a
-production profile directory (`production=true`, `kme_base_url`,
-`local_sae_id`, `ca_cert`, `client_cert`, `client_key`) with validated
-certificate CN, expiry, key match, `0600` key mode, owner and symlink checks.
+are installed mode `0600`, marked `simulator_only`, announced as non-production,
+and can be rejected with `QAXON_QKD_REQUIRE_PRODUCTION=1`. Use the
+`qaxon_qkd_provision` tool or a production profile directory (`production=true`,
+`kme_base_url`, `local_sae_id`, `ca_cert`, `client_cert`, `client_key`) with
+validated certificate CN, expiry, key match, `0600` key mode, owner and symlink
+checks.
 
 ## QKD message envelope
 
@@ -534,9 +568,11 @@ Startup rejects:
 - obsolete `QAXON_SECURITY_PROFILE`, `QAXON_ENCRYPTION_MODE`, or
   `QAXON_ENCRYPTION_KEY` variables;
 - QKD mode without a complete KME/SAE configuration (including SAE chain/EKU
-  validation) or without pre-session control-datagram authentication (TLS
-  credentials, `QAXON_QKD_CONTROL_KEY_FILE` + `QAXON_QKD_CONTROL_ALLOWED_SENDERS`,
-  or explicit simulator opt-out);
+  validation) or without pre-session control-datagram authentication: TLS
+  credentials or per-sender `QAXON_QKD_CONTROL_PEER_KEYS_FILE` in production;
+  shared `QAXON_QKD_CONTROL_KEY_FILE` + `QAXON_QKD_CONTROL_ALLOWED_SENDERS` and
+  `QAXON_QKD_ALLOW_UNAUTHENTICATED_CONTROL=1` are accepted only on simulator
+  profiles; persistent replay storage must also be usable;
 - TLS material without the required CA/cert/key combination, malformed pins,
   malformed server names, malformed CRLs, or an invalid/missing OCSP staple
   configured for the local certificate; external key providers without an
@@ -657,11 +693,14 @@ Connection setup rejects:
 - **Zero-config classic mode.** Kept for local experiments and benchmarks with a
   startup warning; it is not an authenticated or MITM-resistant profile.
 - **Audit anchoring availability.** `QAXON_AUDIT_LOG` is a hash/HMAC-chained
-  tamper-evident file; `QAXON_AUDIT_REMOTE_URL` anchors batched events to an
-  HTTPS/opt-in-HTTP endpoint with optional bearer token and HMAC signature.
-  Remote delivery is asynchronous and bounded so audit endpoints cannot stall
-  ROS traffic; a permanently unreachable remote anchor loses queued events
-  after the local bounded queue fills while local logging continues.
+  tamper-evident file with per-event `fsync` and a chunked long-line tail parser;
+  `QAXON_AUDIT_REMOTE_URL` anchors batched events to an HTTPS/opt-in-HTTP
+  endpoint with optional custom CA/mTLS (hot-reloaded), bearer token, HMAC
+  signature, and optional application-level batch ACK
+  (`QAXON_AUDIT_REMOTE_REQUIRE_ACK=1`). Remote delivery is asynchronous and
+  bounded so audit endpoints cannot stall ROS traffic; a permanently
+  unreachable remote anchor loses queued events after the local bounded spool
+  fills while local logging continues.
 - Optional `QAXON_DIRECT_SESSION`/`QAXON_DIRECT_SERVICE`/legacy direct-bulk
   paths validate peer certificates (host certificate fingerprint or the
   authenticated enclave CN in keystore mode) in addition to session node IDs;

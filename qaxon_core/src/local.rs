@@ -5613,6 +5613,27 @@ mod tests {
         cleanup_shm(&name);
     }
 
+    #[test]
+    fn ring_layout_version_requires_current_v8_and_rejects_older_or_newer_peers() {
+        assert_eq!(crate::types::RING_LAYOUT_VERSION, 8);
+        for wrong in [7u32, 9u32] {
+            let name = format!("test_layout_v{}_{}", wrong, std::process::id());
+            cleanup_shm(&name);
+            let ring = LocalPubSub::new(&name, 4, 64, false).unwrap();
+            unsafe {
+                (*ring.ring_buf.header).layout_version = wrong;
+            }
+            drop(ring);
+            let error = match LocalPubSub::open_existing(&name, false) {
+                Ok(_) => panic!("SHM ring with layout version {wrong} must be rejected"),
+                Err(error) => error,
+            };
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert!(test_ring_storage_exists(&name));
+            cleanup_shm(&name);
+        }
+    }
+
     fn test_ring_storage_exists(name: &str) -> bool {
         shm_ring_exists(name) || fallback_ring_path(name).is_some_and(|path| path.exists())
     }

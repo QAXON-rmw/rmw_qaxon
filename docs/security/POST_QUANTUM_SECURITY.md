@@ -57,9 +57,12 @@ AES-256-GCM with a per-user or per-enclave key. See
   (`/cacerts`, `/csrattrs`, multipart), ACME v2 http-01, and SCEP with DNS/IP
   SAN/EKU/CRL+online-revocation validation, retries, Basic/mTLS auth and
   keystore enclave auto-enrollment; OCSP responder hosting is available through
-  `QAXON_OCSP_RESPONDER_LISTEN`.
-- Audit events are hash/HMAC-chained in `QAXON_AUDIT_LOG` and can be anchored
-  asynchronously to a remote endpoint with `QAXON_AUDIT_REMOTE_URL`.
+  `QAXON_OCSP_RESPONDER_LISTEN` (in-process builder, optional HTTPS mTLS,
+  per-client rate limiting, material-rotation cache invalidation).
+- Audit events are hash/HMAC-chained with per-event `fsync` in
+  `QAXON_AUDIT_LOG` and can be anchored asynchronously (batch POSTs, optional
+  application ACK, custom CA/mTLS hot reload) to a remote endpoint with
+  `QAXON_AUDIT_REMOTE_URL`.
 - Local SHM payload slots, creator enclave/direction metadata, and per-slot
   timestamps/source QoS/GIDs are authenticated-encrypted by default
   (`QAXON_SHM_ENCRYPTION=1`); structural ring header fields and ring/topic names
@@ -67,8 +70,10 @@ AES-256-GCM with a per-user or per-enclave key. See
 - QKD mode imports a 256-bit KME key into TLS 1.3 as an external PSK, proves
   possession through the TLS binder, and combines it with an ephemeral hybrid
   X25519+ML-KEM-768 key share for forward secrecy. Pre-session QKD control
-  datagrams require a TLS signature or shared HMAC key by default, and
-  production SAE profiles are validated/provisioned (`qaxon_qkd_provision`).
+  datagrams require a TLS/ML-DSA signature or per-sender HMAC keys in
+  production, with default-on persistent replay; shared HMAC keys and
+  unauthenticated control are simulator-only for the marked beta profile.
+  Production SAE profiles are validated/provisioned (`qaxon_qkd_provision`).
 - Both modes restrict ROS 1-RTT traffic to ChaCha20-Poly1305 or AES-256-GCM.
 - Gateway mode relays cross-host data through a broker that enforces security
   mode, cipher, domain, gateway version, and enclave permissions.

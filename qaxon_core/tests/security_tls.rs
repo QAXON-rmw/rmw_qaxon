@@ -3157,6 +3157,36 @@ fn mtls_quic_and_tcp_positive_and_negative_cases() {
     std::env::set_var("QAXON_REVOCATION_PUSH_ALLOWED_SENDERS", "7,9");
     let push_ts = u64::from_le_bytes(hmac_push[10..18].try_into().unwrap());
     let push_hash = qaxon_core::security_config::sha256_fingerprint(b"payload");
+    // Older peers that omit the 128-bit push request id or use the legacy ACK
+    // layout are rejected fail-closed by the hardened verifier.
+    let mut legacy_push = Vec::new();
+    legacy_push.push(qaxon_core::security_config::MSG_REVOCATION_PUSH);
+    legacy_push.extend_from_slice(&7u64.to_le_bytes());
+    legacy_push.push(1u8);
+    legacy_push.extend_from_slice(&push_ts.to_le_bytes());
+    legacy_push.extend_from_slice(&(b"payload".len() as u32).to_le_bytes());
+    legacy_push.extend_from_slice(b"payload");
+    let legacy_hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &[0x5au8; 32]);
+    let legacy_tag = ring::hmac::sign(&legacy_hmac_key, &legacy_push);
+    legacy_push.push(2u8);
+    legacy_push.extend_from_slice(legacy_tag.as_ref());
+    assert!(
+        verify_revocation_push(&legacy_push, Some(7)).is_err(),
+        "legacy revocation push without a request id must be rejected"
+    );
+    let mut legacy_ack = Vec::new();
+    legacy_ack.push(qaxon_core::security_config::MSG_REVOCATION_PUSH_ACK);
+    legacy_ack.extend_from_slice(&9u64.to_le_bytes());
+    legacy_ack.push(1u8);
+    legacy_ack.extend_from_slice(&push_ts.to_le_bytes());
+    legacy_ack.extend_from_slice(&push_hash);
+    let legacy_ack_tag = ring::hmac::sign(&legacy_hmac_key, &legacy_ack);
+    legacy_ack.push(2u8);
+    legacy_ack.extend_from_slice(legacy_ack_tag.as_ref());
+    assert!(
+        qaxon_core::security_config::verify_revocation_push_ack(&legacy_ack, Some(9)).is_err(),
+        "legacy revocation push ACK without a request id must be rejected"
+    );
     let ack =
         qaxon_core::security_config::encode_revocation_push_ack(9, 1, push_ts, push_hash).unwrap();
     assert!(qaxon_core::security_config::verify_revocation_push_ack(&ack, Some(9)).is_ok());

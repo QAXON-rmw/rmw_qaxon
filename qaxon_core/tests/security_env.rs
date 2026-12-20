@@ -362,6 +362,19 @@ fn shm_encryption_opt_out_key_hardening_and_audit_log() {
             .contains("replay"),
         "replayed QKD control datagram must be rejected"
     );
+    assert_eq!(
+        qaxon_core::qkd::QKD_CONTROL_MAGIC,
+        b"\x9aQKDCTL2",
+        "control envelope must stay on v2 magic"
+    );
+    let mut legacy_v1 = control.clone();
+    legacy_v1[..8].copy_from_slice(b"\x9aQKDCTL1");
+    assert!(
+        qaxon_core::qkd::decode_qkd_control(&legacy_v1)
+            .unwrap_err()
+            .contains("unauthenticated"),
+        "older QKD control v1 peers must be rejected unless explicitly in simulator opt-out"
+    );
     let mut tampered_control = control.clone();
     let last = tampered_control.len() - 1;
     tampered_control[last] ^= 0x01;

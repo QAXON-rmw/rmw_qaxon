@@ -318,14 +318,18 @@ mounted and built).
 
 ## 6. End-to-end QKD test
 
-Pre-session QKD control datagrams are authenticated by default. Configure the
-same `QAXON_QKD_CONTROL_KEY_FILE` (`0600`, at least 16 random bytes) and
-`QAXON_QKD_CONTROL_ALLOWED_SENDERS` (both peer daemon IDs) on both
-hosts (or configure TLS credentials so QAXON signs control datagrams with its
-certificate); for the bundled simulator demo only, the validation script sets
-`QAXON_QKD_ALLOW_UNAUTHENTICATED_CONTROL=1` when no key file is supplied. For a
-production SAE profile use `qaxon_qkd_provision` and
-`QAXON_QKD_REQUIRE_PRODUCTION=1`.
+Pre-session QKD control datagrams are authenticated by default. Production
+profiles require TLS credentials (QAXON signs control datagrams with its
+certificate) or per-sender `QAXON_QKD_CONTROL_PEER_KEYS_FILE` keys on both
+hosts; persistent replay storage is enabled by default. The bundled beta
+profile is `simulator_only`; on that demo it may use shared
+`QAXON_QKD_CONTROL_KEY_FILE` (`0600`, at least 16 random bytes) plus
+`QAXON_QKD_CONTROL_ALLOWED_SENDERS` (both peer daemon IDs), or the validation
+script sets `QAXON_QKD_ALLOW_UNAUTHENTICATED_CONTROL=1` when no key file is
+supplied. For a production SAE profile use `qaxon_qkd_provision` and
+`QAXON_QKD_REQUIRE_PRODUCTION=1`; all hosts must run the same v2 control,
+`QXSYNC03`, layout v8, and revocation-push revision because mixed versions fail
+closed.
 
 The first host must have been built with `QAXON_QKD_ROLE=1`; run:
 

@@ -1644,6 +1644,30 @@ mod tests {
     }
 
     #[test]
+    fn sync_frame_magic_qxsync03_rejects_older_qxsync02_frames() {
+        use crate::daemon::discovery_shm::ShmDiscovery;
+        assert_eq!(SYNC_FRAME_MAGIC, b"QXSYNC03");
+        let name = format!("/qaxon_peer_sync_magic_{}", std::process::id());
+        let _ = ShmDiscovery::destroy(&name);
+        let shm = ShmDiscovery::create(&name, 8, 8).unwrap();
+        let frame = encode_sync_request_frame(7, 0x42, 1, &[]);
+        let mut older = frame.clone();
+        older[..8].copy_from_slice(b"QXSYNC02");
+        assert!(decode_sync_request_frame(&older).is_err());
+        let mut last = 0u64;
+        assert!(
+            handle_sync_payload_authenticated(&shm, 0x99, &older, Some(0x42), &mut last).is_err(),
+            "QXSYNC02 frames from an older peer must be rejected fail-closed"
+        );
+        assert_eq!(
+            last, 0,
+            "rejected older sync frames must not advance replay state"
+        );
+        drop(shm);
+        ShmDiscovery::destroy(&name).unwrap();
+    }
+
+    #[test]
     fn authenticated_sync_frames_enforce_origin_sequence_and_legacy_rejection() {
         use crate::daemon::discovery_shm::{ShmDiscovery, MAX_ENCLAVE_LEN};
         let name = format!("/qaxon_peer_sync_auth_{}", std::process::id());

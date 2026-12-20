@@ -51,25 +51,32 @@ export QAXON_SECURITY_MODE=qkd
 export QAXON_QKD_KEY_MODE=messages10
 ```
 
-The bundled beta profile is a simulator fixture, not production identity.
-Pre-session key-announcement/ACK/error UDP control datagrams require
-authentication: configure TLS credentials so QAXON signs control datagrams with
-its certificate (and optional ML-DSA composite key), or configure the same
-shared `QAXON_QKD_CONTROL_KEY_FILE` (mode `0600`, at least 16 bytes) **and**
-`QAXON_QKD_CONTROL_ALLOWED_SENDERS` listing the peer daemon IDs on both
-daemons. Control envelopes are version 2 and carry a timestamp plus 16-byte
-random nonce; receivers enforce a freshness window (`QAXON_QKD_CONTROL_MAX_SKEW_SECS`,
-default 300 seconds), reject replayed nonces, and can persist the replay
-journal with `QAXON_QKD_CONTROL_REPLAY_FILE`. Per-sender HMAC keys can be pinned
-with `QAXON_QKD_CONTROL_PEER_KEYS_FILE` instead of a shared key plus allow-list. SAE certificates must chain to
-the configured QKD CA and carry `id-kp-clientAuth` EKU; production profile
+The bundled beta profile is marked `simulator_only` and is a test fixture, not
+production identity. Pre-session key-announcement/ACK/error UDP control
+datagrams require authentication: configure TLS credentials so QAXON signs
+control datagrams with its certificate (and optional ML-DSA composite key), or
+(in production profiles) configure per-sender
+`QAXON_QKD_CONTROL_PEER_KEYS_FILE` keys. The shared
+`QAXON_QKD_CONTROL_KEY_FILE` (mode `0600`, at least 16 bytes) **and**
+`QAXON_QKD_CONTROL_ALLOWED_SENDERS` pair is accepted only on the beta or
+insecure-HTTP simulator profiles; production validation rejects shared HMAC
+keys. Control envelopes use v2 magic `\x9aQKDCTL2` with a timestamp plus
+16-byte random nonce; receivers enforce a freshness window
+(`QAXON_QKD_CONTROL_MAX_SKEW_SECS`, default 300 seconds) and replay protection.
+Persistent replay storage is enabled by default at
+`$XDG_RUNTIME_DIR/qaxon-qkd-control-replay-<uid>` (or
+`/tmp/qaxon-qkd-<uid>/control-replay`) and can be overridden with
+`QAXON_QKD_CONTROL_REPLAY_FILE`; legacy v1/unsigned envelopes are rejected
+outside the explicit simulator opt-out. SAE certificates must chain to the
+configured QKD CA and carry `id-kp-clientAuth` EKU; production profile
 provisioning enforces strict `0600` key permissions. TLS 1.3 external PSKs
 require `psk_dhe_ke` with the hybrid X25519+ML-KEM-768 group; there is no
-legacy `psk_ke` fallback. CA/SAE certificate/key changes are detected and
-reload the KME HTTPS client, failing closed on invalid replacements.
-For the bundled simulator demo only, `QAXON_QKD_ALLOW_UNAUTHENTICATED_CONTROL=1`
-is an explicit opt-out; `QAXON_QKD_REQUIRE_PRODUCTION=1` rejects the bundled
-profile entirely.
+legacy `psk_ke` fallback. SAE CA/certificate/key changes are watched via
+inotify and reload the KME HTTPS client immediately, failing closed on invalid
+replacements. For the bundled simulator demo only,
+`QAXON_QKD_ALLOW_UNAUTHENTICATED_CONTROL=1` is an explicit opt-out;
+`QAXON_QKD_REQUIRE_PRODUCTION=1` rejects the bundled profile, insecure-HTTP
+configuration, shared HMAC keys, and unauthenticated control settings.
 
 Or select the standard mode with:
 
@@ -166,13 +173,17 @@ network is not flat.
 
 The public UDP control exchange is bootstrap metadata, not a secret transport.
 By default its datagrams carry an authenticated, timestamped, nonce-protected
-v2 envelope (TLS certificate signature, optional composite ML-DSA-65 trailer,
-or HMAC-SHA256 using `QAXON_QKD_CONTROL_KEY_FILE` plus the
-`QAXON_QKD_CONTROL_ALLOWED_SENDERS` pin); unsigned, stale, replayed, tampered,
-or sender-spoofed control datagrams are rejected and audited. Spoofing cannot
-produce a valid TLS binder even with the simulator opt-out, although it can
-cause denial of service. KME HTTPS uses mutual TLS, SAE certificate chain/EKU
-validation, and remains a separate trust boundary.
+v2 (`\x9aQKDCTL2`) envelope: TLS certificate signature (with optional composite
+ML-DSA-65 trailer), or HMAC-SHA256 using per-sender
+`QAXON_QKD_CONTROL_PEER_KEYS_FILE` keys in production (or the shared
+`QAXON_QKD_CONTROL_KEY_FILE` + `QAXON_QKD_CONTROL_ALLOWED_SENDERS` simulator
+option). Replay state is persisted by default, and unsigned, stale, replayed,
+tampered, or sender-spoofed control datagrams are rejected and audited.
+Spoofing cannot produce a valid TLS binder even with the simulator opt-out,
+although it can cause denial of service. Mixed-version peers sending legacy v1
+control envelopes fail closed and must be upgraded together with the rest of
+the fleet. KME HTTPS uses mutual TLS, SAE certificate chain/EKU validation,
+and remains a separate trust boundary.
 
 ## Failure behavior
 

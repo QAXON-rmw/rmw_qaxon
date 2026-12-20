@@ -259,9 +259,12 @@ QKD mode integrates an ETSI GS QKD 014 key-management endpoint. Qaxon obtains a
 key from the KME and uses it as the external PSK for the QUIC TLS 1.3 session,
 combined with an ephemeral hybrid X25519+ML-KEM-768 key share (`psk_dhe_ke`)
 for forward secrecy. Pre-session key-announcement/ACK/error control datagrams
-are authenticated by default (TLS signature or shared `QAXON_QKD_CONTROL_KEY_FILE`
-HMAC plus `QAXON_QKD_CONTROL_ALLOWED_SENDERS`). Choose one application-key
-strategy:
+are authenticated by default with v2 `\x9aQKDCTL2` envelopes, default-on
+persistent replay, and production-required TLS signatures or per-sender
+`QAXON_QKD_CONTROL_PEER_KEYS_FILE` HMAC keys (the shared
+`QAXON_QKD_CONTROL_KEY_FILE` + `QAXON_QKD_CONTROL_ALLOWED_SENDERS` mode and
+unauthenticated opt-out are beta/insecure-HTTP simulator-only). Choose one
+application-key strategy:
 
 ```bash
 export QAXON_SECURITY_MODE=qkd

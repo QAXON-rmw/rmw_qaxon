@@ -245,12 +245,12 @@ unset QAXON_QKD_PEER_SAE_ID
 if [[ "$mode" == "qkd" ]]; then
   unset QAXON_QKD_ALLOW_UNAUTHENTICATED_CONTROL
   # The bundled beta profile is a simulator fixture. Production deployments
-  # configure QAXON_QKD_CONTROL_KEY_FILE (shared per daemon pair) or TLS
-  # credentials so pre-session QKD control datagrams are authenticated. This
+  # configure TLS credentials or per-sender QAXON_QKD_CONTROL_PEER_KEYS_FILE
+  # keys so pre-session QKD control datagrams are authenticated. This
   # interactive demo explicitly opts out only when no control key was supplied.
   if [[ -z "${QAXON_QKD_CONTROL_KEY_FILE:-}" ]]; then
     export QAXON_QKD_ALLOW_UNAUTHENTICATED_CONTROL=1
-    echo "[WARN] QKD demo uses the simulator control-datagram opt-out; configure QAXON_QKD_CONTROL_KEY_FILE for authenticated control traffic"
+    echo "[WARN] QKD beta simulator demo uses the unauthenticated control-datagram opt-out; configure TLS or QAXON_QKD_CONTROL_PEER_KEYS_FILE for production"
   fi
 fi
 

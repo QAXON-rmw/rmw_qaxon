@@ -199,7 +199,7 @@ fn spawn_https_kme(
                 let _ = stream.write_all(header.as_bytes());
                 let _ = stream.write_all(body.as_bytes());
                 let _ = stream.flush();
-                let _ = stream.conn.send_close_notify();
+                stream.conn.send_close_notify();
             });
         }
     });
