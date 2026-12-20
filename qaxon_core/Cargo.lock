@@ -830,6 +830,7 @@ dependencies = [
  "base64",
  "byteorder",
  "cdr-encoding",
+ "foreign-types",
  "futures-util",
  "glob",
  "libc",

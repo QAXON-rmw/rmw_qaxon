@@ -9,23 +9,31 @@
 //! returned.
 
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener};
+use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
-use openssl::ocsp::{OcspResponse, OcspResponseStatus};
+use foreign_types::ForeignType;
+use openssl::asn1::Asn1Time;
+use openssl::nid::Nid;
+use openssl::ocsp::{OcspBasicResponse, OcspRequest, OcspResponse, OcspResponseStatus};
+use openssl::pkey::{PKey, Private};
+use openssl::x509::X509;
 
 const MAX_OCSP_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_CONCURRENT_REQUESTS: usize = 16;
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
-
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+const MAX_OCSP_INDEX_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_OCSP_REQUEST_IDS: i32 = 64;
+const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+const MAX_RATE_LIMIT_CLIENTS: usize = 4096;
 
 #[derive(Clone, Debug)]
 pub struct OcspResponderConfig {
@@ -39,17 +47,20 @@ pub struct OcspResponderConfig {
     pub responder_key: PathBuf,
     /// OpenSSL CA index file containing serial/status rows.
     pub index_file: PathBuf,
-    /// Optional extra chain certificate passed with `-chain`.
+    /// Optional extra chain certificate embedded in generated responses.
     pub chain_cert: Option<PathBuf>,
-    /// OpenSSL CLI binary (defaults to `openssl` or `QAXON_OPENSSL_BIN`).
-    pub openssl_bin: PathBuf,
     /// Generated-response cache lifetime; 0 disables caching.
     pub cache_secs: u64,
     /// Optional TLS certificate/key for an HTTPS OCSP listener.
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
+    /// Optional CA bundle used to require and verify client certificates
+    /// (mTLS) on the HTTPS OCSP listener.
+    pub tls_client_ca: Option<PathBuf>,
     /// Optional bearer-token file required for incoming OCSP requests.
     pub auth_token_file: Option<PathBuf>,
+    /// Per-client-IP OCSP request limit within a one-minute window.
+    pub rate_limit_per_min: u32,
 }
 
 impl OcspResponderConfig {
@@ -85,12 +96,6 @@ impl OcspResponderConfig {
                 .map(|value| value.trim().to_string())
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from),
-            openssl_bin: std::env::var("QAXON_OPENSSL_BIN")
-                .ok()
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("openssl")),
             cache_secs: std::env::var("QAXON_OCSP_RESPONDER_CACHE_SECS")
                 .ok()
                 .and_then(|value| value.trim().parse::<u64>().ok())
@@ -106,11 +111,21 @@ impl OcspResponderConfig {
                 .map(|value| value.trim().to_string())
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from),
+            tls_client_ca: std::env::var("QAXON_OCSP_RESPONDER_TLS_CLIENT_CA")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
             auth_token_file: std::env::var("QAXON_OCSP_RESPONDER_AUTH_TOKEN_FILE")
                 .ok()
                 .map(|value| value.trim().to_string())
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from),
+            rate_limit_per_min: std::env::var("QAXON_OCSP_RESPONDER_RATE_LIMIT_PER_MIN")
+                .ok()
+                .and_then(|value| value.trim().parse::<u32>().ok())
+                .unwrap_or(120)
+                .clamp(1, 1_000_000),
         };
         config.validate()?;
         Ok(Some(config))
@@ -152,9 +167,16 @@ impl OcspResponderConfig {
                         key.display()
                     ));
                 }
-                build_tls_server_config(cert, key)?;
+                build_tls_server_config(cert, key, self.tls_client_ca.as_deref())?;
             }
-            (None, None) => {}
+            (None, None) => {
+                if self.tls_client_ca.is_some() {
+                    return Err(
+                        "QAXON_OCSP_RESPONDER_TLS_CLIENT_CA requires QAXON_OCSP_RESPONDER_TLS_CERT and QAXON_OCSP_RESPONDER_TLS_KEY"
+                            .into(),
+                    );
+                }
+            }
             _ => {
                 return Err(
                     "QAXON_OCSP_RESPONDER_TLS_CERT and QAXON_OCSP_RESPONDER_TLS_KEY must be set together"
@@ -329,10 +351,8 @@ fn read_ocsp_auth_token(path: &Path) -> Result<Vec<u8>, String> {
 fn build_tls_server_config(
     cert_path: &Path,
     key_path: &Path,
+    client_ca_path: Option<&Path>,
 ) -> Result<Arc<rustls::ServerConfig>, String> {
-    use openssl::asn1::Asn1Time;
-    use openssl::pkey::{PKey, Private};
-    use openssl::x509::X509;
     crate::quic_transport::install_quic_crypto();
     let cert_pem = std::fs::read(cert_path).map_err(|error| {
         format!(
@@ -401,8 +421,50 @@ fn build_tls_server_config(
         .map_err(|error| format!("encode OCSP responder TLS key: {error}"))?;
     let key_der =
         rustls_pki_types::PrivateKeyDer::Pkcs8(rustls_pki_types::PrivatePkcs8KeyDer::from(key_der));
-    let config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
+    let builder = rustls::ServerConfig::builder();
+    let builder = match client_ca_path {
+        Some(path) => {
+            if !path.is_file() {
+                return Err(format!(
+                    "OCSP responder TLS client CA is missing: {}",
+                    path.display()
+                ));
+            }
+            let pem = std::fs::read(path).map_err(|error| {
+                format!(
+                    "read OCSP responder TLS client CA {}: {error}",
+                    path.display()
+                )
+            })?;
+            let ca_certs = X509::stack_from_pem(&pem).map_err(|error| {
+                format!(
+                    "parse OCSP responder TLS client CA {}: {error}",
+                    path.display()
+                )
+            })?;
+            if ca_certs.is_empty() {
+                return Err(format!(
+                    "OCSP responder TLS client CA {} contains no certificates",
+                    path.display()
+                ));
+            }
+            let mut roots = rustls::RootCertStore::empty();
+            for ca in ca_certs {
+                let der = ca
+                    .to_der()
+                    .map_err(|error| format!("encode OCSP TLS client CA: {error}"))?;
+                roots
+                    .add(rustls_pki_types::CertificateDer::from(der))
+                    .map_err(|error| format!("add OCSP TLS client CA: {error}"))?;
+            }
+            let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+                .build()
+                .map_err(|error| format!("build OCSP responder mTLS verifier: {error}"))?;
+            builder.with_client_cert_verifier(verifier)
+        }
+        None => builder.with_no_client_auth(),
+    };
+    let config = builder
         .with_single_cert(chain, key_der)
         .map_err(|error| format!("build OCSP responder TLS config: {error}"))?;
     Ok(Arc::new(config))
@@ -413,14 +475,16 @@ type OcspTlsReloadState = (Option<[u8; 32]>, Option<Arc<rustls::ServerConfig>>);
 struct OcspTlsReload {
     cert: PathBuf,
     key: PathBuf,
+    client_ca: Option<PathBuf>,
     state: Mutex<OcspTlsReloadState>,
 }
 
 impl OcspTlsReload {
-    fn new(cert: PathBuf, key: PathBuf) -> Result<Self, String> {
+    fn new(cert: PathBuf, key: PathBuf, client_ca: Option<PathBuf>) -> Result<Self, String> {
         let state = Self {
             cert,
             key,
+            client_ca,
             state: Mutex::new((None, None)),
         };
         let _ = state.current_config()?;
@@ -440,9 +504,25 @@ impl OcspTlsReload {
                 self.key.display()
             )
         })?;
+        let client_ca = match self.client_ca.as_deref() {
+            Some(path) => Some(std::fs::read(path).map_err(|error| {
+                format!(
+                    "read OCSP responder TLS client CA {}: {error}",
+                    path.display()
+                )
+            })?),
+            None => None,
+        };
         let mut context = ring::digest::Context::new(&ring::digest::SHA256);
         context.update(&crate::security_config::sha256_fingerprint(&cert));
         context.update(&crate::security_config::sha256_fingerprint(&key));
+        match client_ca {
+            Some(bytes) => {
+                context.update(b"client-ca:");
+                context.update(&crate::security_config::sha256_fingerprint(&bytes));
+            }
+            None => context.update(b"no-client-ca"),
+        }
         let digest = context.finish();
         let mut out = [0u8; 32];
         out.copy_from_slice(digest.as_ref());
@@ -457,7 +537,7 @@ impl OcspTlsReload {
                 return Ok(config.clone());
             }
         }
-        match build_tls_server_config(&self.cert, &self.key) {
+        match build_tls_server_config(&self.cert, &self.key, self.client_ca.as_deref()) {
             Ok(config) => {
                 guard.0 = Some(fingerprint);
                 guard.1 = Some(config.clone());
@@ -472,9 +552,205 @@ impl OcspTlsReload {
     }
 }
 
-/// Generate one DER OCSP response for a DER request using the OpenSSL CLI.
-///
-/// The generated response is parsed before being returned, so malformed or
+mod ocsp_ffi {
+    use std::ffi::{c_int, c_ulong, c_void};
+
+    #[repr(C)]
+    pub struct OcspBasicResp {
+        _private: [u8; 0],
+    }
+
+    #[repr(C)]
+    pub struct OcspCertId {
+        _private: [u8; 0],
+    }
+
+    extern "C" {
+        pub fn OCSP_BASICRESP_new() -> *mut OcspBasicResp;
+        pub fn OCSP_basic_add1_status(
+            rsp: *mut OcspBasicResp,
+            cid: *mut OcspCertId,
+            status: c_int,
+            reason: c_int,
+            revtime: *mut c_void,
+            thisupd: *mut c_void,
+            nextupd: *mut c_void,
+        ) -> *mut c_void;
+        pub fn OCSP_basic_sign(
+            brsp: *mut OcspBasicResp,
+            signer: *mut c_void,
+            key: *mut c_void,
+            dgst: *const c_void,
+            certs: *mut c_void,
+            flags: c_ulong,
+        ) -> c_int;
+        pub fn OCSP_basic_add1_cert(resp: *mut OcspBasicResp, cert: *mut c_void) -> c_int;
+        pub fn OCSP_cert_to_id(
+            dgst: *const c_void,
+            subject: *const c_void,
+            issuer: *const c_void,
+        ) -> *mut OcspCertId;
+        pub fn OCSP_CERTID_free(id: *mut OcspCertId);
+        pub fn OCSP_id_issuer_cmp(a: *mut OcspCertId, b: *mut OcspCertId) -> c_int;
+        pub fn OCSP_request_onereq_count(req: *mut c_void) -> c_int;
+        pub fn OCSP_request_onereq_get0(req: *mut c_void, i: c_int) -> *mut c_void;
+        pub fn OCSP_onereq_get0_id(one: *mut c_void) -> *mut OcspCertId;
+        pub fn OCSP_id_get0_info(
+            pi_name_hash: *mut *mut c_void,
+            pmd: *mut *mut c_void,
+            pi_key_hash: *mut *mut c_void,
+            pserial: *mut *mut c_void,
+            cid: *mut OcspCertId,
+        ) -> c_int;
+        pub fn OCSP_copy_nonce(resp: *mut c_void, req: *mut c_void) -> c_int;
+        pub fn OBJ_obj2nid(obj: *const c_void) -> c_int;
+        pub fn ASN1_STRING_length(s: *const c_void) -> c_int;
+        pub fn ASN1_STRING_get0_data(s: *const c_void) -> *const u8;
+        pub fn EVP_sha1() -> *const c_void;
+        pub fn EVP_sha256() -> *const c_void;
+    }
+}
+
+const OCSP_NOCERTS: std::ffi::c_ulong = 0x1;
+const CERT_STATUS_GOOD: std::ffi::c_int = 0;
+const CERT_STATUS_REVOKED: std::ffi::c_int = 1;
+const CERT_STATUS_UNKNOWN: std::ffi::c_int = 2;
+const REVOKED_STATUS_UNSPECIFIED: std::ffi::c_int = 0;
+
+#[derive(Clone, Debug)]
+enum OcspIndexStatus {
+    Good,
+    Revoked(String),
+    Unknown,
+}
+
+fn normalize_serial_hex(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(format!("invalid OCSP index serial '{raw}'"));
+    }
+    let trimmed = trimmed.trim_start_matches('0');
+    Ok(if trimmed.is_empty() {
+        "0".to_string()
+    } else {
+        trimmed.to_ascii_lowercase()
+    })
+}
+
+fn parse_ocsp_index(path: &Path) -> Result<HashMap<String, OcspIndexStatus>, String> {
+    let metadata = std::fs::metadata(path)
+        .map_err(|error| format!("stat OCSP index {}: {error}", path.display()))?;
+    if metadata.len() > MAX_OCSP_INDEX_BYTES {
+        return Err(format!(
+            "OCSP index {} exceeds {MAX_OCSP_INDEX_BYTES} bytes",
+            path.display()
+        ));
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|error| format!("read OCSP index {}: {error}", path.display()))?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| format!("OCSP index {} is not valid UTF-8", path.display()))?;
+    let mut entries = HashMap::new();
+    for (line_number, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = if line.contains('\t') {
+            line.split('\t').collect()
+        } else {
+            line.split_whitespace().collect()
+        };
+        if fields.len() < 4 {
+            return Err(format!(
+                "OCSP index {} line {} has fewer than four fields",
+                path.display(),
+                line_number + 1
+            ));
+        }
+        let serial = normalize_serial_hex(fields[3]).map_err(|error| {
+            format!(
+                "OCSP index {} line {}: {error}",
+                path.display(),
+                line_number + 1
+            )
+        })?;
+        let status = match fields[0].trim() {
+            "V" => OcspIndexStatus::Good,
+            "R" => {
+                let revoked_at = fields
+                    .get(2)
+                    .map(|value| value.trim())
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        format!(
+                            "OCSP index {} line {} has REVOKED status without a revocation time",
+                            path.display(),
+                            line_number + 1
+                        )
+                    })?;
+                Asn1Time::from_str(revoked_at).map_err(|error| {
+                    format!(
+                        "OCSP index {} line {} has invalid revocation time: {error}",
+                        path.display(),
+                        line_number + 1
+                    )
+                })?;
+                OcspIndexStatus::Revoked(revoked_at.to_string())
+            }
+            "E" => OcspIndexStatus::Unknown,
+            other => {
+                return Err(format!(
+                    "OCSP index {} line {} has unsupported status '{other}'",
+                    path.display(),
+                    line_number + 1
+                ))
+            }
+        };
+        entries.insert(serial, status);
+    }
+    Ok(entries)
+}
+
+fn serial_from_asn1_integer(serial: *mut c_void) -> Result<String, String> {
+    if serial.is_null() {
+        return Err("OCSP request certificate id has no serial".into());
+    }
+    let length = unsafe { ocsp_ffi::ASN1_STRING_length(serial) };
+    if length <= 0 {
+        return Err("OCSP request certificate id has an empty serial".into());
+    }
+    let data = unsafe { ocsp_ffi::ASN1_STRING_get0_data(serial) };
+    if data.is_null() {
+        return Err("OCSP request certificate id serial is unavailable".into());
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(data, length as usize) };
+    if bytes.first().is_some_and(|byte| byte & 0x80 != 0) {
+        return Err("OCSP request certificate id has a negative serial".into());
+    }
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    normalize_serial_hex(&hex)
+}
+
+fn load_ocsp_certs(path: &Path, label: &str) -> Result<Vec<X509>, String> {
+    let pem = std::fs::read(path)
+        .map_err(|error| format!("read OCSP {label} {}: {error}", path.display()))?;
+    let certs = X509::stack_from_pem(&pem)
+        .map_err(|error| format!("parse OCSP {label} {}: {error}", path.display()))?;
+    if certs.is_empty() {
+        return Err(format!(
+            "OCSP {label} {} contains no certificates",
+            path.display()
+        ));
+    }
+    Ok(certs)
+}
+
+/// Generate one DER OCSP response for a DER request in-process using the
+/// OpenSSL C API and the configured CA index. No subprocesses are spawned, and
+/// the generated response is parsed before being returned so malformed or
 /// unsuccessful responder output fails closed.
 pub fn generate_ocsp_response(
     config: &OcspResponderConfig,
@@ -483,51 +759,189 @@ pub fn generate_ocsp_response(
     if request_der.is_empty() || request_der.len() > MAX_OCSP_REQUEST_BYTES {
         return Err("OCSP request is empty or too large".into());
     }
-    // Parse the request first so garbage cannot spawn a CLI process.
-    openssl::ocsp::OcspRequest::from_der(request_der)
+    let request = OcspRequest::from_der(request_der)
         .map_err(|error| format!("parse OCSP request: {error}"))?;
-    let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let work =
-        std::env::temp_dir().join(format!("qaxon-ocsp-responder-{}-{id}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(&work).map_err(|error| format!("create OCSP work dir: {error}"))?;
-    let _cleanup = DirGuard(work.clone());
-    let request_path = work.join("request.der");
-    let response_path = work.join("response.der");
-    std::fs::write(&request_path, request_der)
-        .map_err(|error| format!("write OCSP request: {error}"))?;
-    let mut command = std::process::Command::new(&config.openssl_bin);
-    command
-        .arg("ocsp")
-        .arg("-index")
-        .arg(&config.index_file)
-        .arg("-rsigner")
-        .arg(&config.responder_cert)
-        .arg("-rkey")
-        .arg(&config.responder_key)
-        .arg("-CA")
-        .arg(&config.ca_cert)
-        .arg("-reqin")
-        .arg(&request_path)
-        .arg("-respout")
-        .arg(&response_path)
-        .arg("-ndays")
-        .arg("1");
-    if let Some(chain) = &config.chain_cert {
-        command.arg("-chain").arg(chain);
-    }
-    let output = command
-        .output()
-        .map_err(|error| format!("run openssl ocsp responder: {error}"))?;
-    if !output.status.success() {
+    config.validate_key_material()?;
+    let ca_certs = load_ocsp_certs(&config.ca_cert, "CA certificate")?;
+    let issuer = ca_certs.first().ok_or_else(|| {
+        format!(
+            "OCSP CA certificate {} contains no certificates",
+            config.ca_cert.display()
+        )
+    })?;
+    let responder_certs = load_ocsp_certs(&config.responder_cert, "responder certificate")?;
+    let signer = responder_certs.first().ok_or_else(|| {
+        format!(
+            "OCSP responder certificate {} contains no certificates",
+            config.responder_cert.display()
+        )
+    })?;
+    let chain_certs = match config.chain_cert.as_deref() {
+        Some(path) => load_ocsp_certs(path, "chain certificate")?,
+        None => Vec::new(),
+    };
+    let key_bytes = crate::security_config::read_private_key_bytes(
+        &config.responder_key,
+        "OCSP responder key",
+    )?;
+    let key = PKey::<Private>::private_key_from_pem(&key_bytes).map_err(|error| {
+        format!(
+            "parse OCSP responder key {}: {error}",
+            config.responder_key.display()
+        )
+    })?;
+    let signer_public = signer
+        .public_key()
+        .map_err(|error| format!("read OCSP responder certificate key: {error}"))?;
+    if !key.public_eq(&signer_public) {
         return Err(format!(
-            "openssl ocsp responder failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+            "OCSP responder key {} does not match certificate {}",
+            config.responder_key.display(),
+            config.responder_cert.display()
         ));
     }
-    let response = std::fs::read(&response_path)
-        .map_err(|error| format!("read generated OCSP response: {error}"))?;
-    let parsed = OcspResponse::from_der(&response)
+    let index = parse_ocsp_index(&config.index_file)?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| format!("read current time for OCSP response: {error}"))?
+        .as_secs() as libc::time_t;
+    let this_update =
+        Asn1Time::from_unix(now).map_err(|error| format!("create OCSP thisUpdate: {error}"))?;
+    let next_update = Asn1Time::from_unix(now + 24 * 60 * 60)
+        .map_err(|error| format!("create OCSP nextUpdate: {error}"))?;
+    let request_ptr = request.as_ptr().cast::<c_void>();
+    let count = unsafe { ocsp_ffi::OCSP_request_onereq_count(request_ptr) };
+    if count <= 0 {
+        return Err("OCSP request contains no certificate ids".into());
+    }
+    if count > MAX_OCSP_REQUEST_IDS {
+        return Err(format!(
+            "OCSP request contains {count} certificate ids; maximum is {MAX_OCSP_REQUEST_IDS}"
+        ));
+    }
+    let basic_ptr = unsafe { ocsp_ffi::OCSP_BASICRESP_new() };
+    if basic_ptr.is_null() {
+        return Err("allocate OCSP basic response".into());
+    }
+    let basic = unsafe { OcspBasicResponse::from_ptr(basic_ptr.cast()) };
+    for index_in_request in 0..count {
+        let one_request =
+            unsafe { ocsp_ffi::OCSP_request_onereq_get0(request_ptr, index_in_request) };
+        if one_request.is_null() {
+            return Err("read OCSP request certificate id".into());
+        }
+        let cert_id = unsafe { ocsp_ffi::OCSP_onereq_get0_id(one_request) };
+        if cert_id.is_null() {
+            return Err("read OCSP request certificate id".into());
+        }
+        let mut name_hash: *mut c_void = std::ptr::null_mut();
+        let mut digest_object: *mut c_void = std::ptr::null_mut();
+        let mut key_hash: *mut c_void = std::ptr::null_mut();
+        let mut serial: *mut c_void = std::ptr::null_mut();
+        let info_ok = unsafe {
+            ocsp_ffi::OCSP_id_get0_info(
+                &mut name_hash,
+                &mut digest_object,
+                &mut key_hash,
+                &mut serial,
+                cert_id,
+            )
+        };
+        if info_ok != 1 || digest_object.is_null() {
+            return Err("parse OCSP request certificate id".into());
+        }
+        let nid = unsafe { ocsp_ffi::OBJ_obj2nid(digest_object) };
+        let digest = if nid == Nid::SHA1.as_raw() {
+            unsafe { ocsp_ffi::EVP_sha1() }
+        } else if nid == Nid::SHA256.as_raw() {
+            unsafe { ocsp_ffi::EVP_sha256() }
+        } else {
+            return Err("unsupported OCSP request hash algorithm".into());
+        };
+        let expected_id = unsafe {
+            ocsp_ffi::OCSP_cert_to_id(digest, std::ptr::null(), issuer.as_ptr().cast::<c_void>())
+        };
+        if expected_id.is_null() {
+            return Err("create expected OCSP certificate id".into());
+        }
+        let issuer_matches = unsafe { ocsp_ffi::OCSP_id_issuer_cmp(cert_id, expected_id) == 0 };
+        unsafe { ocsp_ffi::OCSP_CERTID_free(expected_id) };
+        if !issuer_matches {
+            return Err("OCSP request certificate issuer does not match the configured CA".into());
+        }
+        let serial = serial_from_asn1_integer(serial)?;
+        let status = index
+            .get(&serial)
+            .cloned()
+            .unwrap_or(OcspIndexStatus::Unknown);
+        let (status_code, reason, revoked_at) = match status {
+            OcspIndexStatus::Good => (CERT_STATUS_GOOD, REVOKED_STATUS_UNSPECIFIED, None),
+            OcspIndexStatus::Revoked(at) => {
+                (CERT_STATUS_REVOKED, REVOKED_STATUS_UNSPECIFIED, Some(at))
+            }
+            OcspIndexStatus::Unknown => (CERT_STATUS_UNKNOWN, REVOKED_STATUS_UNSPECIFIED, None),
+        };
+        let revoked_time = match revoked_at {
+            Some(at) => Some(
+                Asn1Time::from_str(&at)
+                    .map_err(|error| format!("parse OCSP index revocation time: {error}"))?,
+            ),
+            None => None,
+        };
+        let revoked_ptr = revoked_time
+            .as_ref()
+            .map(|time| time.as_ptr().cast::<c_void>())
+            .unwrap_or(std::ptr::null_mut());
+        let single = unsafe {
+            ocsp_ffi::OCSP_basic_add1_status(
+                basic.as_ptr().cast::<ocsp_ffi::OcspBasicResp>(),
+                cert_id,
+                status_code,
+                reason,
+                revoked_ptr,
+                this_update.as_ptr().cast::<c_void>(),
+                next_update.as_ptr().cast::<c_void>(),
+            )
+        };
+        if single.is_null() {
+            return Err("add OCSP single response".into());
+        }
+    }
+    let nonce_result =
+        unsafe { ocsp_ffi::OCSP_copy_nonce(basic.as_ptr().cast::<c_void>(), request_ptr) };
+    if nonce_result == 0 {
+        return Err("copy OCSP request nonce".into());
+    }
+    for cert in responder_certs.iter().chain(chain_certs.iter()) {
+        let added = unsafe {
+            ocsp_ffi::OCSP_basic_add1_cert(
+                basic.as_ptr().cast::<ocsp_ffi::OcspBasicResp>(),
+                cert.as_ptr().cast::<c_void>(),
+            )
+        };
+        if added != 1 {
+            return Err("add OCSP response certificate".into());
+        }
+    }
+    let signed = unsafe {
+        ocsp_ffi::OCSP_basic_sign(
+            basic.as_ptr().cast::<ocsp_ffi::OcspBasicResp>(),
+            signer.as_ptr().cast::<c_void>(),
+            key.as_ptr().cast::<c_void>(),
+            ocsp_ffi::EVP_sha256(),
+            std::ptr::null_mut(),
+            OCSP_NOCERTS,
+        )
+    };
+    if signed != 1 {
+        return Err("sign OCSP response".into());
+    }
+    let response = OcspResponse::create(OcspResponseStatus::SUCCESSFUL, Some(&basic))
+        .map_err(|error| format!("create OCSP response: {error}"))?;
+    let encoded = response
+        .to_der()
+        .map_err(|error| format!("encode OCSP response: {error}"))?;
+    let parsed = OcspResponse::from_der(&encoded)
         .map_err(|error| format!("parse generated OCSP response: {error}"))?;
     if parsed.status() != OcspResponseStatus::SUCCESSFUL {
         return Err("generated OCSP response status is not successful".into());
@@ -535,34 +949,90 @@ pub fn generate_ocsp_response(
     parsed
         .basic()
         .map_err(|error| format!("read generated OCSP basic response: {error}"))?;
-    Ok(response)
-}
-
-struct DirGuard(PathBuf);
-impl Drop for DirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+    Ok(encoded)
 }
 
 struct ResponseCache {
     responses: HashMap<Vec<u8>, (Instant, Vec<u8>)>,
-    index_mtime: Option<std::time::SystemTime>,
+    index_state: Option<(std::time::SystemTime, u64)>,
+    material_fingerprint: Option<[u8; 32]>,
 }
 
 impl ResponseCache {
     fn new() -> Self {
         Self {
             responses: HashMap::new(),
-            index_mtime: None,
+            index_state: None,
+            material_fingerprint: None,
         }
     }
 }
 
-fn index_mtime(path: &Path) -> Option<std::time::SystemTime> {
-    std::fs::metadata(path)
-        .ok()
-        .and_then(|meta| meta.modified().ok())
+fn index_state(path: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let modified = metadata.modified().ok()?;
+    Some((modified, metadata.len()))
+}
+
+fn ocsp_material_fingerprint(config: &OcspResponderConfig) -> Result<[u8; 32], String> {
+    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    for (label, path) in [
+        ("ca-cert", Some(config.ca_cert.as_path())),
+        ("responder-cert", Some(config.responder_cert.as_path())),
+        ("responder-key", Some(config.responder_key.as_path())),
+        ("chain-cert", config.chain_cert.as_deref()),
+    ] {
+        context.update(label.as_bytes());
+        context.update(&[0]);
+        match path {
+            Some(path) => {
+                let bytes = std::fs::read(path)
+                    .map_err(|error| format!("read OCSP {label} {}: {error}", path.display()))?;
+                context.update(&(bytes.len() as u64).to_le_bytes());
+                context.update(&crate::security_config::sha256_fingerprint(&bytes));
+            }
+            None => context.update(b"none"),
+        }
+        context.update(&[0]);
+    }
+    let digest = context.finish();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    Ok(out)
+}
+
+struct OcspRateLimiter {
+    limit: u32,
+    windows: Mutex<HashMap<IpAddr, (Instant, u32)>>,
+}
+
+impl OcspRateLimiter {
+    fn new(limit: u32) -> Self {
+        Self {
+            limit,
+            windows: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn allow(&self, client: IpAddr) -> bool {
+        let now = Instant::now();
+        let mut windows = self.windows.lock().unwrap();
+        if windows.len() >= MAX_RATE_LIMIT_CLIENTS && !windows.contains_key(&client) {
+            windows.retain(|_, (start, _)| now.duration_since(*start) < RATE_LIMIT_WINDOW);
+            if windows.len() >= MAX_RATE_LIMIT_CLIENTS {
+                return false;
+            }
+        }
+        let entry = windows.entry(client).or_insert((now, 0));
+        if now.duration_since(entry.0) >= RATE_LIMIT_WINDOW {
+            *entry = (now, 0);
+        }
+        if entry.1 >= self.limit {
+            return false;
+        }
+        entry.1 = entry.1.saturating_add(1);
+        true
+    }
 }
 
 fn decode_get_request(path: &str) -> Result<Vec<u8>, String> {
@@ -751,13 +1221,30 @@ fn handle_ocsp_connection<S: Read + Write>(
         );
         return;
     }
+    let fingerprint_result = ocsp_material_fingerprint(&config);
     let response = {
         let cache_key = request.clone();
         let mut cache = cache.lock().unwrap();
-        let mtime = index_mtime(&config.index_file);
-        if cache.index_mtime != mtime {
-            cache.responses.clear();
-            cache.index_mtime = mtime;
+        match fingerprint_result {
+            Ok(fingerprint) => {
+                let state = index_state(&config.index_file);
+                if cache.material_fingerprint != Some(fingerprint) || cache.index_state != state {
+                    cache.responses.clear();
+                    cache.material_fingerprint = Some(fingerprint);
+                    cache.index_state = state;
+                }
+            }
+            Err(error) => {
+                cache.responses.clear();
+                cache.material_fingerprint = None;
+                cache.index_state = None;
+                return write_http_response(
+                    stream,
+                    "500 Internal Server Error",
+                    "text/plain",
+                    error.as_bytes(),
+                );
+            }
         }
         if config.cache_secs > 0 {
             if let Some((fetched, response)) = cache.responses.get(&cache_key) {
@@ -850,9 +1337,14 @@ pub fn spawn_ocsp_responder(
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_thread = shutdown.clone();
     let tls_reload = match (&config.tls_cert, &config.tls_key) {
-        (Some(cert), Some(key)) => Some(Arc::new(OcspTlsReload::new(cert.clone(), key.clone())?)),
+        (Some(cert), Some(key)) => Some(Arc::new(OcspTlsReload::new(
+            cert.clone(),
+            key.clone(),
+            config.tls_client_ca.clone(),
+        )?)),
         _ => None,
     };
+    let rate_limiter = OcspRateLimiter::new(config.rate_limit_per_min);
     let auth_token = match &config.auth_token_file {
         Some(path) => Some(Arc::new(read_ocsp_auth_token(path)?)),
         None => None,
@@ -862,7 +1354,35 @@ pub fn spawn_ocsp_responder(
         .spawn(move || {
             while !shutdown_thread.load(Ordering::Acquire) {
                 match listener.accept() {
-                    Ok((stream, _peer)) => {
+                    Ok((mut stream, peer)) => {
+                        if !rate_limiter.allow(peer.ip()) {
+                            if tls_reload.is_none() {
+                                let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+                                // Drain already-buffered request bytes so closing
+                                // the socket does not reset the connection before
+                                // the client reads the 429 response.
+                                if stream.set_nonblocking(true).is_ok() {
+                                    let mut drain = [0u8; 4096];
+                                    let mut total = 0usize;
+                                    while total < MAX_OCSP_REQUEST_BYTES {
+                                        match stream.read(&mut drain) {
+                                            Ok(0) | Err(_) => break,
+                                            Ok(read) => total += read,
+                                        }
+                                    }
+                                    let _ = stream.set_nonblocking(false);
+                                }
+                                write_http_response_with_headers(
+                                    &mut stream,
+                                    "429 Too Many Requests",
+                                    "text/plain",
+                                    b"OCSP rate limit exceeded",
+                                    &[("Retry-After", "60")],
+                                );
+                                let _ = stream.shutdown(std::net::Shutdown::Write);
+                            }
+                            continue;
+                        }
                         let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
                         let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
                         let active = active.clone();

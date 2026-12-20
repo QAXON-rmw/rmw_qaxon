@@ -281,6 +281,90 @@ fn make_leaf_for_key(
     builder.build()
 }
 
+#[allow(deprecated)]
+fn make_ocsp_signer_cert(
+    ca_key: &PKey<Private>,
+    ca_cert: &X509,
+    cn: &str,
+) -> (PKey<Private>, X509) {
+    let key = new_key();
+    let mut name = X509NameBuilder::new().unwrap();
+    name.append_entry_by_text("CN", cn).unwrap();
+    let name = name.build();
+    let serial = BigNum::from_u32(NEXT_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+        .unwrap()
+        .to_asn1_integer()
+        .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let mut builder = X509Builder::new().unwrap();
+    builder.set_version(2).unwrap();
+    builder.set_serial_number(&serial).unwrap();
+    builder.set_subject_name(&name).unwrap();
+    builder.set_issuer_name(ca_cert.subject_name()).unwrap();
+    builder.set_pubkey(&key).unwrap();
+    builder
+        .set_not_before(&Asn1Time::from_unix(now - 86400).unwrap())
+        .unwrap();
+    builder
+        .set_not_after(&Asn1Time::from_unix(now + 30 * 86400).unwrap())
+        .unwrap();
+    builder
+        .append_extension(BasicConstraints::new().build().unwrap())
+        .unwrap();
+    builder
+        .append_extension(
+            KeyUsage::new()
+                .critical()
+                .digital_signature()
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+    let eku = X509Extension::new(
+        None,
+        Some(&builder.x509v3_context(Some(ca_cert), None)),
+        "extendedKeyUsage",
+        "OCSPSigning",
+    )
+    .unwrap();
+    builder.append_extension(eku).unwrap();
+    builder.sign(ca_key, MessageDigest::sha256()).unwrap();
+    (key, builder.build())
+}
+
+fn send_plain_ocsp_request(addr: std::net::SocketAddr, request: &[u8]) -> Vec<u8> {
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+    let header = format!(
+        "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/ocsp-request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        request.len()
+    );
+    stream.write_all(header.as_bytes()).unwrap();
+    stream.write_all(request).unwrap();
+    stream.flush().unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).unwrap();
+    response
+}
+
+fn http_response_head(response: &[u8]) -> String {
+    let end = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .unwrap_or(response.len());
+    String::from_utf8_lossy(&response[..end]).to_string()
+}
+
+fn http_response_body(response: &[u8]) -> Vec<u8> {
+    let Some(pos) = response.windows(4).position(|window| window == b"\r\n\r\n") else {
+        return Vec::new();
+    };
+    response[pos + 4..].to_vec()
+}
+
 struct CertFiles {
     cert: PathBuf,
     key: PathBuf,
@@ -331,7 +415,9 @@ const TLS_ENV: &[&str] = &[
     "QAXON_OCSP_RESPONDER_DISABLE",
     "QAXON_OCSP_RESPONDER_TLS_CERT",
     "QAXON_OCSP_RESPONDER_TLS_KEY",
+    "QAXON_OCSP_RESPONDER_TLS_CLIENT_CA",
     "QAXON_OCSP_RESPONDER_AUTH_TOKEN_FILE",
+    "QAXON_OCSP_RESPONDER_RATE_LIMIT_PER_MIN",
     "QAXON_TLS_OCSP_AUTH_TOKEN_FILE",
     "QAXON_TLS_HELLO_LEGACY_COMPAT",
     "QAXON_TLS_KEY_PASSPHRASE",
@@ -1852,11 +1938,12 @@ fn mtls_quic_and_tcp_positive_and_negative_cases() {
         responder_key: ca1_key_path.clone(),
         index_file: responder_index.clone(),
         chain_cert: None,
-        openssl_bin: PathBuf::from("openssl"),
         cache_secs: 0,
         tls_cert: None,
         tls_key: None,
+        tls_client_ca: None,
         auth_token_file: None,
+        rate_limit_per_min: 120,
     };
     let (responder_addr, _responder_handle) = spawn_ocsp_responder(responder_config).unwrap();
     let responder_url = format!("http://{responder_addr}/");
@@ -1924,11 +2011,12 @@ fn mtls_quic_and_tcp_positive_and_negative_cases() {
         responder_key: ca1_key_path.clone(),
         index_file: ocsp_tls_index.clone(),
         chain_cert: None,
-        openssl_bin: PathBuf::from("openssl"),
         cache_secs: 0,
         tls_cert: Some(ocsp_tls_files.cert.clone()),
         tls_key: Some(ocsp_tls_files.key.clone()),
+        tls_client_ca: Some(ca1_cert_path.clone()),
         auth_token_file: Some(ocsp_token.clone()),
+        rate_limit_per_min: 120,
     };
     let (tls_responder_addr, tls_responder_handle) =
         spawn_ocsp_responder(tls_responder_config).unwrap();
@@ -1991,6 +2079,41 @@ fn mtls_quic_and_tcp_positive_and_negative_cases() {
         unauthorized_response.starts_with("HTTP/1.1 401 Unauthorized"),
         "unauthenticated HTTPS OCSP request must fail closed: {unauthorized_response}"
     );
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls_pki_types::CertificateDer::from(
+            ca1_cert.to_der().unwrap(),
+        ))
+        .unwrap();
+    let no_client_cfg = Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+    let rejected_without_client_cert = runtime.block_on(async move {
+        let tcp = match tokio::net::TcpStream::connect(tls_responder_addr).await {
+            Ok(tcp) => tcp,
+            Err(_) => return true,
+        };
+        let connector = tokio_rustls::TlsConnector::from(no_client_cfg);
+        match connector
+            .connect(ServerName::try_from("qaxon").unwrap(), tcp)
+            .await
+        {
+            Err(_) => true,
+            Ok(mut stream) => {
+                let _ = stream
+                    .write_all(b"GET / HTTP/1.1\r\nHost: qaxon\r\n\r\n")
+                    .await;
+                let mut buf = [0u8; 256];
+                !matches!(stream.read(&mut buf).await, Ok(n) if n > 0)
+            }
+        }
+    });
+    assert!(
+        rejected_without_client_cert,
+        "OCSP responder mTLS must reject a client without a certificate"
+    );
     // Reload the HTTPS responder certificate/key in place; new handshakes use
     // the replacement certificate.
     let (ocsp_tls_key2, ocsp_tls_cert2) =
@@ -2008,6 +2131,130 @@ fn mtls_quic_and_tcp_positive_and_negative_cases() {
         "reloaded HTTPS OCSP responder certificate failed: {reloaded_response}"
     );
     drop(tls_responder_handle);
+
+    // OCSP responder cache invalidates when the responder signing certificate
+    // and key rotate, while serving the same request from cache in between.
+    let (signer1_key, signer1_cert) =
+        make_ocsp_signer_cert(&ca1_key, &ca1_cert, "qaxon-ocsp-signer-1");
+    let signer1 = write_cert_pair(root, "ocsp_signer_rotate", &signer1_key, &signer1_cert);
+    let cache_index = responder_dir.join("index_cache.txt");
+    write_ocsp_index_file(&cache_index, &ocsp_tls_cert, false);
+    let cache_config = OcspResponderConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        ca_cert: ca1_cert_path.clone(),
+        responder_cert: signer1.cert.clone(),
+        responder_key: signer1.key.clone(),
+        index_file: cache_index.clone(),
+        chain_cert: None,
+        cache_secs: 60,
+        tls_cert: None,
+        tls_key: None,
+        tls_client_ca: None,
+        auth_token_file: None,
+        rate_limit_per_min: 120,
+    };
+    let (cache_addr, cache_handle) = spawn_ocsp_responder(cache_config).unwrap();
+    let first = send_plain_ocsp_request(cache_addr, &ocsp_request);
+    assert!(
+        http_response_head(&first).starts_with("HTTP/1.1 200 OK"),
+        "in-process delegated OCSP responder failed: {}",
+        http_response_head(&first)
+    );
+    let second = send_plain_ocsp_request(cache_addr, &ocsp_request);
+    assert_eq!(
+        http_response_body(&first),
+        http_response_body(&second),
+        "identical OCSP requests within the cache TTL should be served from cache"
+    );
+    let (signer2_key, signer2_cert) =
+        make_ocsp_signer_cert(&ca1_key, &ca1_cert, "qaxon-ocsp-signer-2");
+    std::fs::write(&signer1.cert, signer2_cert.to_pem().unwrap()).unwrap();
+    std::fs::write(
+        &signer1.key,
+        signer2_key.private_key_to_pem_pkcs8().unwrap(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&signer1.key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let rotated = send_plain_ocsp_request(cache_addr, &ocsp_request);
+    assert!(
+        http_response_head(&rotated).starts_with("HTTP/1.1 200 OK"),
+        "rotated OCSP responder signer failed: {}",
+        http_response_head(&rotated)
+    );
+    assert_ne!(
+        http_response_body(&first),
+        http_response_body(&rotated),
+        "responder certificate/key rotation must invalidate cached OCSP responses"
+    );
+    let rotated_resp_path = responder_dir.join("rotated_resp.der");
+    std::fs::write(&rotated_resp_path, http_response_body(&rotated)).unwrap();
+    let verify_output = Command::new("openssl")
+        .args([
+            "ocsp",
+            "-respin",
+            rotated_resp_path.to_str().unwrap(),
+            "-reqin",
+            ocsp_req_path.to_str().unwrap(),
+            "-CAfile",
+            ca1_cert_path.to_str().unwrap(),
+            "-verify_other",
+            ca1_cert_path.to_str().unwrap(),
+            "-no_nonce",
+        ])
+        .output()
+        .unwrap();
+    let verify_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&verify_output.stdout),
+        String::from_utf8_lossy(&verify_output.stderr)
+    );
+    assert!(
+        verify_output.status.success() && verify_text.contains("Response verify OK"),
+        "rotated OCSP response must verify under the new delegated signer: {verify_text}"
+    );
+    // Malformed rotated key material must fail closed instead of serving stale cache.
+    std::fs::write(&signer1.key, b"not-a-private-key").unwrap();
+    let malformed = send_plain_ocsp_request(cache_addr, &ocsp_request);
+    assert!(
+        http_response_head(&malformed).starts_with("HTTP/1.1 500 Internal Server Error"),
+        "malformed rotated OCSP signer key must fail closed: {}",
+        http_response_head(&malformed)
+    );
+    drop(cache_handle);
+
+    // Per-client OCSP rate limiting rejects requests beyond the configured
+    // one-minute window budget.
+    let rate_config = OcspResponderConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        ca_cert: ca1_cert_path.clone(),
+        responder_cert: ca1_cert_path.clone(),
+        responder_key: ca1_key_path.clone(),
+        index_file: ocsp_tls_index.clone(),
+        chain_cert: None,
+        cache_secs: 60,
+        tls_cert: None,
+        tls_key: None,
+        tls_client_ca: None,
+        auth_token_file: None,
+        rate_limit_per_min: 2,
+    };
+    let (rate_addr, rate_handle) = spawn_ocsp_responder(rate_config).unwrap();
+    for attempt in 0..2 {
+        let response = send_plain_ocsp_request(rate_addr, &ocsp_request);
+        assert!(
+            http_response_head(&response).starts_with("HTTP/1.1 200 OK"),
+            "OCSP request {attempt} within rate limit failed: {}",
+            http_response_head(&response)
+        );
+    }
+    let limited = send_plain_ocsp_request(rate_addr, &ocsp_request);
+    let limited_head = http_response_head(&limited);
+    assert!(
+        limited_head.starts_with("HTTP/1.1 429 Too Many Requests")
+            && limited_head.contains("Retry-After: 60"),
+        "OCSP responder must enforce a per-client rate limit: {limited_head}"
+    );
+    drop(rate_handle);
 
     // Online revocation over a private HTTPS CRL responder: trust comes from
     // the configured QAXON_TLS_CA_FILE and optional mTLS client credentials.
