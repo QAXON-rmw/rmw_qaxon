@@ -11,6 +11,67 @@ from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPo
 from std_msgs.msg import Int32, Int32MultiArray, String
 
 
+def set_subscription_content_filter(subscription, expression, parameters):
+    """Set a content filter on an rclpy subscription.
+
+    Humble's rclpy does not expose Subscription.set_content_filter even though
+    its rcl C API supports it. Use the native method when present and fall back
+    to the rcl entry point through ctypes otherwise.
+    """
+    setter = getattr(subscription, "set_content_filter", None)
+    if setter is not None:
+        setter(expression, parameters)
+        return
+
+    import ctypes
+
+    class RclContentFilterOptions(ctypes.Structure):
+        # rcl_subscription_content_filter_options_t is an opaque wrapper around
+        # rmw_subscription_content_filter_options_t (<=128 bytes on 64-bit).
+        _fields_ = [("storage", ctypes.c_void_p * 16)]
+
+    rcl = ctypes.CDLL("librcl.so")
+    rcl.rcl_subscription_content_filter_options_init.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_char_p),
+        ctypes.POINTER(RclContentFilterOptions),
+    ]
+    rcl.rcl_subscription_content_filter_options_init.restype = ctypes.c_int
+    rcl.rcl_subscription_set_content_filter.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(RclContentFilterOptions),
+    ]
+    rcl.rcl_subscription_set_content_filter.restype = ctypes.c_int
+    rcl.rcl_subscription_content_filter_options_fini.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(RclContentFilterOptions),
+    ]
+    rcl.rcl_subscription_content_filter_options_fini.restype = ctypes.c_int
+
+    encoded = [str(value).encode() for value in parameters]
+    argv_type = ctypes.c_char_p * len(encoded)
+    argv = argv_type(*encoded) if encoded else None
+    options = RclContentFilterOptions()
+    handle = ctypes.c_void_p(subscription.handle.pointer)
+    rc = rcl.rcl_subscription_content_filter_options_init(
+        handle,
+        expression.encode(),
+        len(encoded),
+        argv,
+        ctypes.byref(options),
+    )
+    if rc != 0:
+        raise RuntimeError(f"content filter options init failed (rc={rc})")
+    try:
+        rc = rcl.rcl_subscription_set_content_filter(handle, ctypes.byref(options))
+    finally:
+        rcl.rcl_subscription_content_filter_options_fini(handle, ctypes.byref(options))
+    if rc != 0:
+        raise RuntimeError(f"content filter set failed (rc={rc})")
+
+
 def qos_from_args(args):
     reliability = (
         ReliabilityPolicy.BEST_EFFORT
@@ -155,7 +216,9 @@ def cmd_sub_int(args):
     subscription = node.create_subscription(Int32, args.topic, callback, 10)
     if args.filter:
         try:
-            subscription.set_content_filter(args.filter, args.filter_param or [])
+            set_subscription_content_filter(
+                subscription, args.filter, args.filter_param or []
+            )
         except Exception as exc:
             if args.expect_reject:
                 print(f"FILTER_REJECTED {exc}", flush=True)
@@ -222,7 +285,9 @@ def cmd_sub_array(args):
     subscription = node.create_subscription(Int32MultiArray, args.topic, callback, 10)
     if args.filter:
         try:
-            subscription.set_content_filter(args.filter, args.filter_param or [])
+            set_subscription_content_filter(
+                subscription, args.filter, args.filter_param or []
+            )
         except Exception as exc:
             if args.expect_reject:
                 print(f"FILTER_REJECTED {exc}", flush=True)
@@ -289,7 +354,9 @@ def cmd_sub_pose(args):
     subscription = node.create_subscription(PoseStamped, args.topic, callback, 10)
     if args.filter:
         try:
-            subscription.set_content_filter(args.filter, args.filter_param or [])
+            set_subscription_content_filter(
+                subscription, args.filter, args.filter_param or []
+            )
         except Exception as exc:
             if args.expect_reject:
                 print(f"FILTER_REJECTED {exc}", flush=True)

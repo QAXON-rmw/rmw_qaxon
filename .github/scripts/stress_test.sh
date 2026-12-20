@@ -359,7 +359,8 @@ filter_log="$log_dir/filter.log"
 python3 "$helper" sub-int --topic /qaxon_stress/filter --filter "data > 5"   --count 4 --min-value 6 --require-count --timeout 10 >"$filter_log" 2>&1 &
 filter_pid=$!
 pids+=("$filter_pid")
-python3 "$helper" pub-int --topic /qaxon_stress/filter --count 10 --rate 20   --wait-subscribers 1 --timeout 10 >"$log_dir/filter_pub.log" 2>&1
+python3 "$helper" pub-int --topic /qaxon_stress/filter --count 10 --rate 20   --wait-subscribers 1 --timeout 10 >"$log_dir/filter_pub.log" 2>&1 ||
+  fail "content filter publisher failed: $(cat "$log_dir/filter_pub.log")"
 wait "$filter_pid" || fail "content filter subscriber failed: $(cat "$filter_log")"
 grep -qE "FILTER_VALUES \[6, 7, 8, 9\]" "$filter_log" ||
   fail "content filter delivered unexpected values: $(cat "$filter_log")"
