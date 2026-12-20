@@ -32,6 +32,23 @@ cert_dir="$(mktemp -d "${QAXON_TWO_HOST_CERT_ROOT:-/var/tmp}/qaxon_two_host_cert
 holders=()
 procs=()
 
+# Return PIDs matching an exact process name whose /proc state is live.
+# Containers with a non-reaping PID 1 keep killed daemons as zombies, and
+# pgrep still matches those by comm.
+live_pids() {
+  local name="$1" pid stat state
+  while read -r pid; do
+    [[ -n "$pid" ]] || continue
+    stat="$(cat "/proc/$pid/stat" 2>/dev/null)" || continue
+    state="${stat##*) }"
+    state="${state%% *}"
+    if [[ "$state" != "Z" && "$state" != "X" ]]; then
+      printf '%s\n' "$pid"
+    fi
+  done < <(pgrep -x "$name" 2>/dev/null || true)
+  return 0
+}
+
 cleanup() {
   for pid in "${procs[@]:-}"; do
     kill -9 "$pid" 2>/dev/null || true
@@ -272,9 +289,9 @@ fi
 wait "$listener_pid" || fail "cross-host mTLS subscriber timed out"
 grep -q "SUB_COUNT 5" "$listener_log" ||
   fail "cross-host mTLS pub/sub did not deliver"
-pgrep -x qaxon_daemon >/dev/null ||
+[[ -n "$(live_pids qaxon_daemon)" ]] ||
   fail "no qaxon_daemon running for two-host security test"
-pgrep -x qaxon_broker >/dev/null ||
+[[ -n "$(live_pids qaxon_broker)" ]] ||
   fail "no qaxon_broker relayed the two-host mTLS sample"
 echo "  [ok] two-host mTLS + CRL + stapled OCSP broker relay"
 

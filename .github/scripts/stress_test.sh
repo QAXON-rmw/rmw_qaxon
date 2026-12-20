@@ -27,6 +27,23 @@ export QAXON_DAEMON_PATH="${QAXON_DAEMON_PATH:-$PWD/install/rmw_qaxon/lib/qaxon_
 log_dir="$(mktemp -d)"
 declare -a pids=()
 
+# Return PIDs matching an exact process name whose /proc state is live.
+# Containers with a non-reaping PID 1 keep killed daemons as zombies, and
+# pgrep still matches those by comm.
+live_pids() {
+  local name="$1" pid stat state
+  while read -r pid; do
+    [[ -n "$pid" ]] || continue
+    stat="$(cat "/proc/$pid/stat" 2>/dev/null)" || continue
+    state="${stat##*) }"
+    state="${state%% *}"
+    if [[ "$state" != "Z" && "$state" != "X" ]]; then
+      printf '%s\n' "$pid"
+    fi
+  done < <(pgrep -x "$name" 2>/dev/null || true)
+  return 0
+}
+
 cleanup() {
   for pid in "${pids[@]:-}"; do
     kill -9 "$pid" 2>/dev/null || true
@@ -207,13 +224,15 @@ python3 "$helper" pub --topic /qaxon_stress/daemon --count 200 --rate 20 --wait-
 daemon_pub_pid=$!
 pids+=("$daemon_pub_pid")
 wait_for_log "$daemon_sub_log" "GOT id=2" 10 || fail "daemon test stream did not start"
-old_daemon_pid="$(pgrep -o -x qaxon_daemon || true)"
+old_daemon_pids="$(live_pids qaxon_daemon)"
+old_daemon_pid="${old_daemon_pids%%$'\n'*}"
 [[ -n "$old_daemon_pid" ]] || fail "no qaxon_daemon running during recovery test"
 kill -9 "$old_daemon_pid" 2>/dev/null || true
 
 new_daemon_pid=""
 for _ in $(seq 1 150); do
-  candidate="$(pgrep -o -x qaxon_daemon || true)"
+  live_candidates="$(live_pids qaxon_daemon)"
+  candidate="${live_candidates%%$'\n'*}"
   if [[ -n "$candidate" && "$candidate" != "$old_daemon_pid" ]]; then
     new_daemon_pid="$candidate"
     break

@@ -23,6 +23,24 @@ export QAXON_DAEMON_PATH="${QAXON_DAEMON_PATH:-$PWD/install/rmw_qaxon/lib/qaxon_
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 log_dir="$(mktemp -d)"
+
+# Return PIDs matching an exact process name whose /proc state is live.
+# Containers with a non-reaping PID 1 keep killed daemons as zombies, and
+# pgrep still matches those by comm.
+live_pids() {
+  local name="$1" pid stat state
+  while read -r pid; do
+    [[ -n "$pid" ]] || continue
+    stat="$(cat "/proc/$pid/stat" 2>/dev/null)" || continue
+    state="${stat##*) }"
+    state="${state%% *}"
+    if [[ "$state" != "Z" && "$state" != "X" ]]; then
+      printf '%s\n' "$pid"
+    fi
+  done < <(pgrep -x "$name" 2>/dev/null || true)
+  return 0
+}
+
 two_host_holders=()
 two_host_procs=()
 cleanup() {
@@ -226,10 +244,10 @@ two_host_functional() {
       fail "two-host pass: listener received no cross-host sample"
     fi
   done
-  if [[ "$(pgrep -x qaxon_daemon | wc -l)" -lt 2 ]]; then
+  if [[ "$(live_pids qaxon_daemon | wc -l)" -lt 2 ]]; then
     fail "two-host pass: expected a daemon in each isolated network namespace"
   fi
-  if [[ "$(pgrep -x qaxon_broker | wc -l)" -lt 1 ]]; then
+  if [[ "$(live_pids qaxon_broker | wc -l)" -lt 1 ]]; then
     fail "two-host pass: no qaxon_broker relayed the cross-host sample"
   fi
 

@@ -53,6 +53,23 @@ ok() {
   echo "[ OK ] $*"
 }
 
+# Return PIDs matching an exact process name whose /proc state is live.
+# Containers with a non-reaping PID 1 keep killed daemons as zombies, and
+# pgrep still matches those by comm.
+live_pids() {
+  local name="$1" pid stat state
+  while read -r pid; do
+    [[ -n "$pid" ]] || continue
+    stat="$(cat "/proc/$pid/stat" 2>/dev/null)" || continue
+    state="${stat##*) }"
+    state="${state%% *}"
+    if [[ "$state" != "Z" && "$state" != "X" ]]; then
+      printf '%s\n' "$pid"
+    fi
+  done < <(pgrep -x "$name" 2>/dev/null || true)
+  return 0
+}
+
 mode="${1:-}"
 action="${2:-}"
 expected_role="${3:-}"
@@ -189,7 +206,8 @@ if ! [[ "$test_port" =~ ^[0-9]+$ ]] ||
 fi
 
 reuse_existing_daemon=0
-existing_daemon_pid="$(pgrep -o -x qaxon_daemon || true)"
+existing_daemon_pids="$(live_pids qaxon_daemon)"
+existing_daemon_pid="${existing_daemon_pids%%$'\n'*}"
 if [[ -n "$existing_daemon_pid" && "${QAXON_TEST_ALLOW_EXISTING:-0}" != "1" ]]; then
   if [[ "$isolated_startup" == "1" ]]; then
     echo "[INFO] A QAXON daemon is already running; startup check uses isolated port $test_port"
