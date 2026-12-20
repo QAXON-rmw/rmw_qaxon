@@ -6,6 +6,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -86,6 +87,7 @@ const PKI_ENV: &[&str] = &[
     "QAXON_CT_REQUIRE_CLIENT",
     "ROS_SECURITY_KEYSTORE",
     "QAXON_TLS_ENCLAVE",
+    "QAXON_TLS_REVOCATION_ALLOW_PRIVATE",
 ];
 
 fn clear_pki_env() {
@@ -2317,5 +2319,392 @@ fn csr_enrollment_enforces_certificate_transparency() {
         "unexpected CT enrollment error: {error}"
     );
     assert!(!cert_path.exists() && !key_path.exists());
+    clear_pki_env();
+}
+
+fn run_pki_openssl(args: &[&str], cwd: &Path) {
+    let output = Command::new("openssl")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .expect("run openssl CLI");
+    assert!(
+        output.status.success(),
+        "openssl {:?} failed: {}\n{}",
+        args,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn pki_utc_stamp(epoch_secs: i64) -> String {
+    let output = Command::new("date")
+        .args(["-u", "-d", &format!("@{epoch_secs}"), "+%y%m%d%H%M%SZ"])
+        .output()
+        .expect("run date");
+    assert!(output.status.success(), "date failed");
+    String::from_utf8(output.stdout).unwrap().trim().to_string()
+}
+
+fn pki_serial_hex(cert: &X509) -> String {
+    cert.serial_number()
+        .to_bn()
+        .unwrap()
+        .to_hex_str()
+        .unwrap()
+        .to_string()
+}
+
+#[allow(deprecated)]
+fn make_pki_leaf_with_urls(
+    ca_key: &PKey<Private>,
+    ca_cert: &X509,
+    csr: &X509Req,
+    crl_url: Option<&str>,
+    ocsp_url: Option<&str>,
+) -> X509 {
+    let now = now_epoch();
+    let serial = next_serial();
+    let mut builder = X509Builder::new().unwrap();
+    builder.set_version(2).unwrap();
+    builder.set_serial_number(&serial).unwrap();
+    builder.set_subject_name(csr.subject_name()).unwrap();
+    builder.set_issuer_name(ca_cert.subject_name()).unwrap();
+    builder.set_pubkey(&csr.public_key().unwrap()).unwrap();
+    builder
+        .set_not_before(&Asn1Time::from_unix(now - 3600).unwrap())
+        .unwrap();
+    builder
+        .set_not_after(&Asn1Time::from_unix(now + 30 * 86400).unwrap())
+        .unwrap();
+    builder
+        .append_extension(BasicConstraints::new().build().unwrap())
+        .unwrap();
+    builder
+        .append_extension(
+            KeyUsage::new()
+                .critical()
+                .digital_signature()
+                .key_encipherment()
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+    builder
+        .append_extension(
+            ExtendedKeyUsage::new()
+                .server_auth()
+                .client_auth()
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+    let san = SubjectAlternativeName::new()
+        .dns("qaxon")
+        .ip("127.0.0.1")
+        .build(&builder.x509v3_context(Some(ca_cert), None))
+        .unwrap();
+    builder.append_extension(san).unwrap();
+    if let Some(url) = crl_url {
+        let ext = X509Extension::new(
+            None,
+            Some(&builder.x509v3_context(Some(ca_cert), None)),
+            "crlDistributionPoints",
+            &format!("URI:{url}"),
+        )
+        .unwrap();
+        builder.append_extension(ext).unwrap();
+    }
+    if let Some(url) = ocsp_url {
+        let ext = X509Extension::new(
+            None,
+            Some(&builder.x509v3_context(Some(ca_cert), None)),
+            "authorityInfoAccess",
+            &format!("OCSP;URI:{url}"),
+        )
+        .unwrap();
+        builder.append_extension(ext).unwrap();
+    }
+    builder.sign(ca_key, MessageDigest::sha256()).unwrap();
+    builder.build()
+}
+
+fn make_pki_crl(
+    work: &Path,
+    ca_cert_path: &Path,
+    ca_key_path: &Path,
+    leaf: &X509,
+    revoked: bool,
+) -> Vec<u8> {
+    let _ = std::fs::remove_dir_all(work);
+    std::fs::create_dir_all(work.join("newcerts")).unwrap();
+    let now = now_epoch();
+    let expiry = pki_utc_stamp(now + 365 * 86400);
+    let serial = pki_serial_hex(leaf);
+    let line = if revoked {
+        format!(
+            "R\t{expiry}\t{}\t{serial}\tunknown\t/CN=leaf\n",
+            pki_utc_stamp(now - 60)
+        )
+    } else {
+        format!("V\t{expiry}\t\t{serial}\tunknown\t/CN=leaf\n")
+    };
+    std::fs::write(work.join("index.txt"), line).unwrap();
+    std::fs::write(work.join("crlnumber"), "01\n").unwrap();
+    let config = format!(
+        "[ ca ]\ndefault_ca = CA_default\n[ CA_default ]\ndir = {}\ndatabase = $dir/index.txt\nnew_certs_dir = $dir/newcerts\ncertificate = {}\nprivate_key = {}\ncrlnumber = $dir/crlnumber\ndefault_md = sha256\ndefault_crl_days = 7\npolicy = policy_any\n[ policy_any ]\ncommonName = supplied\n",
+        work.display(),
+        ca_cert_path.display(),
+        ca_key_path.display()
+    );
+    std::fs::write(work.join("ca.cnf"), config).unwrap();
+    let config_arg = work.join("ca.cnf").to_string_lossy().into_owned();
+    let out_arg = work.join("crl.pem").to_string_lossy().into_owned();
+    run_pki_openssl(
+        &[
+            "ca",
+            "-gencrl",
+            "-config",
+            &config_arg,
+            "-out",
+            &out_arg,
+            "-batch",
+        ],
+        work,
+    );
+    std::fs::read(work.join("crl.pem")).unwrap()
+}
+
+fn make_pki_ocsp(
+    work: &Path,
+    ca_cert_path: &Path,
+    ca_key_path: &Path,
+    leaf_cert_path: &Path,
+    leaf: &X509,
+    revoked: bool,
+) -> Vec<u8> {
+    let _ = std::fs::remove_dir_all(work);
+    std::fs::create_dir_all(work).unwrap();
+    let serial = pki_serial_hex(leaf);
+    let now = now_epoch();
+    let expiry = pki_utc_stamp(now + 365 * 86400);
+    let line = if revoked {
+        format!(
+            "R\t{expiry}\t{}\t{serial}\tunknown\t/CN=leaf\n",
+            pki_utc_stamp(now - 60)
+        )
+    } else {
+        format!("V\t{expiry}\t\t{serial}\tunknown\t/CN=leaf\n")
+    };
+    std::fs::write(work.join("index.txt"), line).unwrap();
+    let ca_cert = ca_cert_path.to_string_lossy().into_owned();
+    let ca_key = ca_key_path.to_string_lossy().into_owned();
+    let leaf_path = leaf_cert_path.to_string_lossy().into_owned();
+    run_pki_openssl(
+        &[
+            "ocsp",
+            "-issuer",
+            &ca_cert,
+            "-cert",
+            &leaf_path,
+            "-reqout",
+            "req.der",
+            "-no_nonce",
+        ],
+        work,
+    );
+    run_pki_openssl(
+        &[
+            "ocsp",
+            "-index",
+            "index.txt",
+            "-rsigner",
+            &ca_cert,
+            "-rkey",
+            &ca_key,
+            "-CA",
+            &ca_cert,
+            "-reqin",
+            "req.der",
+            "-respout",
+            "resp.der",
+            "-ndays",
+            "1",
+        ],
+        work,
+    );
+    std::fs::read(work.join("resp.der")).unwrap()
+}
+
+#[test]
+fn pki_enrollment_retries_flaky_servers_and_fails_closed_on_revocation() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clear_pki_env();
+    let dir = temp_dir("retry_revocation");
+    let (ca_key, ca_cert) = make_ca(true);
+    let ca_path = dir.0.join("ca.pem");
+    let ca_key_path = dir.0.join("ca.key");
+    std::fs::write(&ca_path, ca_cert.to_pem().unwrap()).unwrap();
+    std::fs::write(&ca_key_path, ca_key.private_key_to_pem_pkcs8().unwrap()).unwrap();
+    std::fs::set_permissions(&ca_key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let ca_key_pem = ca_key.private_key_to_pem_pkcs8().unwrap();
+    let ca_cert_pem = ca_cert.to_pem().unwrap();
+    let cert_path = dir.0.join("host.crt");
+    let key_path = dir.0.join("host.key");
+    std::env::set_var("QAXON_PKI_CA_FILE", &ca_path);
+    std::env::set_var("QAXON_PKI_CERT_FILE", &cert_path);
+    std::env::set_var("QAXON_PKI_KEY_FILE", &key_path);
+    std::env::set_var("QAXON_PKI_PROTOCOL", "csr");
+    std::env::set_var("QAXON_PKI_ALLOW_INSECURE_HTTP", "1");
+    std::env::set_var("QAXON_PKI_SUBJECT_CN", "qaxon");
+    std::env::set_var("QAXON_PKI_SAN_DNS", "qaxon");
+    std::env::set_var("QAXON_PKI_SAN_IPS", "127.0.0.1");
+    std::env::set_var("QAXON_PKI_MAX_RETRIES", "2");
+    std::env::set_var("QAXON_PKI_RETRY_BACKOFF_MS", "5");
+
+    // 1) Two transient 503 responses followed by success.
+    let attempts = Arc::new(AtomicU32::new(0));
+    let attempts_thread = attempts.clone();
+    let flaky_ca_key_pem = ca_key_pem.clone();
+    let flaky_ca_cert_pem = ca_cert_pem.clone();
+    let flaky = MockServer::start(move |request, _base| {
+        let attempt = attempts_thread.fetch_add(1, Ordering::SeqCst) + 1;
+        if request.method != "POST" {
+            return HttpResponse::new(404, "Not Found");
+        }
+        if attempt <= 2 {
+            return HttpResponse::new(503, "Service Unavailable");
+        }
+        let csr = X509Req::from_pem(&request.body).unwrap();
+        let ca_cert = X509::from_pem(&flaky_ca_cert_pem).unwrap();
+        let ca_key = PKey::private_key_from_pem(&flaky_ca_key_pem).unwrap();
+        let leaf = issue_leaf(&ca_key, &ca_cert, &csr, &["qaxon"], &["127.0.0.1"], 30);
+        HttpResponse::new(200, "OK")
+            .header("Content-Type", "application/x-pem-file")
+            .body(leaf.to_pem().unwrap())
+    });
+    std::env::set_var("QAXON_PKI_ENROLL_URL", format!("{}/enroll", flaky.base));
+    assert!(qaxon_core::pki::maybe_enroll_or_renew_from_env().unwrap());
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    assert!(cert_path.is_file() && key_path.is_file());
+    std::fs::remove_file(&cert_path).unwrap();
+    std::fs::remove_file(&key_path).unwrap();
+
+    // 2) Persistent failure exhausts bounded retries and installs nothing.
+    let failing_attempts = Arc::new(AtomicU32::new(0));
+    let failing_attempts_thread = failing_attempts.clone();
+    let failing = MockServer::start(move |_request, _base| {
+        failing_attempts_thread.fetch_add(1, Ordering::SeqCst);
+        HttpResponse::new(503, "Service Unavailable")
+    });
+    std::env::set_var("QAXON_PKI_ENROLL_URL", format!("{}/enroll", failing.base));
+    std::env::set_var("QAXON_PKI_MAX_RETRIES", "1");
+    let error = qaxon_core::pki::maybe_enroll_or_renew_from_env().unwrap_err();
+    assert!(
+        error.contains("HTTP 503"),
+        "unexpected retry error: {error}"
+    );
+    assert_eq!(failing_attempts.load(Ordering::SeqCst), 2);
+    assert!(!cert_path.exists() && !key_path.exists());
+    drop(failing);
+
+    // 3) Online CRL/OCSP revocation checks reject a revoked issued cert and
+    // accept a clean one from the same responders.
+    let routes: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+    let routes_thread = routes.clone();
+    let revoked = Arc::new(AtomicBool::new(true));
+    let revoked_thread = revoked.clone();
+    let ocsp_mode = Arc::new(AtomicBool::new(false));
+    let ocsp_mode_thread = ocsp_mode.clone();
+    let work = dir.0.clone();
+    let ca_path_thread = ca_path.clone();
+    let ca_key_path_thread = ca_key_path.clone();
+    let ca_key_pem_thread = ca_key_pem.clone();
+    let ca_cert_pem_thread = ca_cert_pem.clone();
+    let responder = MockServer::start(move |request, base| {
+        let path = request.target.split('?').next().unwrap_or("");
+        if request.method == "POST" && path == "/enroll" {
+            let csr = X509Req::from_pem(&request.body).unwrap();
+            let ca_cert = X509::from_pem(&ca_cert_pem_thread).unwrap();
+            let ca_key = PKey::private_key_from_pem(&ca_key_pem_thread).unwrap();
+            let use_ocsp = ocsp_mode_thread.load(Ordering::SeqCst);
+            let crl_url = format!("{base}/crl");
+            let ocsp_url = format!("{base}/ocsp");
+            let leaf = make_pki_leaf_with_urls(
+                &ca_key,
+                &ca_cert,
+                &csr,
+                (!use_ocsp).then_some(crl_url.as_str()),
+                use_ocsp.then_some(ocsp_url.as_str()),
+            );
+            let leaf_path = work.join("issued_leaf.pem");
+            std::fs::write(&leaf_path, leaf.to_pem().unwrap()).unwrap();
+            let is_revoked = revoked_thread.load(Ordering::SeqCst);
+            if use_ocsp {
+                let response = make_pki_ocsp(
+                    &work.join("ocsp_work"),
+                    &ca_path_thread,
+                    &ca_key_path_thread,
+                    &leaf_path,
+                    &leaf,
+                    is_revoked,
+                );
+                routes_thread
+                    .lock()
+                    .unwrap()
+                    .insert("/ocsp".into(), response);
+            } else {
+                let response = make_pki_crl(
+                    &work.join("crl_work"),
+                    &ca_path_thread,
+                    &ca_key_path_thread,
+                    &leaf,
+                    is_revoked,
+                );
+                routes_thread
+                    .lock()
+                    .unwrap()
+                    .insert("/crl".into(), response);
+            }
+            return HttpResponse::new(200, "OK")
+                .header("Content-Type", "application/x-pem-file")
+                .body(leaf.to_pem().unwrap());
+        }
+        let body = routes_thread.lock().unwrap().get(path).cloned();
+        match body {
+            Some(body) => HttpResponse::new(200, "OK").body(body),
+            None => HttpResponse::new(404, "Not Found"),
+        }
+    });
+    std::env::set_var("QAXON_PKI_ENROLL_URL", format!("{}/enroll", responder.base));
+    std::env::set_var("QAXON_PKI_MAX_RETRIES", "0");
+    std::env::set_var("QAXON_PKI_ONLINE_REVOCATION", "1");
+    std::env::set_var("QAXON_TLS_REVOCATION_ALLOW_PRIVATE", "1");
+    for (use_ocsp, is_revoked) in [(false, true), (false, false), (true, true), (true, false)] {
+        ocsp_mode.store(use_ocsp, Ordering::SeqCst);
+        revoked.store(is_revoked, Ordering::SeqCst);
+        let _ = std::fs::remove_file(&cert_path);
+        let _ = std::fs::remove_file(&key_path);
+        let result = qaxon_core::pki::maybe_enroll_or_renew_from_env();
+        if is_revoked {
+            let error = result.expect_err("revoked certificate must be rejected");
+            assert!(
+                error.to_ascii_lowercase().contains("revok"),
+                "unexpected revocation error (ocsp={use_ocsp}): {error}"
+            );
+            assert!(!cert_path.exists() && !key_path.exists());
+        } else {
+            assert!(
+                result.unwrap(),
+                "clean certificate must enroll (ocsp={use_ocsp})"
+            );
+            assert!(cert_path.is_file() && key_path.is_file());
+            std::fs::remove_file(&cert_path).unwrap();
+            std::fs::remove_file(&key_path).unwrap();
+        }
+    }
+    drop(responder);
+    drop(flaky);
+    let _ = std::fs::remove_dir_all(&dir.0);
     clear_pki_env();
 }

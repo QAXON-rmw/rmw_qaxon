@@ -140,6 +140,10 @@ fn per_topic_crypto_policies_protect_rings_selectively() {
             },
         };
         assert!(LocalPubSub::open_existing_with_policy(&name, false, other).is_err());
+        assert!(
+            LocalPubSub::open_existing_auto_policy(&name, false).is_ok(),
+            "a broker-like opener without topic env must derive the ring policy"
+        );
         drop(writer);
         drop(pubsub);
         remove_ring_storage(&name);

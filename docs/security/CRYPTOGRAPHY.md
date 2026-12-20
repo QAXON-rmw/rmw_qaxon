@@ -631,7 +631,9 @@ Connection setup rejects:
   and distinct key domains, and governance requirements are checked for both.
   Ring recreation after key/policy rotation requires destroying local endpoints
   and calling `recreate_topic_ring_storage`/`recreate_service_ring_storage`
-  before recreating them; mismatched live rings fail closed. Dynamic
+  before recreating them; mismatched live rings fail closed. The broker attaches
+  to a per-topic ring by probing the segment's authenticated mode/key policy
+  (its process environment need not carry the publisher's pattern). Dynamic
   partition/data-tag QoS (`QAXON_DDS_DYNAMIC_PARTITIONS=1`) is stored per
   session/endpoint (`Session::set_dds_*_qos`, per-endpoint publisher/
   subscription setters and C ABI getters/setters), keeps the topic hash stable,
@@ -700,12 +702,14 @@ Connection setup rejects:
   verification, and keystore loading), ML-DSA-44/65/87 X.509/TLS/CMS/QUIC
   handshakes, discovery HELLO authentication, encrypted keys, chain hardening,
   revoked-config startup rejection, Go 1.27 interoperability vectors, and
-  keystore p7s, ACME/EST/SCEP enrollment, per-topic crypto/per-sample
+  keystore p7s, ACME/EST/SCEP enrollment, flaky-server retry/backoff and
+  online CRL/OCSP revocation rejection, per-topic crypto/per-sample
   tags/per-endpoint dynamic partitions with signed keystore policies, C API
   DDS getters/setters, daemon match re-sync, service request/reply crypto
   domains and ring recreation after key rotation, remote audit
-  durability/hardening, QKD persistent replay/peer keys, and
-  process/UID-isolation startup rejection. Optional
+  durability/hardening, QKD persistent replay/peer keys, process hard-failure
+  checks, daemonization/restart hardening, and live daemon/broker same-UID
+  peer rejection. Optional
   env-gated TPM2/PKCS#11 tests exercise `load_tpm2_tls_signer` against
   `swtpm` (`QAXON_TEST_SWTPM_BIN`) and native signing/attestation against
   `SoftHSM` (`QAXON_TEST_SOFTHSM2_MODULE`/`QAXON_TEST_SOFTHSM2_UTIL`).

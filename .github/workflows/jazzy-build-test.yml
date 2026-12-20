@@ -91,7 +91,18 @@ jobs:
           source install/setup.bash
           QAXON_TWO_HOST_FUNCTIONAL=1 ./.github/scripts/functional_test.sh
 
-      - name: Two-host mTLS/CRL/OCSP/HELLO security validation
+      - name: Rust PKI/CT/PQ/DDS/hardening security suites
+        shell: bash
+        run: |
+          source $HOME/.cargo/env
+          cargo test --release --locked --manifest-path qaxon_core/Cargo.toml \
+            --target-dir build/rmw_qaxon/cargo \
+            --test security_pki --test security_pq_x509 \
+            --test security_ct --test security_ct_paths \
+            --test security_dds --test security_audit \
+            --test security_hardening
+
+      - name: Two-host mTLS/CRL/OCSP/HELLO + extension security validation
         shell: bash
         run: |
           source /opt/ros/${ROS_DISTRO}/setup.bash

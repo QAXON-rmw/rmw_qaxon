@@ -3189,6 +3189,40 @@ impl LocalPubSub {
         Self::open_existing_with_policy(name, keep_all, TopicCryptoPolicy::legacy())
     }
 
+    /// Open an existing ring while deriving its protection policy from the
+    /// segment itself. Used by the broker bridge, whose process environment
+    /// may not carry `QAXON_DDS_TOPIC_CRYPTO` for a topic created by another
+    /// process. Fails closed when no policy authenticates the ring.
+    pub fn open_existing_auto_policy(name: &str, keep_all: bool) -> io::Result<Self> {
+        let candidates = [
+            TopicCryptoPolicy::legacy(),
+            TopicCryptoPolicy {
+                mode: TopicCryptoMode::SignHmacSha256,
+            },
+            TopicCryptoPolicy {
+                mode: TopicCryptoMode::EncryptAes256Gcm,
+            },
+            TopicCryptoPolicy {
+                mode: TopicCryptoMode::EncryptChaCha20Poly1305,
+            },
+        ];
+        let mut last_error = None;
+        for policy in candidates {
+            match Self::open_existing_with_policy(name, keep_all, policy) {
+                Ok(pubsub) => return Ok(pubsub),
+                Err(error) if error.kind() == ErrorKind::NotFound => return Err(error),
+                Err(error) if error.kind() == ErrorKind::StorageFull => return Err(error),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            Error::new(
+                ErrorKind::PermissionDenied,
+                "existing ring protection policy could not be determined",
+            )
+        }))
+    }
+
     pub fn open_existing_with_policy(
         name: &str,
         keep_all: bool,

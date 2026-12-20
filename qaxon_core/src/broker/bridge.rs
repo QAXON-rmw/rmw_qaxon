@@ -616,7 +616,10 @@ impl RingBridge {
             // endpoint's ring (for example a service ring whose slot size is
             // smaller than the broker's derived size) and split the endpoints.
             // A not-yet-created ring is retried on the next reconcile.
-            let pubsub = match crate::local::LocalPubSub::open_existing(&name, interest.keep_all) {
+            let pubsub = match crate::local::LocalPubSub::open_existing_auto_policy(
+                &name,
+                interest.keep_all,
+            ) {
                 Ok(pubsub) => Arc::new(pubsub),
                 Err(error) => {
                     tracing::debug!("broker ring not attached yet for {name}: {error}");

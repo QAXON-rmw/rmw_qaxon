@@ -47,7 +47,14 @@ jobs:
             --test remote_integration \
             --test qkd_quic_psk \
             --test security_env \
-            --test security_tls
+            --test security_tls \
+            --test security_pki \
+            --test security_pq_x509 \
+            --test security_ct \
+            --test security_ct_paths \
+            --test security_dds \
+            --test security_audit \
+            --test security_hardening
 
       # The test binary skips only bidirectional QUIC service-call cases under
       # GitHub Actions. One-way send/receive and large-message QUIC coverage

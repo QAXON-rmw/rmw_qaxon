@@ -2,8 +2,10 @@
 //! controls, daemonization, and restart behavior.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+
+use qaxon_core::daemon::discovery_shm::{futex_wake, read_proc_starttime, ShmDiscovery, SlotState};
 
 fn base_command(binary: &str) -> Command {
     let mut command = Command::new(binary);
@@ -321,4 +323,157 @@ fn hardening_survives_daemonization_and_restart() {
         "restarted daemon did not stop after SIGTERM"
     );
     guard.child_pid = None;
+}
+
+struct ChildGuard(Option<Child>);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[test]
+fn daemon_rejects_same_uid_pending_local_node_registration() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let ptrace_scope = std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
+        .ok()
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    if ptrace_scope < 1 {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!(
+        "qaxon_hardening_uid_peer_{}_{}",
+        std::process::id(),
+        free_port()
+    ));
+    std::fs::create_dir_all(&root).expect("create temp root");
+    let pid_file = root.join("daemon.pid");
+    let audit_log = root.join("audit.log");
+    let shm_name = format!("/qaxon_hardening_uid_peer_{}", std::process::id());
+    let _ = ShmDiscovery::destroy(&shm_name);
+    let child = base_command(env!("CARGO_BIN_EXE_qaxon_daemon"))
+        .args([
+            "--foreground",
+            "--port",
+            &free_port().to_string(),
+            "--pid-file",
+            &pid_file.to_string_lossy(),
+        ])
+        .env("QAXON_DAEMON_SHM", &shm_name)
+        .env("QAXON_OCSP_RESPONDER_DISABLE", "1")
+        .env("QAXON_HARDEN_PROCESS", "1")
+        .env("QAXON_DROP_CAPABILITIES", "1")
+        .env("QAXON_SECCOMP", "1")
+        .env("QAXON_REQUIRE_UID_ISOLATION", "1")
+        .env("QAXON_AUDIT_LOG", &audit_log)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn daemon");
+    let mut guard = ChildGuard(Some(child));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let shm = loop {
+        if let Ok(shm) = ShmDiscovery::open(&shm_name) {
+            if shm.header().daemon_pid != 0 {
+                break shm;
+            }
+        }
+        if let Some(status) = guard
+            .0
+            .as_mut()
+            .and_then(|child| child.try_wait().ok())
+            .flatten()
+        {
+            panic!("daemon exited before SHM ready: {status}");
+        }
+        assert!(Instant::now() < deadline, "daemon SHM was not created");
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let slot = shm.claim_free_slot().expect("free node slot");
+    {
+        let table = shm.node_table_mut();
+        let entry = &mut table[slot];
+        entry.node_id = 0x9001;
+        entry.domain_id = 7;
+        entry.pid = std::process::id();
+        entry.proc_starttime = read_proc_starttime(std::process::id()).unwrap_or(0);
+        entry.state.store(
+            SlotState::Pending as u8,
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+    shm.header()
+        .generation
+        .fetch_add(1, std::sync::atomic::Ordering::Release);
+    futex_wake(&shm.header().generation);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let state = shm.node_table()[slot]
+            .state
+            .load(std::sync::atomic::Ordering::Acquire);
+        let audit = std::fs::read_to_string(&audit_log).unwrap_or_default();
+        if audit.contains("same_uid_peer") && state != SlotState::Pending as u8 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon did not reject same-UID pending registration (state={state}, audit={audit})"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let audit = std::fs::read_to_string(&audit_log).unwrap_or_default();
+    assert!(
+        audit.contains("same_uid_peer"),
+        "same-UID rejection must be audited: {audit}"
+    );
+    if let Some(mut child) = guard.0.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let _ = ShmDiscovery::destroy(&shm_name);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn broker_rejects_same_uid_daemon_peer() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let ptrace_scope = std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
+        .ok()
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    if ptrace_scope < 1 {
+        return;
+    }
+    let shm_name = format!("/qaxon_hardening_broker_peer_{}", std::process::id());
+    let _ = ShmDiscovery::destroy(&shm_name);
+    let mut shm = ShmDiscovery::create(&shm_name, 8, 8).expect("create discovery shm");
+    shm.header_mut().daemon_pid = std::process::id();
+    shm.header_mut().daemon_proc_starttime = read_proc_starttime(std::process::id()).unwrap_or(0);
+    let output = base_command(env!("CARGO_BIN_EXE_qaxon_broker"))
+        .env("QAXON_DAEMON_SHM", &shm_name)
+        .env("QAXON_BROKER_DAEMON_ID", "1")
+        .env("QAXON_BROKER_PORT", free_port().to_string())
+        .env("QAXON_BROKER_BULK_PORT", free_port().to_string())
+        .env("QAXON_BROKER_QUIC_BULK", "0")
+        .env("QAXON_HARDEN_PROCESS", "1")
+        .env("QAXON_DROP_CAPABILITIES", "1")
+        .env("QAXON_SECCOMP", "1")
+        .env("QAXON_REQUIRE_UID_ISOLATION", "1")
+        .output()
+        .expect("spawn broker");
+    let _ = ShmDiscovery::destroy(&shm_name);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("same-UID") || stderr.contains("shares UID"),
+        "broker did not reject same-UID daemon: {stderr}"
+    );
 }
