@@ -930,6 +930,31 @@ pub fn generate_ml_dsa_leaf(
     not_before: i64,
     not_after: i64,
 ) -> Result<Vec<u8>, String> {
+    generate_ml_dsa_leaf_for_public_key(
+        ca_signer,
+        ca_cert_der,
+        leaf_signer.public_key(),
+        common_name,
+        san_dns,
+        san_ips,
+        not_before,
+        not_after,
+    )
+}
+
+/// Build an ML-DSA-65 leaf certificate for an externally supplied raw ML-DSA
+/// public key (for example, the public key parsed from a PKCS#10 CSR).
+#[allow(clippy::too_many_arguments)]
+pub fn generate_ml_dsa_leaf_for_public_key(
+    ca_signer: &PqSigner,
+    ca_cert_der: &[u8],
+    subject_public_key: &[u8],
+    common_name: &str,
+    san_dns: &[&str],
+    san_ips: &[&str],
+    not_before: i64,
+    not_after: i64,
+) -> Result<Vec<u8>, String> {
     let ca = parse_certificate(ca_cert_der)?;
     if !ca.is_ca {
         return Err("issuer certificate is not a CA".into());
@@ -973,7 +998,7 @@ pub fn generate_ml_dsa_leaf(
     }
     let cert = build_certificate(
         ca_signer,
-        leaf_signer.public_key(),
+        subject_public_key,
         &ca.subject_raw,
         &subject,
         not_before,
