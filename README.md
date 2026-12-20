@@ -242,12 +242,13 @@ CA, enforces publish/subscribe/service permissions at endpoint creation, filters
 graph queries, prevents unauthorized broker relaying, and requires both the
 creator and every attaching endpoint to be permitted for a local SHM ring.
 Named DDS partitions (`QAXON_DDS_PARTITION`), static data tags
-(`QAXON_DDS_DATA_TAGS`), and governance protection kinds are enforced. TLS and
+(`QAXON_DDS_DATA_TAGS`) propagated per endpoint through SHM/`QXSYNC03` graph
+sync, and governance protection kinds are enforced. TLS and
 keystore files hot-reload on inotify events, long-lived connections are
 periodically reauthenticated, CRLs include delta CRLs, OCSP can be stapled,
 fetched online, hosted by QAXON, or pushed with authenticated revocation
 updates, and optional external HSM/TPM signers (`QAXON_TLS_KEY_PROVIDER`),
-private-PKI enrollment/renewal (`QAXON_PKI_ENROLL_URL`), composite ML-DSA-65
+private-PKI enrollment/renewal (`QAXON_PKI_ENROLL_URL`, CSR POST or EST, SAN/EKU/CRL validation and keystore auto-enrollment), native PKCS#11 signing (`QAXON_PKCS11_MODULE`) alongside the external signer bridge, composite ML-DSA-65
 control signatures, and remote audit anchoring are available. See the
 [cryptography notes](docs/security/CRYPTOGRAPHY.md) for the exact claims and
 residual limits.
@@ -259,7 +260,8 @@ key from the KME and uses it as the external PSK for the QUIC TLS 1.3 session,
 combined with an ephemeral hybrid X25519+ML-KEM-768 key share (`psk_dhe_ke`)
 for forward secrecy. Pre-session key-announcement/ACK/error control datagrams
 are authenticated by default (TLS signature or shared `QAXON_QKD_CONTROL_KEY_FILE`
-HMAC). Choose one application-key strategy:
+HMAC plus `QAXON_QKD_CONTROL_ALLOWED_SENDERS`). Choose one application-key
+strategy:
 
 ```bash
 export QAXON_SECURITY_MODE=qkd
@@ -332,13 +334,13 @@ variables are:
 | `QAXON_TLS_REQUIRE_OCSP`          | unset                          | `1` requires a valid stapled OCSP response (TLS handshakes and signed discovery HELLOs).                                                                                             |
 | `QAXON_TLS_ONLINE_REVOCATION`     | unset                          | `1` enables single-flight, cached, SSRF-filtered CRL-distribution-point/AIA OCSP fetching with fail-closed behavior.                                                                 |
 | `QAXON_TLS_REAUTH_INTERVAL_SECS`  | `300`                          | Periodic forced TLS reauthentication interval (`0` disables).                                                                                                                         |
-| `QAXON_TLS_KEY_PROVIDER`          | `file`                         | `file` or external/HSM/TPM/PKCS#11 provider delegating signing to `QAXON_EXTERNAL_SIGNER_CMD`.                                                                                        |
+| `QAXON_TLS_KEY_PROVIDER`          | `file`                         | `file`, native PKCS#11 (`hsm`/`pkcs11` + `QAXON_PKCS11_MODULE`), or external/command bridge via `QAXON_EXTERNAL_SIGNER_CMD` (EC/RSA-PSS/Ed25519).                                  |
 | `QAXON_TLS_KEY_PASSPHRASE_FILE`   | —                              | Passphrase file for encrypted PKCS#8 private keys (preferred over inline passphrase).                                                                                                 |
-| `QAXON_PKI_ENROLL_URL`            | —                              | Optional private-PKI certificate enrollment/renewal endpoint with chain/CN/key verification and atomic install.                                                                       |
+| `QAXON_PKI_ENROLL_URL`            | —                              | Optional private-PKI certificate enrollment/renewal endpoint (CSR POST or EST) with chain/CN/SAN/EKU/CRL validation, transactional install, and keystore auto-enrollment.               |
 | `QAXON_PQ_SIGNING_KEY_FILE` / `QAXON_PQ_TRUST_FILE` | —            | Optional ML-DSA-65 composite signatures for HELLOs/revocation pushes; `QAXON_PQ_REQUIRE=1` requires them.                                                                              |
 | `QAXON_DDS_PARTITION` / `QAXON_DDS_DATA_TAGS` | `""` / —            | Named DDS partition list and static data tags enforced by SROS2 permissions and mixed into topic hashes.                                                                              |
 | `QAXON_OCSP_RESPONDER_LISTEN`     | —                              | Optional hosted OCSP responder address in daemon/broker; see configuration reference for CA/index variables.                                                                          |
-| `QAXON_AUDIT_LOG` / `QAXON_AUDIT_REMOTE_URL` | —                     | Hash/HMAC-chained local audit log and asynchronous remote audit anchoring.                                                                                                            |
+| `QAXON_AUDIT_LOG` / `QAXON_AUDIT_REMOTE_URL` | —                     | Hash/HMAC-chained local audit log and retrying/queueing remote audit anchoring with bounded durable spool (`QAXON_AUDIT_REMOTE_SPOOL_FILE`).                                           |
 | `QAXON_TLS_HELLO_LEGACY_COMPAT`   | unset                          | `1` emits legacy kind-1 signed HELLOs for mixed-version fleets without OCSP trailers.                                                                                                 |
 
 See the [complete configuration reference](docs/reference/CONFIGURATION.md) for

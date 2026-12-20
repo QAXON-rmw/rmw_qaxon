@@ -6,8 +6,9 @@ use quinn::SendStream;
 
 use crate::daemon::discovery_shm::{
     futex_wake, node_published_topics, node_subscribed_topics, MatchEntry, NodeTableEntry,
-    ShmDiscovery, TopicEntry, MAX_ENCLAVE_LEN, MAX_MATCHES, MAX_NODE_NAME_LEN, MAX_NODE_NS_LEN,
-    MAX_QUIC_ADDRS, MAX_TOPICS_PER_NODE, MAX_TOPIC_NAME_LEN, MAX_TOPIC_TYPE_LEN,
+    ShmDiscovery, TopicEntry, MAX_DDS_DATA_TAGS, MAX_DDS_PARTITIONS, MAX_ENCLAVE_LEN, MAX_MATCHES,
+    MAX_NODE_NAME_LEN, MAX_NODE_NS_LEN, MAX_QUIC_ADDRS, MAX_TOPICS_PER_NODE, MAX_TOPIC_NAME_LEN,
+    MAX_TOPIC_TYPE_LEN,
 };
 
 pub const PEER_HEARTBEAT_MS: u64 = 10000;
@@ -24,7 +25,7 @@ const SYNC_PAYLOAD_CAP: usize = 1048576;
 // the decoder layout below; understating them lets a peer claim a huge record
 // count and force a large `Vec::with_capacity` from a tiny payload.
 const MIN_NODE_RECORD_BYTES: usize = 30;
-const MIN_TOPIC_RECORD_BYTES: usize = 56;
+const MIN_TOPIC_RECORD_BYTES: usize = 60;
 const MAX_SYNC_RECORDS: usize = SYNC_PAYLOAD_CAP / MIN_NODE_RECORD_BYTES;
 
 // Sync message types
@@ -36,7 +37,7 @@ const MSG_PONG: u8 = 0x05;
 /// Versioned graph-sync frame. Carries the sender daemon id and a monotonic
 /// sequence number so a record cannot be replayed or attributed to another
 /// connection identity.
-pub const SYNC_FRAME_MAGIC: &[u8; 8] = b"QXSYNC02";
+pub const SYNC_FRAME_MAGIC: &[u8; 8] = b"QXSYNC03";
 const SYNC_FRAME_REQUEST: u8 = 1;
 const SYNC_FRAME_RESPONSE: u8 = 2;
 const SYNC_FRAME_HEADER_LEN: usize = 8 + 1 + 4 + 8 + 8;
@@ -61,6 +62,10 @@ pub struct PeerTopicInfo {
     pub node_name: String,
     pub node_namespace: String,
     pub gid: [u8; 16],
+    /// Per-endpoint DDS named partitions.
+    pub partitions: Vec<String>,
+    /// Per-endpoint static DDS data tags (name, value).
+    pub data_tags: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -151,6 +156,12 @@ fn topic_entry_to_peer_info(
             topic_node_namespace.to_string()
         },
         gid: t.gid,
+        partitions: t.dds_partition_list(),
+        data_tags: {
+            let mut tags: Vec<(String, String)> = t.dds_tag_map().into_iter().collect();
+            tags.sort_by(|left, right| left.0.cmp(&right.0));
+            tags
+        },
     }
 }
 
@@ -373,6 +384,28 @@ fn encode_topic(buf: &mut Vec<u8>, topic: &PeerTopicInfo) {
     buf.extend(&(ns.len() as u16).to_le_bytes());
     buf.extend(ns);
     buf.extend(topic.gid);
+    let partitions = &topic.partitions;
+    let partition_count = partitions.len().min(MAX_DDS_PARTITIONS) as u16;
+    buf.extend(partition_count.to_le_bytes());
+    for partition in partitions.iter().take(partition_count as usize) {
+        let bytes = partition.as_bytes();
+        let len = bytes.len().min(u16::MAX as usize);
+        buf.extend(&(len as u16).to_le_bytes());
+        buf.extend(&bytes[..len]);
+    }
+    let data_tags = &topic.data_tags;
+    let tag_count = data_tags.len().min(MAX_DDS_DATA_TAGS) as u16;
+    buf.extend(tag_count.to_le_bytes());
+    for (name, value) in data_tags.iter().take(tag_count as usize) {
+        let name_bytes = name.as_bytes();
+        let value_bytes = value.as_bytes();
+        let name_len = name_bytes.len().min(u16::MAX as usize);
+        let value_len = value_bytes.len().min(u16::MAX as usize);
+        buf.extend(&(name_len as u16).to_le_bytes());
+        buf.extend(&name_bytes[..name_len]);
+        buf.extend(&(value_len as u16).to_le_bytes());
+        buf.extend(&value_bytes[..value_len]);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -555,6 +588,35 @@ pub fn decode_sync_response(buf: &[u8]) -> Result<(u32, Vec<PeerNodeInfo>), &'st
         let mut gid = [0u8; 16];
         gid.copy_from_slice(&buf[*off..*off + 16]);
         *off += 16;
+        if *off + 2 > buf.len() {
+            return Err("truncated topic partition count");
+        }
+        let partition_count = u16::from_le_bytes([buf[*off], buf[*off + 1]]) as usize;
+        *off += 2;
+        if partition_count > MAX_DDS_PARTITIONS {
+            return Err("topic partition count exceeds limit");
+        }
+        let mut partitions = Vec::with_capacity(partition_count);
+        for _ in 0..partition_count {
+            partitions.push(read_string(buf, off)?);
+        }
+        if *off + 2 > buf.len() {
+            return Err("truncated topic data-tag count");
+        }
+        let tag_count = u16::from_le_bytes([buf[*off], buf[*off + 1]]) as usize;
+        *off += 2;
+        if tag_count > MAX_DDS_DATA_TAGS {
+            return Err("topic data-tag count exceeds limit");
+        }
+        let mut data_tags = Vec::with_capacity(tag_count);
+        for _ in 0..tag_count {
+            let tag_name = read_string(buf, off)?;
+            let tag_value = read_string(buf, off)?;
+            if tag_name.is_empty() || tag_value.is_empty() {
+                return Err("empty topic data-tag entry");
+            }
+            data_tags.push((tag_name, tag_value));
+        }
         Ok(PeerTopicInfo {
             hash,
             type_hash,
@@ -574,6 +636,8 @@ pub fn decode_sync_response(buf: &[u8]) -> Result<(u32, Vec<PeerNodeInfo>), &'st
             node_name,
             node_namespace,
             gid,
+            partitions,
+            data_tags,
         })
     }
 
@@ -700,6 +764,15 @@ fn topic_info_to_entry(topic: &PeerTopicInfo) -> TopicEntry {
     copy_str::<MAX_NODE_NAME_LEN>(&mut entry.node_name, &topic.node_name);
     copy_str::<MAX_NODE_NS_LEN>(&mut entry.node_namespace, &topic.node_namespace);
     entry.gid = topic.gid;
+    if let Err(error) = entry.set_dds_partitions(&topic.partitions) {
+        let _ = error;
+        entry.clear_dds_metadata();
+    } else if !topic.data_tags.is_empty() {
+        let tags: HashMap<String, String> = topic.data_tags.iter().cloned().collect();
+        if entry.set_dds_data_tags(&tags).is_err() {
+            entry.clear_dds_metadata();
+        }
+    }
     entry
 }
 
@@ -1220,6 +1293,8 @@ mod tests {
                 node_name: "camera_node".into(),
                 node_namespace: "/sensors".into(),
                 gid: [0u8; 16],
+                partitions: vec!["robot_1".into(), "camera".into()],
+                data_tags: vec![("zone".into(), "alpha".into())],
             }],
             subscribed_topics: vec![PeerTopicInfo {
                 hash: 0x43,
@@ -1240,6 +1315,8 @@ mod tests {
                 node_name: "consumer_node".into(),
                 node_namespace: "/tools".into(),
                 gid: [0u8; 16],
+                partitions: Vec::new(),
+                data_tags: Vec::new(),
             }],
             quic_port: 12345,
             quic_addrs: vec![[127, 0, 0, 1], [192, 168, 1, 1]],
@@ -1265,6 +1342,23 @@ mod tests {
         assert_eq!(decoded[0].published_topics[0].qos_liveliness, 1);
         assert_eq!(decoded[0].published_topics[0].qos_liveliness_lease_sec, 7);
         assert_eq!(decoded[0].published_topics[0].qos_liveliness_lease_nsec, 75);
+        assert_eq!(
+            decoded[0].published_topics[0].partitions,
+            vec!["robot_1".to_string(), "camera".to_string()]
+        );
+        assert_eq!(
+            decoded[0].published_topics[0].data_tags,
+            vec![("zone".to_string(), "alpha".to_string())]
+        );
+        let converted = topic_info_to_entry(&decoded[0].published_topics[0]);
+        assert_eq!(
+            converted.dds_partition_list(),
+            vec!["camera".to_string(), "robot_1".to_string()]
+        );
+        assert_eq!(
+            converted.dds_tag_map().get("zone").map(String::as_str),
+            Some("alpha")
+        );
         assert_eq!(decoded[0].subscribed_topics[0].name, "topic_b");
         assert_eq!(decoded[0].subscribed_topics[0].node_name, "consumer_node");
         assert_eq!(decoded[0].subscribed_topics[0].node_namespace, "/tools");
@@ -1384,6 +1478,8 @@ mod tests {
                 node_name: "remote_node".into(),
                 node_namespace: "/".into(),
                 gid: [0u8; 16],
+                partitions: Vec::new(),
+                data_tags: Vec::new(),
             }],
             subscribed_topics: Vec::new(),
             quic_port: 17400,
@@ -1449,6 +1545,8 @@ mod tests {
             node_name: "robcraft".into(),
             node_namespace: "/".into(),
             gid: [0u8; 16],
+            partitions: Vec::new(),
+            data_tags: Vec::new(),
         };
         let pub_total = MAX_TOPICS_PER_NODE + 5;
         let sub_total = MAX_TOPICS_PER_NODE + 3;

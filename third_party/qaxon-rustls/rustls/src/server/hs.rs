@@ -461,10 +461,11 @@ impl ExpectClientHello {
             .iter()
             .any(|skxg| skxg.usable_for_version(ProtocolVersion::TLSv1_3));
         let external_psk = if version == ProtocolVersion::TLSv1_3
+            && has_groups
             && client_hello
                 .preshared_key_modes
                 .as_ref()
-                .is_some_and(|modes| if has_groups { modes.psk_dhe } else { modes.psk })
+                .is_some_and(|modes| modes.psk_dhe)
         {
             self.config
                 .external_psk_resolver
@@ -506,29 +507,24 @@ impl ExpectClientHello {
                         PeerIncompatible::NoCipherSuitesInCommon,
                     )
                 })?;
-            let selected = if has_groups {
-                let offered = client_hello.named_groups.as_deref().unwrap_or_default();
-                Some(
-                    self.config
-                        .provider
-                        .kx_groups
-                        .iter()
-                        .copied()
-                        .find(|group| {
-                            group.usable_for_version(ProtocolVersion::TLSv1_3)
-                                && offered.contains(&group.name())
-                        })
-                        .ok_or_else(|| {
-                            cx.common.send_fatal_alert(
-                                AlertDescription::HandshakeFailure,
-                                PeerIncompatible::NoKxGroupsInCommon,
-                            )
-                        })?,
-                )
-            } else {
-                None
-            };
-            (suite, selected)
+            let offered = client_hello.named_groups.as_deref().unwrap_or_default();
+            let selected = self
+                .config
+                .provider
+                .kx_groups
+                .iter()
+                .copied()
+                .find(|group| {
+                    group.usable_for_version(ProtocolVersion::TLSv1_3)
+                        && offered.contains(&group.name())
+                })
+                .ok_or_else(|| {
+                    cx.common.send_fatal_alert(
+                        AlertDescription::HandshakeFailure,
+                        PeerIncompatible::NoKxGroupsInCommon,
+                    )
+                })?;
+            (suite, Some(selected))
         } else {
             let (suite, group) = self
                 .choose_suite_and_kx_group(

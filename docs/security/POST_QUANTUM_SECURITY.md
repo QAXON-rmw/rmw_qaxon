@@ -33,8 +33,11 @@ AES-256-GCM with a per-user or per-enclave key. See
 - Optional ML-DSA-65 composite signatures (FIPS 204 via AWS-LC) protect
   discovery HELLOs and revocation pushes in addition to classical certificate
   signatures; ML-DSA public keys are pinned per daemon id in
-  `QAXON_PQ_TRUST_FILE`, and `QAXON_PQ_REQUIRE=1` rejects classical-only control
-  messages.
+  `QAXON_PQ_TRUST_FILE`, multiple pins support overlap key rollover, and
+  `QAXON_PQ_REQUIRE=1` rejects classical-only control messages. Optional
+  ML-DSA sidecar assertions (`permissions.pqsig`/`governance.pqsig`, pinned per
+  permissions CA fingerprint in `QAXON_PQ_CA_TRUST_FILE`) add PQ authentication
+  over SROS2 CMS-signed artifacts; `QAXON_PQ_REQUIRE_KEYSTORE=1` requires them.
 - With a standard SROS2 keystore, governance and permissions XML signatures are
   cryptographically verified against the keystore permissions CA and enforced
   at endpoint creation, graph queries, broker relay planning, service routing,
@@ -43,11 +46,13 @@ AES-256-GCM with a per-user or per-enclave key. See
   (`QAXON_DDS_PARTITION`), static `<data_tags>` (`QAXON_DDS_DATA_TAGS`), and
   governance protection kinds are enforced; unavailable requested protection
   fails closed.
-- Private keys can be backed by an external HSM/TPM/PKCS#11 bridge
-  (`QAXON_TLS_KEY_PROVIDER` + `QAXON_EXTERNAL_SIGNER_CMD`) with startup
-  certificate-key self-tests; private-PKI enrollment/renewal is supported via
-  `QAXON_PKI_ENROLL_URL`; OCSP responder hosting is available through
-  `QAXON_OCSP_RESPONDER_LISTEN`.
+- Private keys can be backed by native PKCS#11 (`QAXON_TLS_KEY_PROVIDER=pkcs11`
+  + `QAXON_PKCS11_MODULE`, checked PIN/session lifecycle) or an external
+  HSM/TPM bridge (`QAXON_EXTERNAL_SIGNER_CMD`) with startup certificate-key
+  self-tests (EC, RSA-PSS, Ed25519); private-PKI enrollment/renewal is supported
+  via `QAXON_PKI_ENROLL_URL` with direct CSR POST or RFC 7030 EST, SAN/EKU/CRL
+  validation and keystore enclave auto-enrollment; OCSP responder hosting is
+  available through `QAXON_OCSP_RESPONDER_LISTEN`.
 - Audit events are hash/HMAC-chained in `QAXON_AUDIT_LOG` and can be anchored
   asynchronously to a remote endpoint with `QAXON_AUDIT_REMOTE_URL`.
 - Local SHM payload slots, creator enclave/direction metadata, and per-slot
@@ -82,11 +87,11 @@ AES-256-GCM with a per-user or per-enclave key. See
   simulator tests).
 - **TLS certificate signatures remain classical.** Hybrid X25519+ML-KEM-768 and
   optional composite ML-DSA-65 signatures cover key establishment and QAXON
-  control-plane authentication (HELLOs, revocation pushes). X.509 certificate
-  chains, TLS CertificateVerify, and SROS2 CMS signatures are still classical on
-  the current OpenSSL/rustls/webpki stack. A fully post-quantum X.509 identity
-  chain requires ML-DSA-capable CA tooling and stable certificate-signature
-  support.
+  control-plane authentication (HELLOs, revocation pushes). SROS2 CMS
+  signatures can be augmented with pinned ML-DSA sidecar assertions, but X.509
+  certificate chains and TLS CertificateVerify remain classical on the current
+  OpenSSL/rustls/webpki stack. A fully post-quantum X.509 identity chain requires
+  ML-DSA-capable CA tooling and stable certificate-signature support.
 - **Revocation and rotation bounds.** Configured/delta CRLs, stapled/online
   OCSP, hosted OCSP responder, signed push revocation, event-driven TLS/keystore
   reload, and periodic forced reauthentication are implemented. Pinned-only mode
@@ -94,11 +99,14 @@ AES-256-GCM with a per-user or per-enclave key. See
   configured. Online revocation URLs are SSRF-filtered by default and require an
   explicit opt-in for private/loopback responders. Hosted OCSP depends on the
   system `openssl` CLI and an operator-maintained CA index.
-- **HSM/TPM hardware and CA services are external.** QAXON provides the external
-  signer protocol, startup self-test, fail-closed configuration, PKI
-  enrollment/renewal client, and provisioning tool, but does not bundle PKCS#11/
-  TPM drivers, a production CA, or certificate-transparency checking. Keystore
-  SHM keys still come from local files.
+- **HSM/TPM hardware and CA services are external.** QAXON includes a native
+  PKCS#11 signing provider and the external signer protocol, startup self-test,
+  fail-closed configuration, PKI enrollment/renewal client (CSR POST and EST),
+  and provisioning tool, but does not bundle TPM device drivers (use a TPM
+  bridge command), a production CA/KME, ACME/SCEP clients, or
+  certificate-transparency checking. Keystore SHM keys still come from local
+  files. Physical hardware and production CA termination remain deployment
+  components.
 - **Same-UID SHM isolation is not a cryptographic enclave boundary.** Keystore
   key files are readable by processes running as the same Unix user, and those
   processes can map rings or override the enclave selector. Metadata encryption
@@ -121,13 +129,16 @@ AES-256-GCM with a per-user or per-enclave key. See
   threat boundary.
 - **DDS coverage has environment limits.** Standard topics, services, action
   topics, named partitions, static data tags, and governance protection kinds
-  are enforced. ROS 2 does not expose per-sample DDS data tags or dynamic
-  partition QoS, so QAXON data tags are static endpoint configuration and
-  partition changes require restart.
+  are enforced with per-endpoint partition/tag metadata propagated through SHM
+  and `QXSYNC03` graph sync. ROS 2 does not expose per-sample DDS data tags or
+  dynamic partition QoS, so QAXON data tags are static endpoint configuration
+  and partition changes require restart.
 - **Remote audit anchoring has bounded delivery.** Local audit files are
   hash/HMAC-chained and remotely anchored events carry the same chain; remote
-  delivery is asynchronous, bearer-token/HMAC authenticated, bounded, and fails
-  open for ROS traffic while logging local failures.
+  delivery is asynchronous, bearer-token/HMAC authenticated, bounded, retried
+  with exponential backoff, acknowledged by HTTP 2xx, and optionally spooled
+  durably to a bounded `0600` file. It fails open for ROS traffic while logging
+  local failures.
 
 ## Recommended scientific wording
 

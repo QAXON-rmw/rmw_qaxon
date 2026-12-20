@@ -928,6 +928,10 @@ pub struct TopicEndpointInfo {
     pub qos: QosProfile,
     /// Transport kind string.
     pub transport_kind: String,
+    /// Per-endpoint DDS named partitions.
+    pub partitions: Vec<String>,
+    /// Per-endpoint static DDS data tags (name, value), sorted by name.
+    pub data_tags: Vec<(String, String)>,
 }
 
 /// Communication session managing pub/sub, services, and remote transport.

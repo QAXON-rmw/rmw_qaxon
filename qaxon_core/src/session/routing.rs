@@ -642,7 +642,7 @@ impl Session {
             ll_sec,
             ll_nsec,
         ) = Self::qos_to_entry_fields(qos);
-        crate::daemon::discovery_shm::TopicEntry {
+        let mut entry = crate::daemon::discovery_shm::TopicEntry {
             hash: topic_hash,
             type_hash: 0,
             qos_reliability: rel,
@@ -661,7 +661,17 @@ impl Session {
             node_name: node_name_buf,
             node_namespace: node_ns_buf,
             gid,
+            ..Default::default()
+        };
+        if let Err(error) = entry.set_dds_partitions(&crate::security_config::dds_partitions()) {
+            eprintln!("[rmw_qaxon] endpoint DDS partition metadata omitted (fail closed): {error}");
+            entry.clear_dds_metadata();
         }
+        if let Err(error) = entry.set_dds_data_tags(&crate::security_config::dds_data_tags()) {
+            eprintln!("[rmw_qaxon] endpoint DDS data-tag metadata omitted (fail closed): {error}");
+            entry.clear_dds_metadata();
+        }
+        entry
     }
 
     /// Claim a spare node-table slot and initialize it as an overflow slot for

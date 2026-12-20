@@ -114,6 +114,20 @@ fn endpoint_info_to_rpc(info: &crate::session::TopicEndpointInfo) -> RpcValue {
         RpcValue::String(format!("{:?}", qos.history)),
     );
     entry.insert("qos".into(), RpcValue::Struct(qos_map));
+    entry.insert(
+        "dds_partitions".into(),
+        RpcValue::Array(
+            info.partitions
+                .iter()
+                .map(|partition| RpcValue::String(partition.clone()))
+                .collect(),
+        ),
+    );
+    let mut tags = BTreeMap::new();
+    for (name, value) in &info.data_tags {
+        tags.insert(name.clone(), RpcValue::String(value.clone()));
+    }
+    entry.insert("dds_data_tags".into(), RpcValue::Struct(tags));
     RpcValue::Struct(entry)
 }
 

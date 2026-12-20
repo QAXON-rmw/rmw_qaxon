@@ -118,6 +118,152 @@ impl OcspResponderConfig {
                 ));
             }
         }
+        self.validate_key_material()
+    }
+
+    fn validate_key_material(&self) -> Result<(), String> {
+        use openssl::asn1::Asn1Time;
+        use openssl::pkey::{PKey, Private};
+        use openssl::stack::Stack;
+        use openssl::x509::store::X509StoreBuilder;
+        use openssl::x509::{X509StoreContext, X509};
+
+        let key_bytes = crate::security_config::read_private_key_bytes(
+            &self.responder_key,
+            "OCSP responder key",
+        )?;
+        let key = PKey::<Private>::private_key_from_pem(&key_bytes).map_err(|error| {
+            format!(
+                "parse OCSP responder key {}: {error}",
+                self.responder_key.display()
+            )
+        })?;
+        let ca_pem = std::fs::read(&self.ca_cert).map_err(|error| {
+            format!(
+                "read OCSP CA certificate {}: {error}",
+                self.ca_cert.display()
+            )
+        })?;
+        let ca_certs = X509::stack_from_pem(&ca_pem).map_err(|error| {
+            format!(
+                "parse OCSP CA certificate {}: {error}",
+                self.ca_cert.display()
+            )
+        })?;
+        if ca_certs.is_empty() {
+            return Err(format!(
+                "OCSP CA certificate {} contains no certificates",
+                self.ca_cert.display()
+            ));
+        }
+        let responder_pem = std::fs::read(&self.responder_cert).map_err(|error| {
+            format!(
+                "read OCSP responder certificate {}: {error}",
+                self.responder_cert.display()
+            )
+        })?;
+        let responder_certs = X509::stack_from_pem(&responder_pem).map_err(|error| {
+            format!(
+                "parse OCSP responder certificate {}: {error}",
+                self.responder_cert.display()
+            )
+        })?;
+        let responder = responder_certs.first().ok_or_else(|| {
+            format!(
+                "OCSP responder certificate {} contains no certificate",
+                self.responder_cert.display()
+            )
+        })?;
+        let now = Asn1Time::days_from_now(0)
+            .map_err(|error| format!("read current time for OCSP responder: {error}"))?;
+        if responder
+            .not_before()
+            .compare(&now)
+            .map_err(|error| format!("compare OCSP responder notBefore: {error}"))?
+            == std::cmp::Ordering::Greater
+        {
+            return Err("OCSP responder certificate is not yet valid".into());
+        }
+        if responder
+            .not_after()
+            .compare(&now)
+            .map_err(|error| format!("compare OCSP responder notAfter: {error}"))?
+            == std::cmp::Ordering::Less
+        {
+            return Err("OCSP responder certificate has expired".into());
+        }
+        let public = responder
+            .public_key()
+            .map_err(|error| format!("read OCSP responder certificate key: {error}"))?;
+        if !key.public_eq(&public) {
+            return Err(format!(
+                "OCSP responder key {} does not match certificate {}",
+                self.responder_key.display(),
+                self.responder_cert.display()
+            ));
+        }
+        let responder_der = responder
+            .to_der()
+            .map_err(|error| format!("encode OCSP responder certificate: {error}"))?;
+        let is_ca_identity = ca_certs
+            .iter()
+            .any(|ca| ca.to_der().map(|der| der == responder_der).unwrap_or(false));
+        if !is_ca_identity {
+            let mut store_builder = X509StoreBuilder::new()
+                .map_err(|error| format!("create OCSP responder trust store: {error}"))?;
+            for ca in &ca_certs {
+                store_builder
+                    .add_cert(ca.clone())
+                    .map_err(|error| format!("add OCSP CA certificate: {error}"))?;
+            }
+            let store = store_builder.build();
+            let mut chain =
+                Stack::new().map_err(|error| format!("create OCSP chain stack: {error}"))?;
+            for extra in responder_certs.iter().skip(1) {
+                chain
+                    .push(extra.clone())
+                    .map_err(|error| format!("push OCSP responder chain cert: {error}"))?;
+            }
+            if let Some(chain_path) = &self.chain_cert {
+                let pem = std::fs::read(chain_path).map_err(|error| {
+                    format!(
+                        "read OCSP responder chain certificate {}: {error}",
+                        chain_path.display()
+                    )
+                })?;
+                let certs = X509::stack_from_pem(&pem).map_err(|error| {
+                    format!(
+                        "parse OCSP responder chain certificate {}: {error}",
+                        chain_path.display()
+                    )
+                })?;
+                for cert in certs {
+                    chain
+                        .push(cert)
+                        .map_err(|error| format!("push OCSP responder chain cert: {error}"))?;
+                }
+            }
+            let mut ctx = X509StoreContext::new()
+                .map_err(|error| format!("create OCSP responder verify context: {error}"))?;
+            let verified = ctx
+                .init(&store, responder, &chain, |ctx| ctx.verify_cert())
+                .map_err(|error| format!("verify OCSP responder certificate: {error}"))?;
+            if !verified {
+                return Err(
+                    "OCSP responder certificate chain does not verify against the configured CA"
+                        .into(),
+                );
+            }
+            let eku_ok = responder.extended_key_usage().is_some_and(|usage| {
+                usage.contains(openssl::x509::X509ExtendedKeyUsage::OCSP_SIGN)
+            });
+            if !eku_ok {
+                return Err(
+                    "delegated OCSP responder certificate must carry the id-kp-OCSPSigning EKU"
+                        .into(),
+                );
+            }
+        }
         Ok(())
     }
 }
@@ -451,8 +597,38 @@ impl<'a> Drop for ActiveGuard<'a> {
 /// Validate and spawn the responder when `QAXON_OCSP_RESPONDER_LISTEN` is set.
 /// Returns `Ok(None)` when hosting is not configured.
 pub fn spawn_from_env() -> Result<Option<(SocketAddr, std::thread::JoinHandle<()>)>, String> {
+    // A daemon that hosts the responder sets this in its spawned broker's
+    // environment so the child does not race the parent for the same bind
+    // address. Standalone broker deployments still host it themselves.
+    if std::env::var("QAXON_OCSP_RESPONDER_DISABLE")
+        .ok()
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+    {
+        return Ok(None);
+    }
     let Some(config) = OcspResponderConfig::from_env()? else {
         return Ok(None);
     };
     spawn_ocsp_responder(config).map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spawn_from_env_is_disabled_for_daemon_spawned_broker() {
+        std::env::remove_var("QAXON_OCSP_RESPONDER_LISTEN");
+        std::env::set_var("QAXON_OCSP_RESPONDER_DISABLE", "1");
+        assert!(spawn_from_env().unwrap().is_none());
+        std::env::remove_var("QAXON_OCSP_RESPONDER_DISABLE");
+        // With no listen address configured it is still a no-op.
+        assert!(spawn_from_env().unwrap().is_none());
+    }
 }

@@ -53,9 +53,17 @@ export QAXON_QKD_KEY_MODE=messages10
 
 The bundled beta profile is a simulator fixture, not production identity.
 Pre-session key-announcement/ACK/error UDP control datagrams require
-authentication: configure the same shared `QAXON_QKD_CONTROL_KEY_FILE` (mode
-`0600`, at least 16 bytes) on both daemons, or TLS credentials so QAXON signs
-control datagrams with its certificate (and optional ML-DSA composite key).
+authentication: configure TLS credentials so QAXON signs control datagrams with
+its certificate (and optional ML-DSA composite key), or configure the same
+shared `QAXON_QKD_CONTROL_KEY_FILE` (mode `0600`, at least 16 bytes) **and**
+`QAXON_QKD_CONTROL_ALLOWED_SENDERS` listing the peer daemon IDs on both
+daemons. Control envelopes are version 2 and carry a timestamp plus 16-byte
+random nonce; receivers enforce a freshness window (`QAXON_QKD_CONTROL_MAX_SKEW_SECS`,
+default 300 seconds) and reject replayed nonces. SAE certificates must chain to
+the configured QKD CA and carry `id-kp-clientAuth` EKU; production profile
+provisioning enforces strict `0600` key permissions. TLS 1.3 external PSKs
+require `psk_dhe_ke` with the hybrid X25519+ML-KEM-768 group; there is no
+legacy `psk_ke` fallback.
 For the bundled simulator demo only, `QAXON_QKD_ALLOW_UNAUTHENTICATED_CONTROL=1`
 is an explicit opt-out; `QAXON_QKD_REQUIRE_PRODUCTION=1` rejects the bundled
 profile entirely.
@@ -154,12 +162,14 @@ network is not flat.
    `session`, this application-envelope step is omitted.
 
 The public UDP control exchange is bootstrap metadata, not a secret transport.
-By default its datagrams carry an authenticated envelope (TLS certificate
-signature, optional composite ML-DSA-65 trailer, or HMAC-SHA256 using
-`QAXON_QKD_CONTROL_KEY_FILE`); unsigned/tampered control datagrams are rejected
-and audited. Spoofing cannot produce a valid TLS binder even with the simulator
-opt-out, although it can cause denial of service. KME HTTPS uses mutual TLS and
-remains a separate trust boundary.
+By default its datagrams carry an authenticated, timestamped, nonce-protected
+v2 envelope (TLS certificate signature, optional composite ML-DSA-65 trailer,
+or HMAC-SHA256 using `QAXON_QKD_CONTROL_KEY_FILE` plus the
+`QAXON_QKD_CONTROL_ALLOWED_SENDERS` pin); unsigned, stale, replayed, tampered,
+or sender-spoofed control datagrams are rejected and audited. Spoofing cannot
+produce a valid TLS binder even with the simulator opt-out, although it can
+cause denial of service. KME HTTPS uses mutual TLS, SAE certificate chain/EKU
+validation, and remains a separate trust boundary.
 
 ## Failure behavior
 

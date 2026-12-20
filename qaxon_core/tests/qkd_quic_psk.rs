@@ -250,9 +250,9 @@ fn qkd_external_psk_establishes_quic_without_a_key_share() {
 /// The responder stores an announced session under the *initiator's* daemon id
 /// (`QkdDaemonManager::accept_inbound`), while the initiator's PSK identity
 /// names the daemon it dialled. Server-side PSK resolution must therefore match
-/// the key by id: requiring the identity's daemon id to match the
-/// initiator-keyed entry rejects every real handshake and, because QKD mode
-/// offers no key exchange group, aborts with `NoKxGroupsInCommon`.
+/// the key by id instead of requiring the identity's daemon id to match the
+/// initiator-keyed entry; QKD mode still requires a hybrid `psk_dhe_ke` key
+/// share and never falls back to `psk_ke`.
 #[test]
 fn qkd_external_psk_resolves_with_initiator_keyed_server_store() {
     install_quic_crypto();

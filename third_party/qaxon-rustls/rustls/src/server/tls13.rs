@@ -347,11 +347,7 @@ mod client_hello {
                 .as_ref()
                 .is_some_and(|offer| {
                     if external_psk_selected {
-                        if self.config.provider.kx_groups.is_empty() {
-                            offer.psk
-                        } else {
-                            offer.psk_dhe
-                        }
+                        offer.psk_dhe && !self.config.provider.kx_groups.is_empty()
                     } else {
                         offer.psk_dhe
                     }
@@ -538,6 +534,12 @@ mod client_hello {
         resuming_psk: Option<&[u8]>,
         config: &ServerConfig,
     ) -> Result<KeyScheduleHandshake, Error> {
+        if chosen_psk_idx.is_some() && share_and_kxgroup.is_none() {
+            return Err(cx.common.send_fatal_alert(
+                AlertDescription::MissingExtension,
+                PeerMisbehaved::MissingKeyShare,
+            ));
+        }
         let (server_key_share, shared_secret) = match share_and_kxgroup {
             Some((share, kxgroup)) => {
                 debug_assert_eq!(kxgroup.name(), share.group);

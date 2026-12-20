@@ -13,7 +13,7 @@ use openssl::ocsp::{
     OcspCertId, OcspCertStatus, OcspFlag, OcspRequest, OcspResponse, OcspResponseStatus,
 };
 use openssl::pkcs7::{Pkcs7, Pkcs7Flags};
-use openssl::pkey::{PKey, Private};
+use openssl::pkey::{PKey, Private, Public};
 use openssl::sign::{Signer, Verifier};
 use openssl::stack::Stack;
 use openssl::x509::store::X509StoreBuilder;
@@ -315,62 +315,142 @@ fn run_external_signer(
     Ok(output.stdout)
 }
 
+fn scheme_for_pkey<T: openssl::pkey::HasPublic>(
+    key: &openssl::pkey::PKeyRef<T>,
+) -> Result<SignatureScheme, String> {
+    use openssl::pkey::Id;
+    match key.id() {
+        Id::EC => {
+            let ec = key
+                .ec_key()
+                .map_err(|error| format!("read EC public key: {error}"))?;
+            let curve = ec
+                .group()
+                .curve_name()
+                .ok_or_else(|| "EC key has no named curve".to_string())?;
+            match curve {
+                openssl::nid::Nid::X9_62_PRIME256V1 => Ok(SignatureScheme::ECDSA_NISTP256_SHA256),
+                openssl::nid::Nid::SECP384R1 => Ok(SignatureScheme::ECDSA_NISTP384_SHA384),
+                openssl::nid::Nid::SECP521R1 => Ok(SignatureScheme::ECDSA_NISTP521_SHA512),
+                other => Err(format!(
+                    "unsupported EC curve for control signature: {other:?}"
+                )),
+            }
+        }
+        Id::RSA => Ok(SignatureScheme::RSA_PSS_SHA256),
+        Id::ED25519 => Ok(SignatureScheme::ED25519),
+        other => Err(format!(
+            "unsupported public key type for control signature: {other:?}"
+        )),
+    }
+}
+
+fn digest_and_rsa_pss(scheme: SignatureScheme) -> Result<(MessageDigest, bool), String> {
+    match scheme {
+        SignatureScheme::ECDSA_NISTP256_SHA256 => Ok((MessageDigest::sha256(), false)),
+        SignatureScheme::ECDSA_NISTP384_SHA384 => Ok((MessageDigest::sha384(), false)),
+        SignatureScheme::ECDSA_NISTP521_SHA512 => Ok((MessageDigest::sha512(), false)),
+        SignatureScheme::RSA_PSS_SHA256 => Ok((MessageDigest::sha256(), true)),
+        SignatureScheme::RSA_PSS_SHA384 => Ok((MessageDigest::sha384(), true)),
+        SignatureScheme::RSA_PSS_SHA512 => Ok((MessageDigest::sha512(), true)),
+        other => Err(format!("unsupported control signature scheme: {other:?}")),
+    }
+}
+
+fn verify_control_signature_with_scheme(
+    public: &PKey<Public>,
+    scheme: SignatureScheme,
+    message: &[u8],
+    signature: &[u8],
+) -> Result<(), String> {
+    use openssl::rsa::Padding;
+    if scheme == SignatureScheme::ED25519 {
+        let mut verifier = Verifier::new_without_digest(public)
+            .map_err(|error| format!("create Ed25519 verifier: {error}"))?;
+        let ok = verifier
+            .verify_oneshot(signature, message)
+            .map_err(|error| format!("verify Ed25519 signature: {error}"))?;
+        return if ok {
+            Ok(())
+        } else {
+            Err("Ed25519 signature does not verify".into())
+        };
+    }
+    let (digest, is_pss) = digest_and_rsa_pss(scheme)?;
+    let mut verifier = Verifier::new(digest, public)
+        .map_err(|error| format!("create control-signature verifier: {error}"))?;
+    if is_pss {
+        verifier
+            .set_rsa_padding(Padding::PKCS1_PSS)
+            .map_err(|error| format!("set RSA-PSS padding: {error}"))?;
+        verifier
+            .set_rsa_pss_saltlen(openssl::sign::RsaPssSaltlen::DIGEST_LENGTH)
+            .map_err(|error| format!("set RSA-PSS salt length: {error}"))?;
+    }
+    verifier
+        .update(message)
+        .map_err(|error| format!("update control-signature verifier: {error}"))?;
+    let ok = verifier
+        .verify(signature)
+        .map_err(|error| format!("verify control signature: {error}"))?;
+    if ok {
+        Ok(())
+    } else {
+        Err("control signature does not verify".into())
+    }
+}
+
+fn verify_control_signature(
+    public: &PKey<Public>,
+    message: &[u8],
+    signature: &[u8],
+) -> Result<(), String> {
+    let scheme = scheme_for_pkey(public)?;
+    verify_control_signature_with_scheme(public, scheme, message, signature)
+}
+
+pub(crate) fn scheme_for_control_key(public: &PKey<Public>) -> Result<SignatureScheme, String> {
+    scheme_for_pkey(public)
+}
+
+pub(crate) fn verify_control_signature_for_key(
+    public: &PKey<Public>,
+    message: &[u8],
+    signature: &[u8],
+) -> Result<(), String> {
+    verify_control_signature(public, message, signature)
+}
+
 fn verify_external_self_test(
     cert: &X509,
     scheme: rustls::SignatureScheme,
     message: &[u8],
     signature: &[u8],
 ) -> Result<(), String> {
-    use openssl::rsa::Padding;
     let public = cert
         .public_key()
         .map_err(|error| format!("read external signer certificate key: {error}"))?;
-    let mut verifier = match scheme {
-        rustls::SignatureScheme::ECDSA_NISTP256_SHA256
-        | rustls::SignatureScheme::RSA_PSS_SHA256 => {
-            Verifier::new(MessageDigest::sha256(), &public)
-                .map_err(|error| format!("create external signer verifier: {error}"))?
-        }
-        rustls::SignatureScheme::ECDSA_NISTP384_SHA384
-        | rustls::SignatureScheme::RSA_PSS_SHA384 => {
-            Verifier::new(MessageDigest::sha384(), &public)
-                .map_err(|error| format!("create external signer verifier: {error}"))?
-        }
-        rustls::SignatureScheme::ECDSA_NISTP521_SHA512
-        | rustls::SignatureScheme::RSA_PSS_SHA512 => {
-            Verifier::new(MessageDigest::sha512(), &public)
-                .map_err(|error| format!("create external signer verifier: {error}"))?
-        }
-        rustls::SignatureScheme::ED25519 => Verifier::new_without_digest(&public)
-            .map_err(|error| format!("create Ed25519 external signer verifier: {error}"))?,
-        _ => return Err("unsupported external signer signature scheme".into()),
-    };
-    if matches!(
-        scheme,
-        rustls::SignatureScheme::RSA_PSS_SHA256
-            | rustls::SignatureScheme::RSA_PSS_SHA384
-            | rustls::SignatureScheme::RSA_PSS_SHA512
-    ) {
-        verifier
-            .set_rsa_padding(Padding::PKCS1_PSS)
-            .map_err(|error| format!("set external signer RSA-PSS padding: {error}"))?;
-        verifier
-            .set_rsa_pss_saltlen(openssl::sign::RsaPssSaltlen::DIGEST_LENGTH)
-            .map_err(|error| format!("set external signer RSA-PSS salt length: {error}"))?;
+    let expected = scheme_for_pkey(&public)?;
+    if expected != scheme {
+        return Err(format!(
+            "external signer scheme {scheme:?} does not match certificate key scheme {expected:?}"
+        ));
     }
-    if !matches!(scheme, rustls::SignatureScheme::ED25519) {
-        verifier
-            .update(message)
-            .map_err(|error| format!("update external signer verifier: {error}"))?;
+    verify_control_signature_with_scheme(&public, scheme, message, signature)
+        .map_err(|error| format!("external signer self-test failed: {error}"))
+}
+
+fn load_provider_signer(
+    provider: &str,
+    leaf_der: &[u8],
+    certificate_path: &str,
+) -> Result<(Arc<dyn rustls::sign::SigningKey>, rustls::SignatureScheme), String> {
+    let native_pkcs11 =
+        matches!(provider, "pkcs11" | "hsm") && env_nonempty("QAXON_PKCS11_MODULE").is_some();
+    if native_pkcs11 {
+        return crate::hsm::load_pkcs11_signer(leaf_der, certificate_path);
     }
-    let ok = verifier
-        .verify(signature)
-        .map_err(|error| format!("verify external signer self-test: {error}"))?;
-    if ok {
-        Ok(())
-    } else {
-        Err("external signer self-test signature does not match the certificate key".into())
-    }
+    load_external_signer(leaf_der, certificate_path)
 }
 
 fn load_external_signer(
@@ -479,8 +559,71 @@ pub struct TlsCredentials {
     pub pinned_only: bool,
 }
 
+impl Clone for TlsCredentials {
+    fn clone(&self) -> Self {
+        Self {
+            roots: self.roots.clone(),
+            root_certs_der: self.root_certs_der.clone(),
+            cert_chain: self.cert_chain.clone(),
+            key: self.key.as_ref().map(|key| key.clone_key()),
+            signing_key: self.signing_key.clone(),
+            external_signer: self.external_signer.clone(),
+            external_scheme: self.external_scheme,
+            server_name: self.server_name.clone(),
+            pins: self.pins.clone(),
+            crls: self.crls.clone(),
+            ocsp_response: self.ocsp_response.clone(),
+            require_ocsp: self.require_ocsp,
+            online_revocation: self.online_revocation,
+            revocation_allow_private: self.revocation_allow_private,
+            allow_cn_fallback: self.allow_cn_fallback,
+            pinned_only: self.pinned_only,
+        }
+    }
+}
+
+type TlsCredentialsCache =
+    HashMap<(Option<String>, Option<[u8; 32]>), Result<Option<TlsCredentials>, String>>;
+
+fn tls_credentials_cache() -> &'static Mutex<TlsCredentialsCache> {
+    static CACHE: std::sync::OnceLock<Mutex<TlsCredentialsCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Clear the process-local parsed TLS credential cache (test/rotation helper).
+pub fn clear_tls_credentials_cache() {
+    tls_credentials_cache().lock().unwrap().clear();
+}
+
 impl TlsCredentials {
+    /// Load (or return a cached copy of) the process TLS credentials.
+    ///
+    /// The cache key includes the enclave hint and a content fingerprint of
+    /// every configured TLS source file and environment variable, so runtime
+    /// file/environment changes still reload immediately. Caching avoids
+    /// re-parsing private keys and re-running the external signer self-test on
+    /// every discovery HELLO, handshake, or maintenance-loop tick.
     pub fn from_env(enclave_hint: Option<&str>) -> Result<Option<Self>, String> {
+        let fingerprint = tls_source_fingerprint(enclave_hint)?;
+        let key = (enclave_hint.map(str::to_string), fingerprint);
+        {
+            let cache = tls_credentials_cache().lock().unwrap();
+            if let Some(cached) = cache.get(&key) {
+                return cached.clone();
+            }
+        }
+        let result = Self::from_env_uncached(enclave_hint);
+        {
+            let mut cache = tls_credentials_cache().lock().unwrap();
+            if cache.len() > 64 {
+                cache.clear();
+            }
+            cache.insert(key, result.clone());
+        }
+        result
+    }
+
+    fn from_env_uncached(enclave_hint: Option<&str>) -> Result<Option<Self>, String> {
         let ca_file = env_nonempty("QAXON_TLS_CA_FILE");
         let cert_file = env_nonempty("QAXON_TLS_CERT_FILE");
         let key_file = env_nonempty("QAXON_TLS_KEY_FILE");
@@ -545,7 +688,8 @@ impl TlsCredentials {
                     format!("certificate file {cert_path} contains no certificates")
                 })?;
                 ensure_certificate_current(leaf.as_ref())?;
-                let (signer, scheme) = load_external_signer(leaf.as_ref(), &cert_path)?;
+                let (signer, scheme) =
+                    load_provider_signer(&key_provider, leaf.as_ref(), &cert_path)?;
                 (None, None, Some(signer), Some(scheme))
             } else {
                 let key_path = key_file.ok_or_else(|| {
@@ -626,8 +770,11 @@ impl TlsCredentials {
                 ));
             }
             let (key, signing_key, external_signer, external_scheme) = if external_provider {
-                let (signer, scheme) =
-                    load_external_signer(leaf.as_ref(), &cert_path.to_string_lossy())?;
+                let (signer, scheme) = load_provider_signer(
+                    &key_provider,
+                    leaf.as_ref(),
+                    &cert_path.to_string_lossy(),
+                )?;
                 (None, None, Some(signer), Some(scheme))
             } else {
                 let signing_key_value = load_enclave_signing_key(&key_path)?;
@@ -680,7 +827,8 @@ impl TlsCredentials {
                     format!("certificate file {cert_path} contains no certificates")
                 })?;
                 ensure_certificate_current(leaf.as_ref())?;
-                let (signer, scheme) = load_external_signer(leaf.as_ref(), &cert_path)?;
+                let (signer, scheme) =
+                    load_provider_signer(&key_provider, leaf.as_ref(), &cert_path)?;
                 (None, None, Some(signer), Some(scheme))
             } else {
                 let key_path = key_file.ok_or_else(|| {
@@ -835,14 +983,32 @@ impl TlsCredentials {
             .signing_key
             .as_ref()
             .ok_or_else(|| "TLS HELLO signing key is unavailable".to_string())?;
-        let mut signer = Signer::new(MessageDigest::sha256(), key)
-            .map_err(|error| format!("create HELLO signer: {error}"))?;
+        let scheme = scheme_for_pkey(key)
+            .map_err(|error| format!("select control signing scheme: {error}"))?;
+        if scheme == SignatureScheme::ED25519 {
+            let mut signer = Signer::new_without_digest(key)
+                .map_err(|error| format!("create Ed25519 control signer: {error}"))?;
+            return signer
+                .sign_oneshot_to_vec(message)
+                .map_err(|error| format!("sign control message: {error}"));
+        }
+        let (digest, is_pss) = digest_and_rsa_pss(scheme)?;
+        let mut signer =
+            Signer::new(digest, key).map_err(|error| format!("create control signer: {error}"))?;
+        if is_pss {
+            signer
+                .set_rsa_padding(openssl::rsa::Padding::PKCS1_PSS)
+                .map_err(|error| format!("set RSA-PSS padding: {error}"))?;
+            signer
+                .set_rsa_pss_saltlen(openssl::sign::RsaPssSaltlen::DIGEST_LENGTH)
+                .map_err(|error| format!("set RSA-PSS salt length: {error}"))?;
+        }
         signer
             .update(message)
-            .map_err(|error| format!("sign HELLO: {error}"))?;
+            .map_err(|error| format!("sign control message: {error}"))?;
         signer
             .sign_to_vec()
-            .map_err(|error| format!("sign HELLO: {error}"))
+            .map_err(|error| format!("sign control message: {error}"))
     }
 
     /// Return a rustls server certificate resolver for external/HSM keys.
@@ -893,7 +1059,7 @@ fn env_flag(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn env_nonempty(name: &str) -> Option<String> {
+pub(crate) fn env_nonempty(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
         .map(|value| value.trim().to_string())
@@ -919,7 +1085,11 @@ fn strict_key_permissions_for(label: &str) -> bool {
             "private key"
                 | "key passphrase file"
                 | "audit remote token file"
+                | "audit HMAC key file"
+                | "revocation push key file"
+                | "OCSP responder key"
                 | "QKD control key file"
+                | "PKCS#11 PIN file"
         ),
     }
 }
@@ -1582,6 +1752,9 @@ fn validate_ocsp_response(
 
 const MAX_REVOCATION_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_REVOCATION_URL_LEN: usize = 2048;
+const MAX_REVOCATION_URLS_PER_CERT: usize = 8;
+const MAX_REVOCATION_URLS_PER_CHAIN: usize = 16;
+const MAX_REVOCATION_FETCH_WORKERS: usize = 8;
 
 #[derive(Clone)]
 struct CachedRevocationFetch {
@@ -1590,16 +1763,31 @@ struct CachedRevocationFetch {
     result: Result<Vec<u8>, String>,
 }
 
+struct RevocationFetchInFlight {
+    completed: Mutex<Option<Result<Vec<u8>, String>>>,
+    ready: std::sync::Condvar,
+}
+
 fn revocation_fetch_cache() -> &'static Mutex<HashMap<String, CachedRevocationFetch>> {
     static CACHE: std::sync::OnceLock<Mutex<HashMap<String, CachedRevocationFetch>>> =
         std::sync::OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn revocation_fetch_locks() -> &'static Mutex<HashMap<String, Arc<Mutex<()>>>> {
-    static LOCKS: std::sync::OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> =
+fn revocation_fetch_inflight() -> &'static Mutex<HashMap<String, Arc<RevocationFetchInFlight>>> {
+    static INFLIGHT: std::sync::OnceLock<Mutex<HashMap<String, Arc<RevocationFetchInFlight>>>> =
         std::sync::OnceLock::new();
-    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+    INFLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn revocation_fetch_active_workers() -> &'static AtomicU64 {
+    static ACTIVE: AtomicU64 = AtomicU64::new(0);
+    &ACTIVE
+}
+
+fn revocation_fetch_generation() -> &'static AtomicU64 {
+    static GENERATION: AtomicU64 = AtomicU64::new(0);
+    &GENERATION
 }
 
 fn env_bool_flag(name: &str) -> bool {
@@ -1625,8 +1813,9 @@ fn revocation_cache_ttl() -> Duration {
 
 /// Clear the online CRL/OCSP fetch cache (test and administrative helper).
 pub fn clear_revocation_fetch_cache() {
+    revocation_fetch_generation().fetch_add(1, Ordering::AcqRel);
     revocation_fetch_cache().lock().unwrap().clear();
-    revocation_fetch_locks().lock().unwrap().clear();
+    revocation_fetch_inflight().lock().unwrap().clear();
 }
 
 fn revocation_negative_cache_ttl() -> Duration {
@@ -1644,6 +1833,19 @@ fn revocation_fetch_timeout() -> Duration {
         .and_then(|value| value.trim().parse::<u64>().ok())
         .unwrap_or(1500)
         .clamp(100, 10_000);
+    Duration::from_millis(ms)
+}
+
+/// Maximum time a TLS handshake waits for an online revocation fetch. If the
+/// fetch has not completed in this budget, the handshake fails closed while the
+/// single-flight worker continues in the background and populates the cache
+/// for subsequent handshakes.
+fn revocation_handshake_wait() -> Duration {
+    let ms = std::env::var("QAXON_TLS_REVOCATION_HANDSHAKE_WAIT_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(400)
+        .min(revocation_fetch_timeout().as_millis() as u64);
     Duration::from_millis(ms)
 }
 
@@ -1681,12 +1883,17 @@ fn is_non_public_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
-/// Validate certificate-controlled revocation URLs before contacting them.
-/// Only HTTP(S) URLs without credentials are accepted. Loopback, private,
-/// link-local, link-local metadata, multicast, and documentation addresses are
-/// rejected unless `QAXON_TLS_REVOCATION_ALLOW_PRIVATE=1` is set (needed for
-/// local/private PKI test responders). Redirects are disabled by the caller.
-fn validate_revocation_url(url: &str, allow_private: bool) -> Result<reqwest::Url, String> {
+#[derive(Clone)]
+struct ValidatedRevocationUrl {
+    parsed: reqwest::Url,
+    host: String,
+    addrs: Vec<std::net::SocketAddr>,
+}
+
+fn validate_revocation_url_resolved(
+    url: &str,
+    allow_private: bool,
+) -> Result<ValidatedRevocationUrl, String> {
     use std::net::ToSocketAddrs;
     if url.len() > MAX_REVOCATION_URL_LEN {
         return Err(format!(
@@ -1709,7 +1916,8 @@ fn validate_revocation_url(url: &str, allow_private: bool) -> Result<reqwest::Ur
     }
     let host = parsed
         .host_str()
-        .ok_or_else(|| "revocation URL has no host".to_string())?;
+        .ok_or_else(|| "revocation URL has no host".to_string())?
+        .to_string();
     if !allow_private {
         let lower = host.to_ascii_lowercase();
         if lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local") {
@@ -1717,25 +1925,59 @@ fn validate_revocation_url(url: &str, allow_private: bool) -> Result<reqwest::Ur
                 "revocation URL host '{host}' is local/private; set QAXON_TLS_REVOCATION_ALLOW_PRIVATE=1 only for trusted private PKI"
             ));
         }
-        let port = parsed
-            .port_or_known_default()
-            .ok_or_else(|| "revocation URL has no port".to_string())?;
-        let addrs: Vec<std::net::SocketAddr> = (host, port)
-            .to_socket_addrs()
-            .map_err(|error| format!("resolve revocation URL host {host}: {error}"))?
-            .collect();
-        if addrs.is_empty() {
-            return Err(format!(
-                "revocation URL host {host} resolved to no addresses"
-            ));
-        }
-        if addrs.iter().any(|addr| is_non_public_ip(addr.ip())) {
-            return Err(format!(
-                "revocation URL host {host} resolves to a private/link-local address; set QAXON_TLS_REVOCATION_ALLOW_PRIVATE=1 only for trusted private PKI"
-            ));
-        }
     }
-    Ok(parsed)
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| "revocation URL has no port".to_string())?;
+    let addrs: Vec<std::net::SocketAddr> = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|error| format!("resolve revocation URL host {host}: {error}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!(
+            "revocation URL host {host} resolved to no addresses"
+        ));
+    }
+    if !allow_private && addrs.iter().any(|addr| is_non_public_ip(addr.ip())) {
+        return Err(format!(
+            "revocation URL host {host} resolves to a private/link-local address; set QAXON_TLS_REVOCATION_ALLOW_PRIVATE=1 only for trusted private PKI"
+        ));
+    }
+    Ok(ValidatedRevocationUrl {
+        parsed,
+        host,
+        addrs,
+    })
+}
+
+/// Validate certificate-controlled revocation URLs before contacting them.
+/// Only HTTP(S) URLs without credentials are accepted. Loopback, private,
+/// link-local, metadata, multicast, and documentation addresses are rejected
+/// unless `QAXON_TLS_REVOCATION_ALLOW_PRIVATE=1` is set (needed for local/private
+/// PKI test responders). Redirects are disabled by the caller.
+#[cfg_attr(not(test), allow(dead_code))]
+fn validate_revocation_url(url: &str, allow_private: bool) -> Result<reqwest::Url, String> {
+    validate_revocation_url_resolved(url, allow_private).map(|validated| validated.parsed)
+}
+
+/// reqwest DNS resolver pinned to the addresses validated before the request,
+/// closing the DNS-rebinding TOCTOU window between SSRF validation and connect.
+struct PinnedRevocationResolver {
+    host: String,
+    addrs: Vec<std::net::SocketAddr>,
+}
+
+impl reqwest::dns::Resolve for PinnedRevocationResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let result: Result<reqwest::dns::Addrs, Box<dyn std::error::Error + Send + Sync>> =
+            if name.as_str().eq_ignore_ascii_case(&self.host) {
+                let addrs = self.addrs.clone();
+                Ok(Box::new(addrs.into_iter()))
+            } else {
+                Err("revocation request attempted to resolve an unexpected host".into())
+            };
+        Box::pin(async move { result })
+    }
 }
 
 fn fetch_revocation_url(
@@ -1743,72 +1985,68 @@ fn fetch_revocation_url(
     request_body: Option<&[u8]>,
     allow_private: bool,
 ) -> Result<Vec<u8>, String> {
-    let parsed = validate_revocation_url(url, allow_private)?;
-    let url = parsed.to_string();
+    let validated = validate_revocation_url_resolved(url, allow_private)?;
+    let url = validated.parsed.to_string();
     let request_body = request_body.map(|body| body.to_vec());
     let timeout = revocation_fetch_timeout();
-    let worker = std::thread::Builder::new()
-        .name("qaxon-revocation-fetch".into())
-        .spawn(move || -> Result<Vec<u8>, String> {
-            crate::quic_transport::install_quic_crypto();
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|error| format!("create revocation fetch runtime: {error}"))?;
-            runtime.block_on(async move {
-                let client = reqwest::Client::builder()
-                    .timeout(timeout)
-                    .connect_timeout(timeout.min(Duration::from_secs(2)))
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()
-                    .map_err(|error| format!("create revocation HTTP client: {error}"))?;
-                let response = if let Some(body) = request_body {
-                    client
-                        .post(&url)
-                        .header(reqwest::header::CONTENT_TYPE, "application/ocsp-request")
-                        .header(reqwest::header::ACCEPT, "application/ocsp-response")
-                        .body(body)
-                        .send()
-                        .await
-                } else {
-                    client
-                        .get(&url)
-                        .header(
-                            reqwest::header::ACCEPT,
-                            "application/pkix-crl, application/x-pem-file, */*",
-                        )
-                        .send()
-                        .await
-                }
-                .map_err(|error| format!("fetch {url}: {error}"))?;
-                let status = response.status();
-                if !status.is_success() {
-                    return Err(format!("fetch {url}: HTTP {status}"));
-                }
-                let bytes = response
-                    .bytes()
-                    .await
-                    .map_err(|error| format!("read revocation response {url}: {error}"))?;
-                if bytes.len() > MAX_REVOCATION_RESPONSE_BYTES {
-                    return Err(format!(
-                        "revocation response from {url} exceeds {MAX_REVOCATION_RESPONSE_BYTES} bytes"
-                    ));
-                }
-                Ok(bytes.to_vec())
-            })
-        })
-        .map_err(|error| format!("spawn revocation fetch worker: {error}"))?;
-    // The worker has its own request timeout; join it so no detached thread
-    // accumulates, but the timeout bounds the blocking handshake path.
-    worker
-        .join()
-        .map_err(|_| "revocation fetch worker panicked".to_string())?
+    let resolver = Arc::new(PinnedRevocationResolver {
+        host: validated.host,
+        addrs: validated.addrs,
+    });
+    crate::quic_transport::install_quic_crypto();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("create revocation fetch runtime: {error}"))?;
+    runtime.block_on(async move {
+        let client = reqwest::Client::builder()
+            .timeout(timeout)
+            .connect_timeout(timeout.min(Duration::from_secs(2)))
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(resolver)
+            .build()
+            .map_err(|error| format!("create revocation HTTP client: {error}"))?;
+        let response = if let Some(body) = request_body {
+            client
+                .post(&url)
+                .header(reqwest::header::CONTENT_TYPE, "application/ocsp-request")
+                .header(reqwest::header::ACCEPT, "application/ocsp-response")
+                .body(body)
+                .send()
+                .await
+        } else {
+            client
+                .get(&url)
+                .header(
+                    reqwest::header::ACCEPT,
+                    "application/pkix-crl, application/x-pem-file, */*",
+                )
+                .send()
+                .await
+        }
+        .map_err(|error| format!("fetch {url}: {error}"))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(format!("fetch {url}: HTTP {status}"));
+        }
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|error| format!("read revocation response {url}: {error}"))?;
+        if bytes.len() > MAX_REVOCATION_RESPONSE_BYTES {
+            return Err(format!(
+                "revocation response from {url} exceeds {MAX_REVOCATION_RESPONSE_BYTES} bytes"
+            ));
+        }
+        Ok(bytes.to_vec())
+    })
 }
 
-fn fetch_revocation_cached(
+fn fetch_revocation_cached_budget(
     url: &str,
     request_body: Option<&[u8]>,
     allow_private: bool,
+    deadline: Instant,
 ) -> Result<Vec<u8>, String> {
     let key = match request_body {
         Some(body) => format!("ocsp:{}:{:02x?}", url, sha256_fingerprint(body)),
@@ -1830,62 +2068,120 @@ fn fetch_revocation_cached(
     if let Some(hit) = check_cache(&key) {
         return hit;
     }
-    // Coalesce concurrent fetches for the same URL/request so a burst of
-    // handshakes does not stampede a CRL/OCSP endpoint.
-    let lock = {
-        let mut locks = revocation_fetch_locks().lock().unwrap();
-        locks
-            .entry(key.clone())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+    let generation = revocation_fetch_generation().load(Ordering::Acquire);
+    let (in_flight, start_worker) = {
+        let mut map = revocation_fetch_inflight().lock().unwrap();
+        match map.get(&key).cloned() {
+            Some(existing) => (existing, false),
+            None => {
+                let entry = Arc::new(RevocationFetchInFlight {
+                    completed: Mutex::new(None),
+                    ready: std::sync::Condvar::new(),
+                });
+                map.insert(key.clone(), entry.clone());
+                (entry, true)
+            }
+        }
     };
-    let guard = lock.lock().unwrap();
-    if let Some(hit) = check_cache(&key) {
-        drop(guard);
-        let mut locks = revocation_fetch_locks().lock().unwrap();
-        if locks
-            .get(&key)
-            .is_some_and(|entry| Arc::ptr_eq(entry, &lock))
-            && Arc::strong_count(&lock) <= 2
+    if start_worker {
+        if revocation_fetch_active_workers().load(Ordering::Acquire)
+            >= MAX_REVOCATION_FETCH_WORKERS as u64
         {
-            locks.remove(&key);
+            let mut map = revocation_fetch_inflight().lock().unwrap();
+            if map
+                .get(&key)
+                .is_some_and(|entry| Arc::ptr_eq(entry, &in_flight))
+            {
+                map.remove(&key);
+            }
+            return Err("too many concurrent online revocation fetches".into());
         }
-        return hit;
-    }
-    let result = fetch_revocation_url(url, request_body, allow_private);
-    let ttl = revocation_cache_ttl();
-    let negative_ttl = revocation_negative_cache_ttl();
-    let keep = if result.is_ok() {
-        !ttl.is_zero()
-    } else {
-        !negative_ttl.is_zero()
-    };
-    if keep {
-        let mut cache = revocation_fetch_cache().lock().unwrap();
-        if cache.len() > 4096 {
-            cache.clear();
+        revocation_fetch_active_workers().fetch_add(1, Ordering::AcqRel);
+        let worker_key = key.clone();
+        let worker_url = url.to_string();
+        let worker_body = request_body.map(|body| body.to_vec());
+        let worker_inflight = in_flight.clone();
+        let spawned = std::thread::Builder::new()
+            .name("qaxon-revocation-fetch".into())
+            .spawn(move || {
+                struct ActiveCounter;
+                impl Drop for ActiveCounter {
+                    fn drop(&mut self) {
+                        revocation_fetch_active_workers().fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+                let _active = ActiveCounter;
+                let result =
+                    fetch_revocation_url(&worker_url, worker_body.as_deref(), allow_private);
+                if revocation_fetch_generation().load(Ordering::Acquire) == generation {
+                    let ttl = revocation_cache_ttl();
+                    let negative_ttl = revocation_negative_cache_ttl();
+                    let keep = if result.is_ok() {
+                        !ttl.is_zero()
+                    } else {
+                        !negative_ttl.is_zero()
+                    };
+                    if keep {
+                        let mut cache = revocation_fetch_cache().lock().unwrap();
+                        if cache.len() > 4096 {
+                            cache.clear();
+                        }
+                        cache.insert(
+                            worker_key.clone(),
+                            CachedRevocationFetch {
+                                fetched: Instant::now(),
+                                negative: result.is_err(),
+                                result: result.clone(),
+                            },
+                        );
+                    }
+                }
+                {
+                    let mut map = revocation_fetch_inflight().lock().unwrap();
+                    if map
+                        .get(&worker_key)
+                        .is_some_and(|entry| Arc::ptr_eq(entry, &worker_inflight))
+                    {
+                        map.remove(&worker_key);
+                    }
+                }
+                let mut completed = worker_inflight.completed.lock().unwrap();
+                *completed = Some(result);
+                worker_inflight.ready.notify_all();
+            });
+        if spawned.is_err() {
+            revocation_fetch_active_workers().fetch_sub(1, Ordering::AcqRel);
+            let mut map = revocation_fetch_inflight().lock().unwrap();
+            if map
+                .get(&key)
+                .is_some_and(|entry| Arc::ptr_eq(entry, &in_flight))
+            {
+                map.remove(&key);
+            }
+            return Err("spawn online revocation fetch worker failed".into());
         }
-        cache.insert(
-            key.clone(),
-            CachedRevocationFetch {
-                fetched: Instant::now(),
-                negative: result.is_err(),
-                result: result.clone(),
-            },
-        );
     }
-    drop(guard);
-    {
-        let mut locks = revocation_fetch_locks().lock().unwrap();
-        if locks
-            .get(&key)
-            .is_some_and(|entry| Arc::ptr_eq(entry, &lock))
-            && Arc::strong_count(&lock) <= 2
-        {
-            locks.remove(&key);
+    let wait = revocation_handshake_wait();
+    let mut completed = in_flight.completed.lock().unwrap();
+    loop {
+        if let Some(result) = completed.clone() {
+            return result;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(format!(
+                "online revocation fetch exceeded handshake budget ({} ms); background fetch continues",
+                wait.as_millis()
+            ));
+        };
+        let (guard, timeout) = in_flight.ready.wait_timeout(completed, remaining).unwrap();
+        completed = guard;
+        if timeout.timed_out() && completed.is_none() {
+            return Err(format!(
+                "online revocation fetch exceeded handshake budget ({} ms); background fetch continues",
+                wait.as_millis()
+            ));
         }
     }
-    result
 }
 
 fn parse_crl_bundle(bytes: &[u8], source: &str) -> Result<Vec<Vec<u8>>, String> {
@@ -1913,12 +2209,12 @@ fn parse_crl_bundle(bytes: &[u8], source: &str) -> Result<Vec<Vec<u8>>, String> 
     Ok(crls)
 }
 
-fn certificate_crl_urls(cert_der: &[u8]) -> Vec<String> {
+fn certificate_crl_urls(cert_der: &[u8]) -> Result<Vec<String>, String> {
     let Ok(cert) = X509::from_der(cert_der) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let Some(points) = cert.crl_distribution_points() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut urls = Vec::new();
     for point in points {
@@ -1935,22 +2231,33 @@ fn certificate_crl_urls(cert_der: &[u8]) -> Vec<String> {
             if (uri.starts_with("http://") || uri.starts_with("https://"))
                 && !urls.iter().any(|existing| existing == uri)
             {
+                if urls.len() >= MAX_REVOCATION_URLS_PER_CERT {
+                    return Err(format!(
+                        "certificate CRL distribution points exceed {MAX_REVOCATION_URLS_PER_CERT} URLs"
+                    ));
+                }
                 urls.push(uri.to_string());
             }
         }
     }
-    urls
+    Ok(urls)
 }
 
 fn online_crls_for_chain(
     leaf_der: &[u8],
     intermediates: &[Vec<u8>],
     allow_private: bool,
+    deadline: Instant,
 ) -> Result<Vec<Vec<u8>>, String> {
-    let mut urls = certificate_crl_urls(leaf_der);
+    let mut urls = certificate_crl_urls(leaf_der)?;
     for cert in intermediates {
-        for url in certificate_crl_urls(cert) {
+        for url in certificate_crl_urls(cert)? {
             if !urls.contains(&url) {
+                if urls.len() >= MAX_REVOCATION_URLS_PER_CHAIN {
+                    return Err(format!(
+                        "certificate chain CRL distribution points exceed {MAX_REVOCATION_URLS_PER_CHAIN} URLs"
+                    ));
+                }
                 urls.push(url);
             }
         }
@@ -1961,7 +2268,7 @@ fn online_crls_for_chain(
     let mut crls = Vec::new();
     let mut errors = Vec::new();
     for url in urls {
-        match fetch_revocation_cached(&url, None, allow_private)
+        match fetch_revocation_cached_budget(&url, None, allow_private, deadline)
             .and_then(|bytes| parse_crl_bundle(&bytes, &url))
         {
             Ok(mut fetched) => crls.append(&mut fetched),
@@ -1998,15 +2305,28 @@ fn online_ocsp_for_cert(
     intermediates: &[Vec<u8>],
     roots_der: &[Vec<u8>],
     allow_private: bool,
+    deadline: Instant,
 ) -> Result<Option<Vec<u8>>, String> {
     let leaf = X509::from_der(leaf_der)
         .map_err(|error| format!("parse leaf certificate for OCSP: {error}"))?;
     let urls: Vec<String> = match leaf.ocsp_responders() {
-        Ok(responders) => responders
-            .iter()
-            .map(|url| url.to_string())
-            .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
-            .collect(),
+        Ok(responders) => {
+            let mut seen = Vec::new();
+            for responder in responders.iter() {
+                let url = responder.to_string();
+                if (url.starts_with("http://") || url.starts_with("https://"))
+                    && !seen.contains(&url)
+                {
+                    if seen.len() >= MAX_REVOCATION_URLS_PER_CERT {
+                        return Err(format!(
+                            "certificate AIA OCSP responders exceed {MAX_REVOCATION_URLS_PER_CERT} URLs"
+                        ));
+                    }
+                    seen.push(url);
+                }
+            }
+            seen
+        }
         Err(_) => Vec::new(),
     };
     if urls.is_empty() {
@@ -2026,7 +2346,7 @@ fn online_ocsp_for_cert(
             .to_der()
             .map_err(|error| format!("encode OCSP request: {error}"))?;
         for url in &urls {
-            match fetch_revocation_cached(url, Some(&request_der), allow_private) {
+            match fetch_revocation_cached_budget(url, Some(&request_der), allow_private, deadline) {
                 Ok(response) => {
                     match validate_ocsp_response(&response, leaf_der, intermediates, roots_der) {
                         Ok(()) => return Ok(Some(response)),
@@ -2046,8 +2366,14 @@ fn online_ocsp_for_cert(
 
 /// UDP control datagram kind for authenticated revocation push updates.
 pub const MSG_REVOCATION_PUSH: u8 = 0x54;
+/// UDP control datagram kind acknowledging a received revocation push.
+pub const MSG_REVOCATION_PUSH_ACK: u8 = 0x55;
 
 const REVOCATION_PUSH_HEADER_LEN: usize = 1 + 8 + 1 + 8 + 4;
+const REVOCATION_PUSH_ACK_LEN: usize = 1 + 8 + 1 + 8 + 32;
+/// Maximum encoded push packet size that fits safely in one IPv4 UDP
+/// datagram without IP fragmentation (65507-byte maximum minus headroom).
+pub const MAX_REVOCATION_PUSH_DATAGRAM: usize = 60_000;
 const REVOCATION_PUSH_FILE_MAGIC: &[u8; 8] = b"QXRPF001";
 const REVOCATION_PUSH_CRL: u8 = 1;
 const REVOCATION_PUSH_OCSP: u8 = 2;
@@ -2098,6 +2424,65 @@ fn revocation_push_key() -> Result<Option<Vec<u8>>, String> {
         return Err("revocation push key file must contain at least 16 bytes".into());
     }
     Ok(Some(bytes.to_vec()))
+}
+
+fn revocation_push_allowed_senders() -> Result<Option<Vec<u64>>, String> {
+    let Some(raw) = env_nonempty("QAXON_REVOCATION_PUSH_ALLOWED_SENDERS") else {
+        return Ok(None);
+    };
+    let mut senders = Vec::new();
+    for token in raw
+        .split([',', ';', ' '])
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        let id = token.parse::<u64>().map_err(|_| {
+            format!("invalid QAXON_REVOCATION_PUSH_ALLOWED_SENDERS daemon id '{token}'")
+        })?;
+        if id == 0 {
+            return Err(
+                "QAXON_REVOCATION_PUSH_ALLOWED_SENDERS must not contain daemon id 0".into(),
+            );
+        }
+        if !senders.contains(&id) {
+            senders.push(id);
+        }
+    }
+    if senders.is_empty() {
+        return Err("QAXON_REVOCATION_PUSH_ALLOWED_SENDERS contains no daemon ids".into());
+    }
+    Ok(Some(senders))
+}
+
+/// Verify an HMAC-authenticated sender daemon id. Because a shared HMAC key
+/// is symmetric, it authenticates group membership but cannot by itself bind
+/// the claimed daemon id to one peer; callers must pin expected_sender or
+/// configure an explicit allowed-sender list.
+fn verify_hmac_control_sender(
+    label: &str,
+    sender_daemon_id: u64,
+    expected_sender: Option<u64>,
+) -> Result<(), String> {
+    if sender_daemon_id == 0 {
+        return Err(format!("{label} HMAC sender daemon id must not be 0"));
+    }
+    if let Some(expected) = expected_sender {
+        if sender_daemon_id != expected {
+            return Err(format!("{label} sender daemon id mismatch"));
+        }
+        return Ok(());
+    }
+    if let Some(allowed) = revocation_push_allowed_senders()? {
+        if allowed.contains(&sender_daemon_id) {
+            return Ok(());
+        }
+        return Err(format!(
+            "{label} sender daemon id {sender_daemon_id} is not in QAXON_REVOCATION_PUSH_ALLOWED_SENDERS"
+        ));
+    }
+    Err(format!(
+        "{label} HMAC sender daemon id {sender_daemon_id} cannot be bound without QAXON_REVOCATION_PUSH_ALLOWED_SENDERS or an expected sender"
+    ))
 }
 
 #[allow(clippy::type_complexity)]
@@ -2185,6 +2570,15 @@ pub fn encode_revocation_push(
     packet.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     packet.extend_from_slice(payload);
     let base_len = packet.len();
+    let enforce_datagram_limit = |packet: Vec<u8>| -> Result<Vec<u8>, String> {
+        if packet.len() > MAX_REVOCATION_PUSH_DATAGRAM {
+            return Err(format!(
+                "revocation push packet is {} bytes, exceeding the {MAX_REVOCATION_PUSH_DATAGRAM}-byte UDP datagram limit; use QAXON_TLS_CRL_FILE/OCSP file reload or a smaller CRL",
+                packet.len()
+            ));
+        }
+        Ok(packet)
+    };
     if let Some(auth) = tls_classical_auth_payload(&packet)? {
         if auth.len() > MAX_REVOCATION_PUSH_AUTH {
             return Err("revocation push TLS auth envelope is too large".into());
@@ -2198,19 +2592,19 @@ pub fn encode_revocation_push(
             packet.extend_from_slice(&auth);
             packet.extend_from_slice(&(trailer.len() as u16).to_le_bytes());
             packet.extend_from_slice(&trailer);
-            return Ok(packet);
+            return enforce_datagram_limit(packet);
         }
         packet.push(REVOCATION_PUSH_AUTH_TLS);
         packet.extend_from_slice(&(auth.len() as u32).to_le_bytes());
         packet.extend_from_slice(&auth);
-        return Ok(packet);
+        return enforce_datagram_limit(packet);
     }
     if let Some(key) = revocation_push_key()? {
         let hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key);
         let tag = ring::hmac::sign(&hmac_key, &packet[..base_len]);
         packet.push(REVOCATION_PUSH_AUTH_HMAC);
         packet.extend_from_slice(tag.as_ref());
-        return Ok(packet);
+        return enforce_datagram_limit(packet);
     }
     Err("revocation push requires TLS credentials or QAXON_REVOCATION_PUSH_KEY_FILE".to_string())
 }
@@ -2218,6 +2612,9 @@ pub fn encode_revocation_push(
 fn decode_revocation_push_parts(packet: &[u8]) -> Result<VerifiedRevocationPush, String> {
     if packet.len() < REVOCATION_PUSH_HEADER_LEN + 2 || packet[0] != MSG_REVOCATION_PUSH {
         return Err("invalid revocation push packet".into());
+    }
+    if packet.len() > MAX_REVOCATION_PUSH_DATAGRAM + 1024 {
+        return Err("revocation push packet is too large".into());
     }
     let sender_daemon_id = u64::from_le_bytes(packet[1..9].try_into().unwrap());
     let kind = packet[9];
@@ -2320,6 +2717,7 @@ pub fn verify_revocation_push(
             let hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key);
             ring::hmac::verify(&hmac_key, &packet[..base_len], &packet[base_len + 1..])
                 .map_err(|_| "invalid revocation push HMAC".to_string())?;
+            verify_hmac_control_sender("revocation push", push.sender_daemon_id, expected_sender)?;
         }
         _ => return Err("unknown revocation push authentication kind".into()),
     }
@@ -2331,6 +2729,169 @@ pub fn verify_revocation_push(
         return Err("revocation push timestamp is outside the accepted window".into());
     }
     Ok(push)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedRevocationPushAck {
+    pub receiver_daemon_id: u64,
+    pub kind: u8,
+    pub timestamp: u64,
+    pub payload_hash: [u8; 32],
+}
+
+/// Build an authenticated acknowledgement for a received revocation push.
+pub fn encode_revocation_push_ack(
+    receiver_daemon_id: u64,
+    kind: u8,
+    timestamp: u64,
+    payload_hash: [u8; 32],
+) -> Result<Vec<u8>, String> {
+    if receiver_daemon_id == 0 {
+        return Err("revocation push ACK receiver daemon id must not be 0".into());
+    }
+    if !matches!(kind, REVOCATION_PUSH_CRL | REVOCATION_PUSH_OCSP) {
+        return Err("invalid revocation push ACK kind".into());
+    }
+    let mut packet = Vec::with_capacity(REVOCATION_PUSH_ACK_LEN + 64);
+    packet.push(MSG_REVOCATION_PUSH_ACK);
+    packet.extend_from_slice(&receiver_daemon_id.to_le_bytes());
+    packet.push(kind);
+    packet.extend_from_slice(&timestamp.to_le_bytes());
+    packet.extend_from_slice(&payload_hash);
+    let base_len = packet.len();
+    if let Some(auth) = tls_classical_auth_payload(&packet)? {
+        if auth.len() > MAX_REVOCATION_PUSH_AUTH {
+            return Err("revocation push ACK TLS auth envelope is too large".into());
+        }
+        packet.push(REVOCATION_PUSH_AUTH_TLS);
+        packet.extend_from_slice(&(auth.len() as u32).to_le_bytes());
+        packet.extend_from_slice(&auth);
+        if packet.len() > MAX_REVOCATION_PUSH_DATAGRAM {
+            return Err("revocation push ACK packet exceeds UDP datagram limit".into());
+        }
+        return Ok(packet);
+    }
+    if let Some(key) = revocation_push_key()? {
+        let hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key);
+        let tag = ring::hmac::sign(&hmac_key, &packet[..base_len]);
+        packet.push(REVOCATION_PUSH_AUTH_HMAC);
+        packet.extend_from_slice(tag.as_ref());
+        return Ok(packet);
+    }
+    Err("revocation push ACK requires TLS credentials or QAXON_REVOCATION_PUSH_KEY_FILE".into())
+}
+
+/// Verify an authenticated revocation push ACK. When `expected_receiver` is
+/// set, the authenticated ACK sender daemon id must equal it.
+pub fn verify_revocation_push_ack(
+    packet: &[u8],
+    expected_receiver: Option<u64>,
+) -> Result<VerifiedRevocationPushAck, String> {
+    if packet.len() < REVOCATION_PUSH_ACK_LEN + 1
+        || packet.first().copied() != Some(MSG_REVOCATION_PUSH_ACK)
+    {
+        return Err("invalid revocation push ACK packet".into());
+    }
+    if packet.len() > MAX_REVOCATION_PUSH_DATAGRAM + 1024 {
+        return Err("revocation push ACK packet is too large".into());
+    }
+    let receiver_daemon_id = u64::from_le_bytes(packet[1..9].try_into().unwrap());
+    let kind = packet[9];
+    if !matches!(kind, REVOCATION_PUSH_CRL | REVOCATION_PUSH_OCSP) {
+        return Err("invalid revocation push ACK kind".into());
+    }
+    let timestamp = u64::from_le_bytes(packet[10..18].try_into().unwrap());
+    if timestamp == 0 {
+        return Err("revocation push ACK has no timestamp".into());
+    }
+    let mut payload_hash = [0u8; 32];
+    payload_hash.copy_from_slice(&packet[18..50]);
+    if let Some(expected) = expected_receiver {
+        if receiver_daemon_id != expected {
+            return Err("revocation push ACK receiver daemon id mismatch".into());
+        }
+    }
+    let auth_kind = packet[REVOCATION_PUSH_ACK_LEN];
+    let base_len = REVOCATION_PUSH_ACK_LEN;
+    match auth_kind {
+        REVOCATION_PUSH_AUTH_TLS | REVOCATION_PUSH_AUTH_COMPOSITE_TLS => {
+            if packet.len() < base_len + 5 {
+                return Err("truncated revocation push ACK TLS auth".into());
+            }
+            let auth_len =
+                u32::from_le_bytes(packet[base_len + 1..base_len + 5].try_into().unwrap()) as usize;
+            if auth_len == 0 || auth_len > MAX_REVOCATION_PUSH_AUTH {
+                return Err("invalid revocation push ACK TLS auth length".into());
+            }
+            let auth_end = base_len + 5 + auth_len;
+            if packet.len() != auth_end {
+                return Err("invalid revocation push ACK TLS auth payload".into());
+            }
+            let (chain, signature, ocsp) =
+                parse_tls_auth_envelope(&packet[base_len + 5..auth_end])?;
+            verify_tls_hello_auth(
+                &packet[..base_len],
+                &chain,
+                &signature,
+                &ocsp,
+                receiver_daemon_id,
+            )?;
+        }
+        REVOCATION_PUSH_AUTH_HMAC => {
+            if packet.len() != base_len + 1 + 32 {
+                return Err("invalid revocation push ACK HMAC length".into());
+            }
+            let key = revocation_push_key()?
+                .ok_or_else(|| "no revocation push HMAC key configured".to_string())?;
+            let hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key);
+            ring::hmac::verify(&hmac_key, &packet[..base_len], &packet[base_len + 1..])
+                .map_err(|_| "invalid revocation push ACK HMAC".to_string())?;
+            verify_hmac_control_sender("revocation push ACK", receiver_daemon_id, None)?;
+        }
+        _ => return Err("unknown revocation push ACK authentication kind".into()),
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    if timestamp > now + 600 || now.saturating_sub(timestamp) > 3600 {
+        return Err("revocation push ACK timestamp is outside the accepted window".into());
+    }
+    Ok(VerifiedRevocationPushAck {
+        receiver_daemon_id,
+        kind,
+        timestamp,
+        payload_hash,
+    })
+}
+
+static REVOCATION_PUSH_ACKS: Mutex<Option<HashMap<[u8; 32], Instant>>> = Mutex::new(None);
+
+/// Remember a verified ACK so the sender's retry loop can stop retransmitting.
+pub fn record_revocation_push_ack(ack: &VerifiedRevocationPushAck) {
+    let mut store = REVOCATION_PUSH_ACKS.lock().unwrap();
+    let map = store.get_or_insert_with(HashMap::new);
+    if map.len() > 1024 {
+        map.clear();
+    }
+    map.insert(ack.payload_hash, Instant::now());
+}
+
+/// Return true when an authenticated ACK for this payload was observed.
+pub fn revocation_push_was_acked(payload_hash: &[u8; 32]) -> bool {
+    let ttl = revocation_push_ttl();
+    let mut store = REVOCATION_PUSH_ACKS.lock().unwrap();
+    let map = store.get_or_insert_with(HashMap::new);
+    map.retain(|_, inserted| inserted.elapsed() < ttl);
+    map.contains_key(payload_hash)
+}
+
+/// Clear remembered revocation push ACKs (test helper).
+pub fn clear_revocation_push_acks() {
+    let mut store = REVOCATION_PUSH_ACKS.lock().unwrap();
+    if let Some(map) = store.as_mut() {
+        map.clear();
+    }
 }
 
 fn validate_push_revocation_material(push: &VerifiedRevocationPush) -> Result<(), String> {
@@ -2578,8 +3139,14 @@ fn verify_revocation_material(
         }
     }
     let mut online_errors = Vec::new();
+    let online_deadline = Instant::now() + revocation_handshake_wait();
     if online_revocation {
-        match online_crls_for_chain(leaf_der, &intermediate_ders, revocation_allow_private) {
+        match online_crls_for_chain(
+            leaf_der,
+            &intermediate_ders,
+            revocation_allow_private,
+            online_deadline,
+        ) {
             Ok(fetched) => crls.extend(fetched),
             Err(error) => online_errors.push(format!("CRL fetch: {error}")),
         }
@@ -2612,6 +3179,7 @@ fn verify_revocation_material(
             &intermediate_ders,
             roots_der,
             revocation_allow_private,
+            online_deadline,
         ) {
             Ok(Some(_)) => ocsp_ok = true,
             Ok(None) => {}
@@ -2962,12 +3530,22 @@ pub fn tls_source_fingerprint(enclave_hint: Option<&str>) -> Result<Option<[u8; 
         "QAXON_TLS_REVOCATION_CACHE_SECS",
         "QAXON_TLS_REVOCATION_NEGATIVE_CACHE_SECS",
         "QAXON_TLS_REVOCATION_FETCH_TIMEOUT_MS",
+        "QAXON_TLS_REVOCATION_HANDSHAKE_WAIT_MS",
         "QAXON_TLS_REVOCATION_ALLOW_PRIVATE",
         "QAXON_REVOCATION_PUSH_FILE",
         "QAXON_REVOCATION_PUSH_KEY_FILE",
+        "QAXON_REVOCATION_PUSH_ALLOWED_SENDERS",
         "QAXON_TLS_KEY_PROVIDER",
         "QAXON_EXTERNAL_SIGNER_CMD",
         "QAXON_EXTERNAL_SIGNER_TIMEOUT_MS",
+        "QAXON_PKCS11_MODULE",
+        "QAXON_PKCS11_TOKEN_LABEL",
+        "QAXON_PKCS11_SLOT_ID",
+        "QAXON_PKCS11_KEY_LABEL",
+        "QAXON_PKCS11_KEY_ID",
+        "QAXON_PKCS11_PIN_FILE",
+        "QAXON_PKCS11_PIN",
+        "QAXON_STRICT_KEY_PERMISSIONS",
         "QAXON_TLS_ENCLAVE",
         "ROS_SECURITY_KEYSTORE",
         "ROS_SECURITY_ENCLAVE_OVERRIDE",
@@ -3028,6 +3606,47 @@ pub fn tls_source_fingerprint(enclave_hint: Option<&str>) -> Result<Option<[u8; 
     }
     if let Some(path) = env_nonempty("QAXON_EXTERNAL_SIGNER_CMD") {
         add_file(&mut context, Path::new(&path));
+    }
+    if let Some(path) = env_nonempty("QAXON_REVOCATION_PUSH_KEY_FILE") {
+        add_file(&mut context, Path::new(&path));
+    }
+    if let Some(path) = env_nonempty("QAXON_PKCS11_PIN_FILE") {
+        add_file(&mut context, Path::new(&path));
+    }
+    if let Some(path) = env_nonempty("QAXON_PKCS11_MODULE") {
+        context.update(b"pkcs11-module:");
+        context.update(path.as_bytes());
+        match std::fs::metadata(&path) {
+            Ok(meta) => {
+                context.update(b":present:");
+                context.update(&meta.len().to_le_bytes());
+                if let Ok(modified) = meta.modified() {
+                    if let Ok(duration) = modified.duration_since(UNIX_EPOCH) {
+                        context.update(&duration.as_nanos().to_le_bytes());
+                    }
+                }
+            }
+            Err(_) => context.update(b":missing:"),
+        }
+    }
+    let key_provider = env_nonempty("QAXON_TLS_KEY_PROVIDER")
+        .unwrap_or_else(|| "file".to_string())
+        .to_ascii_lowercase();
+    if key_provider != "file" || env_nonempty("QAXON_EXTERNAL_SIGNER_CMD").is_some() {
+        // External/PKCS#11 wrappers may read additional provider-specific
+        // environment variables (token PIN location, device selector, test
+        // wrappers). Include the complete environment in the cache key so a
+        // changed signer configuration can never reuse stale validated
+        // credentials.
+        let mut vars: Vec<(String, String)> = std::env::vars().collect();
+        vars.sort_by(|left, right| left.0.cmp(&right.0));
+        context.update(b"provider-env:");
+        for (name, value) in vars {
+            context.update(&(name.len() as u32).to_le_bytes());
+            context.update(name.as_bytes());
+            context.update(&(value.len() as u32).to_le_bytes());
+            context.update(value.as_bytes());
+        }
     }
     if let Some(keystore) = env_nonempty("ROS_SECURITY_KEYSTORE") {
         let enclave = env_nonempty("QAXON_TLS_ENCLAVE")
@@ -3214,17 +3833,8 @@ pub fn verify_tls_hello_auth(
     let public_key = cert
         .public_key()
         .map_err(|error| format!("read HELLO certificate key: {error}"))?;
-    let mut verifier = Verifier::new(MessageDigest::sha256(), &public_key)
-        .map_err(|error| format!("create HELLO verifier: {error}"))?;
-    verifier
-        .update(base)
-        .map_err(|error| format!("verify HELLO: {error}"))?;
-    if !verifier
-        .verify(signature)
-        .map_err(|error| format!("verify HELLO: {error}"))?
-    {
-        return Err("invalid HELLO signature".into());
-    }
+    verify_control_signature(&public_key, base, signature)
+        .map_err(|error| format!("invalid HELLO/control signature: {error}"))?;
     Ok(())
 }
 
@@ -3551,21 +4161,49 @@ fn hex_bytes(bytes: &[u8]) -> String {
     out
 }
 
+fn audit_hmac_key() -> Result<Option<Vec<u8>>, String> {
+    let Some(path) = env_nonempty("QAXON_AUDIT_HMAC_KEY_FILE") else {
+        return Ok(None);
+    };
+    let bytes = read_private_key_bytes(Path::new(&path), "audit HMAC key file")?;
+    let bytes = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+    let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+    if bytes.len() < 16 {
+        return Err(format!(
+            "audit HMAC key file {} must contain at least 16 bytes",
+            path
+        ));
+    }
+    Ok(Some(bytes.to_vec()))
+}
+
 fn audit_line_hash(input: &[u8]) -> [u8; 32] {
-    if let Some(key_path) = env_nonempty("QAXON_AUDIT_HMAC_KEY_FILE") {
-        if let Ok(key) = std::fs::read(&key_path) {
-            let key = key.strip_suffix(b"\n").unwrap_or(&key);
-            let key = key.strip_suffix(b"\r").unwrap_or(key);
-            if !key.is_empty() {
-                let hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
-                let tag = ring::hmac::sign(&hmac_key, input);
-                let mut out = [0u8; 32];
-                out.copy_from_slice(tag.as_ref());
-                return out;
+    match audit_hmac_key() {
+        Ok(Some(key)) => {
+            let hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key);
+            let tag = ring::hmac::sign(&hmac_key, input);
+            let mut out = [0u8; 32];
+            out.copy_from_slice(tag.as_ref());
+            out
+        }
+        Ok(None) => sha256_fingerprint(input),
+        Err(error) => {
+            static WARNED: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
+            if WARNED
+                .get_or_init(|| Mutex::new(HashSet::new()))
+                .lock()
+                .unwrap()
+                .insert(error.clone())
+            {
+                tracing::error!(
+                    target: "qaxon_audit",
+                    event = "audit_hmac_key_rejected",
+                    detail = %error
+                );
             }
+            [0u8; 32]
         }
     }
-    sha256_fingerprint(input)
 }
 
 fn last_audit_hash(file: &mut std::fs::File) -> [u8; 32] {
@@ -3645,7 +4283,7 @@ fn next_in_memory_audit_line(base: &str) -> (String, String, String) {
     let line_text = format!("{input} hash={hash_hex}");
     (prev_hex, hash_hex, line_text)
 }
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct RemoteAuditEvent {
     line: String,
     hash: String,
@@ -3659,6 +4297,9 @@ struct RemoteAuditConfig {
     url: String,
     token: Option<String>,
     timeout: Duration,
+    spool_file: Option<PathBuf>,
+    spool_max_events: usize,
+    retry_max_ms: u64,
 }
 
 fn remote_audit_config() -> Result<Option<RemoteAuditConfig>, String> {
@@ -3701,11 +4342,168 @@ fn remote_audit_config() -> Result<Option<RemoteAuditConfig>, String> {
         .and_then(|value| value.trim().parse::<u64>().ok())
         .unwrap_or(2000)
         .clamp(100, 10_000);
+    let spool_file = env_nonempty("QAXON_AUDIT_REMOTE_SPOOL_FILE").map(PathBuf::from);
+    if let Some(path) = &spool_file {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                format!(
+                    "create audit remote spool directory {}: {error}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+    let spool_max_events = std::env::var("QAXON_AUDIT_REMOTE_SPOOL_MAX_EVENTS")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(4096)
+        .clamp(1, 100_000);
+    let retry_max_ms = std::env::var("QAXON_AUDIT_REMOTE_RETRY_MAX_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(30_000)
+        .clamp(100, 300_000);
     Ok(Some(RemoteAuditConfig {
         url: parsed.to_string(),
         token,
         timeout: Duration::from_millis(timeout_ms),
+        spool_file,
+        spool_max_events,
+        retry_max_ms,
     }))
+}
+
+fn load_remote_audit_spool(
+    path: &Path,
+    max_events: usize,
+) -> std::collections::VecDeque<RemoteAuditEvent> {
+    use std::io::BufRead;
+    let mut queue = std::collections::VecDeque::new();
+    let Ok(file) = std::fs::File::open(path) else {
+        return queue;
+    };
+    let metadata = file.metadata().ok();
+    if metadata
+        .as_ref()
+        .is_some_and(|meta| meta.len() > 64 * 1024 * 1024)
+    {
+        tracing::warn!(target: "qaxon_audit", event = "audit_remote_spool_rejected", detail = "spool file exceeds 64 MiB");
+        return queue;
+    }
+    let reader = std::io::BufReader::new(file);
+    for (line_number, line) in reader.lines().enumerate() {
+        let Ok(line) = line else { break };
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<RemoteAuditEvent>(line) {
+            Ok(event) => {
+                queue.push_back(event);
+                while queue.len() > max_events {
+                    queue.pop_front();
+                    tracing::warn!(target: "qaxon_audit", event = "audit_remote_spool_overflow", detail = "dropped oldest spooled event while loading");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    target: "qaxon_audit",
+                    event = "audit_remote_spool_corrupt_line",
+                    detail = %format!("line {}: {error}", line_number + 1)
+                );
+            }
+        }
+    }
+    queue
+}
+
+fn save_remote_audit_spool(
+    path: &Path,
+    queue: &std::collections::VecDeque<RemoteAuditEvent>,
+) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|error| format!("create audit spool directory {}: {error}", parent.display()))?;
+    let temp = parent.join(format!(
+        ".{}.tmp.{}",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("spool"),
+        std::process::id()
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&temp)
+        .map_err(|error| format!("open audit spool temp {}: {error}", temp.display()))?;
+    let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    for event in queue {
+        let line = serde_json::to_string(event)
+            .map_err(|error| format!("serialize spooled audit event: {error}"))?;
+        writeln!(file, "{line}")
+            .map_err(|error| format!("write audit spool {}: {error}", temp.display()))?;
+    }
+    file.sync_all()
+        .map_err(|error| format!("sync audit spool {}: {error}", temp.display()))?;
+    drop(file);
+    std::fs::rename(&temp, path)
+        .map_err(|error| format!("install audit spool {}: {error}", path.display()))?;
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+async fn send_remote_audit_event(
+    client: &reqwest::Client,
+    config: &RemoteAuditConfig,
+    event: &RemoteAuditEvent,
+) -> Result<(), String> {
+    let payload = serde_json::json!({
+        "timestamp": event.timestamp,
+        "kind": event.kind,
+        "detail": event.detail,
+        "prev": event.prev,
+        "hash": event.hash,
+        "line": event.line,
+    });
+    let body = serde_json::to_vec(&payload)
+        .map_err(|error| format!("serialize remote audit event: {error}"))?;
+    let mut request = client
+        .post(&config.url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header("X-QAXON-Audit-Hash", &event.hash)
+        .header("X-QAXON-Audit-Prev", &event.prev)
+        .body(body.clone());
+    if let Some(token) = config.token.as_deref() {
+        request = request.bearer_auth(token);
+    }
+    match audit_hmac_key() {
+        Ok(Some(key)) => {
+            let hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key);
+            let tag = ring::hmac::sign(&hmac_key, &body);
+            request = request.header("X-QAXON-Audit-Signature", hex_bytes(tag.as_ref()));
+        }
+        Ok(None) => {}
+        Err(error) => return Err(format!("audit HMAC key rejected: {error}")),
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|error| format!("remote audit request failed: {error}"))?;
+    let status = response.status();
+    if status.is_success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "remote audit endpoint rejected event: HTTP {status}"
+        ))
+    }
 }
 
 fn remote_audit_sender() -> Option<&'static std::sync::mpsc::SyncSender<RemoteAuditEvent>> {
@@ -3732,71 +4530,117 @@ fn remote_audit_sender() -> Option<&'static std::sync::mpsc::SyncSender<RemoteAu
                     else {
                         return;
                     };
-                    runtime.block_on(async move {
-                        let Ok(client) = reqwest::Client::builder()
-                            .timeout(config.timeout)
-                            .connect_timeout(config.timeout.min(Duration::from_secs(2)))
-                            .redirect(reqwest::redirect::Policy::none())
-                            .build()
-                        else {
-                            return;
-                        };
-                        while let Ok(event) = rx.recv() {
-                            let payload = serde_json::json!({
-                                "timestamp": event.timestamp,
-                                "kind": event.kind,
-                                "detail": event.detail,
-                                "prev": event.prev,
-                                "hash": event.hash,
-                                "line": event.line,
-                            });
-                            let body = match serde_json::to_vec(&payload) {
-                                Ok(body) => body,
-                                Err(_) => continue,
-                            };
-                            let mut request = client
-                                .post(&config.url)
-                                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                                .header("X-QAXON-Audit-Hash", &event.hash)
-                                .header("X-QAXON-Audit-Prev", &event.prev)
-                                .body(body.clone());
-                            if let Some(token) = config.token.as_deref() {
-                                request = request.bearer_auth(token);
-                            }
-                            if let Ok(key_path) = std::env::var("QAXON_AUDIT_HMAC_KEY_FILE") {
-                                if let Ok(key) = std::fs::read(key_path) {
-                                    let key = key.strip_suffix(b"\n").unwrap_or(&key);
-                                    let key = key.strip_suffix(b"\r").unwrap_or(key);
-                                    if !key.is_empty() {
-                                        let hmac_key =
-                                            ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
-                                        let tag = ring::hmac::sign(&hmac_key, &body);
-                                        request = request.header(
-                                            "X-QAXON-Audit-Signature",
-                                            hex_bytes(tag.as_ref()),
-                                        );
-                                    }
-                                }
-                            }
-                            match request.send().await {
-                                Ok(response) if response.status().is_success() => {}
-                                Ok(response) => {
-                                    tracing::warn!(
-                                        target: "qaxon_audit",
-                                        event = "audit_remote_rejected",
-                                        status = %response.status()
-                                    );
-                                }
-                                Err(error) => {
-                                    tracing::warn!(
-                                        target: "qaxon_audit",
-                                        event = "audit_remote_failed",
-                                        detail = %error
-                                    );
-                                }
+                    let Ok(client) = reqwest::Client::builder()
+                        .timeout(config.timeout)
+                        .connect_timeout(config.timeout.min(Duration::from_secs(2)))
+                        .redirect(reqwest::redirect::Policy::none())
+                        .build()
+                    else {
+                        return;
+                    };
+                    let mut queue: std::collections::VecDeque<RemoteAuditEvent> =
+                        config
+                            .spool_file
+                            .as_deref()
+                            .map(|path| load_remote_audit_spool(path, config.spool_max_events))
+                            .unwrap_or_default();
+                    let persist = |queue: &std::collections::VecDeque<RemoteAuditEvent>| {
+                        if let Some(path) = config.spool_file.as_deref() {
+                            if let Err(error) = save_remote_audit_spool(path, queue) {
+                                tracing::warn!(
+                                    target: "qaxon_audit",
+                                    event = "audit_remote_spool_failed",
+                                    detail = %error
+                                );
                             }
                         }
-                    });
+                    };
+                    let mut backoff_ms = 100u64;
+                    let mut ack_pending = false;
+                    loop {
+                        // Drain newly produced events without blocking the retry loop.
+                        let mut changed = ack_pending;
+                        ack_pending = false;
+                        while let Ok(event) = rx.try_recv() {
+                            queue.push_back(event);
+                            changed = true;
+                        }
+                        while queue.len() > config.spool_max_events {
+                            queue.pop_front();
+                            tracing::warn!(
+                                target: "qaxon_audit",
+                                event = "audit_remote_spool_overflow",
+                                detail = "dropped oldest remote audit event from bounded spool"
+                            );
+                        }
+                        if changed {
+                            persist(&queue);
+                        }
+                        if queue.is_empty() {
+                            match rx.recv() {
+                                Ok(event) => {
+                                    queue.push_back(event);
+                                    persist(&queue);
+                                    continue;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let event = queue.front().cloned().expect("queue is non-empty");
+                        match runtime.block_on(send_remote_audit_event(&client, &config, &event)) {
+                            Ok(()) => {
+                                queue.pop_front();
+                                backoff_ms = 100;
+                                persist(&queue);
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    target: "qaxon_audit",
+                                    event = "audit_remote_failed",
+                                    detail = %format!(
+                                        "{} ({} event(s) queued; retrying in {} ms)",
+                                        error,
+                                        queue.len(),
+                                        backoff_ms
+                                    )
+                                );
+                                // Wait with bounded backoff, continuing to spool
+                                // newly generated events while the endpoint recovers.
+                                let deadline = Instant::now() + Duration::from_millis(backoff_ms);
+                                loop {
+                                    let now = Instant::now();
+                                    if now >= deadline {
+                                        break;
+                                    }
+                                    match rx.recv_timeout(deadline.saturating_duration_since(now)) {
+                                        Ok(event) => {
+                                            queue.push_back(event);
+                                            while queue.len() > config.spool_max_events {
+                                                queue.pop_front();
+                                                tracing::warn!(
+                                                    target: "qaxon_audit",
+                                                    event = "audit_remote_spool_overflow",
+                                                    detail = "dropped oldest remote audit event from bounded spool"
+                                                );
+                                            }
+                                            ack_pending = true;
+                                        }
+                                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                            persist(&queue);
+                                            return;
+                                        }
+                                    }
+                                }
+                                if ack_pending {
+                                    persist(&queue);
+                                    ack_pending = false;
+                                }
+                                backoff_ms = (backoff_ms.saturating_mul(2))
+                                    .min(config.retry_max_ms);
+                            }
+                        }
+                    }
                 });
             if spawn.is_err() {
                 tracing::warn!(target: "qaxon_audit", event = "audit_remote_thread_failed");
@@ -3806,7 +4650,6 @@ fn remote_audit_sender() -> Option<&'static std::sync::mpsc::SyncSender<RemoteAu
         })
         .as_ref()
 }
-
 pub fn audit_event(kind: &str, detail: &str) {
     tracing::warn!(target: "qaxon_audit", event = kind, detail = detail);
     let timestamp = SystemTime::now()
@@ -3823,20 +4666,26 @@ pub fn audit_event(kind: &str, detail: &str) {
         (hash, prev, line)
     };
     if let Some(sender) = remote_audit_sender() {
-        let _ = sender.try_send(RemoteAuditEvent {
-            line,
-            hash,
-            prev,
-            timestamp: timestamp as u64,
-            kind: clean_kind,
-            detail: clean_detail,
-        });
+        if sender
+            .try_send(RemoteAuditEvent {
+                line,
+                hash,
+                prev,
+                timestamp: timestamp as u64,
+                kind: clean_kind,
+                detail: clean_detail,
+            })
+            .is_err()
+        {
+            tracing::warn!(target: "qaxon_audit", event = "audit_remote_queue_full");
+        }
     }
 }
 
 /// Verify the hash/HMAC chain of an audit log written by [`audit_event`].
 /// Returns the number of verified lines.
 pub fn verify_audit_log(path: &Path) -> Result<u64, String> {
+    audit_hmac_key()?;
     let bytes = std::fs::read(path)
         .map_err(|error| format!("read audit log {}: {error}", path.display()))?;
     let text = std::str::from_utf8(&bytes)
@@ -3890,12 +4739,27 @@ pub fn verify_audit_log(path: &Path) -> Result<u64, String> {
     Ok(count)
 }
 
-/// Returns true when TLS trust material is configured for this process.
+/// Returns true when TLS trust/identity configuration is present for this
+/// process.
+///
+/// This is a cheap environment-only check and deliberately does not load or
+/// parse keys (which would invoke external signer self-tests). A malformed or
+/// incomplete configured TLS environment still returns `true`: callers then
+/// attempt to build credentials and fail closed on the concrete error rather
+/// than silently treating the process as unauthenticated zero-config mode.
 pub fn tls_configured() -> bool {
-    match TlsCredentials::from_env(None) {
-        Ok(credentials) => credentials.is_some(),
-        Err(_) => true,
-    }
+    let any_nonempty = |name: &str| env_nonempty(name).is_some();
+    any_nonempty("QAXON_TLS_CA_FILE")
+        || any_nonempty("QAXON_TLS_CERT_FILE")
+        || any_nonempty("QAXON_TLS_KEY_FILE")
+        || any_nonempty("QAXON_TLS_PINNED_SHA256")
+        || any_nonempty("QAXON_TLS_KEY_PROVIDER")
+        || any_nonempty("QAXON_EXTERNAL_SIGNER_CMD")
+        || any_nonempty("QAXON_TLS_CRL_FILE")
+        || any_nonempty("QAXON_TLS_OCSP_RESPONSE_FILE")
+        || env_flag("QAXON_TLS_REQUIRE_OCSP")
+        || env_flag("QAXON_TLS_ONLINE_REVOCATION")
+        || any_nonempty("ROS_SECURITY_KEYSTORE")
 }
 
 /// Periodic successful-handshake reauthentication interval for long-lived TLS
@@ -4526,6 +5390,7 @@ struct PermissionGrant {
 }
 
 impl PermissionGrant {
+    #[cfg(test)]
     fn allows(&self, domain: u32, dds_topic: &str, direction: AclDirection, now: i64) -> bool {
         let partitions = dds_partitions();
         let data_tags = dds_data_tags();
@@ -4614,6 +5479,81 @@ impl ProtectionKind {
     fn requires_encryption(self) -> bool {
         matches!(self, Self::Encrypt | Self::EncryptWithOriginAuthentication)
     }
+
+    /// Combine two applicable protection requirements conservatively: every
+    /// independently required property (authentication, encryption, origin
+    /// authentication) must remain required after merging.
+    fn combine(self, other: Self) -> Self {
+        let encryption = self.requires_encryption() || other.requires_encryption();
+        let authentication = self.requires_authentication() || other.requires_authentication();
+        let origin = matches!(
+            self,
+            Self::EncryptWithOriginAuthentication | Self::SignWithOriginAuthentication
+        ) || matches!(
+            other,
+            Self::EncryptWithOriginAuthentication | Self::SignWithOriginAuthentication
+        );
+        match (encryption, authentication) {
+            (true, _) if origin => Self::EncryptWithOriginAuthentication,
+            (true, true) => Self::EncryptWithOriginAuthentication,
+            (true, false) => Self::Encrypt,
+            (false, true) if origin => Self::SignWithOriginAuthentication,
+            (false, true) => Self::Sign,
+            (false, false) => Self::None,
+        }
+    }
+}
+
+fn combine_protection_kind(slot: &mut Option<ProtectionKind>, value: Option<ProtectionKind>) {
+    if let Some(value) = value {
+        *slot = Some(match *slot {
+            Some(existing) => existing.combine(value),
+            None => value,
+        });
+    }
+}
+
+#[derive(Clone, Debug)]
+struct GovernanceDomainRule {
+    domains: Vec<DomainRule>,
+    allow_unauthenticated: bool,
+    require_join_access_control: bool,
+    discovery_protection_kind: Option<ProtectionKind>,
+    liveliness_protection_kind: Option<ProtectionKind>,
+    rtps_protection_kind: Option<ProtectionKind>,
+    topic_rules: Vec<TopicAccessRule>,
+}
+
+impl GovernanceDomainRule {
+    fn contains_domain(&self, domain: u32) -> bool {
+        self.domains.iter().any(|rule| rule.contains(domain))
+    }
+
+    fn accepts_domain(&self, domain: u32) -> bool {
+        self.contains_domain(domain)
+            && !self.allow_unauthenticated
+            && self.require_join_access_control
+    }
+
+    fn validate_protection(&self, dds_topic: Option<&str>) -> Result<(), String> {
+        for kind in [
+            self.discovery_protection_kind,
+            self.liveliness_protection_kind,
+            self.rtps_protection_kind,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            governance_protection_supported(kind)?;
+        }
+        for rule in &self.topic_rules {
+            if dds_topic.is_some_and(|topic| !rule.matches(topic)) {
+                continue;
+            }
+            rule.validate_protection()?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -4656,6 +5596,10 @@ struct Governance {
     liveliness_protection_kind: Option<ProtectionKind>,
     rtps_protection_kind: Option<ProtectionKind>,
     topic_rules: Vec<TopicAccessRule>,
+    /// Per-domain_rule parsed requirements, used so one permissive or
+    /// differently-protected rule for another domain cannot weaken or break a
+    /// domain matched by a different rule.
+    domain_rules: Vec<GovernanceDomainRule>,
 }
 
 fn governance_transport_authenticated() -> bool {
@@ -4727,6 +5671,14 @@ impl TopicAccessRule {
 
 impl Governance {
     fn accepts_domain(&self, domain: u32) -> bool {
+        if !self.domain_rules.is_empty() {
+            let matching: Vec<&GovernanceDomainRule> = self
+                .domain_rules
+                .iter()
+                .filter(|rule| rule.contains_domain(domain))
+                .collect();
+            return !matching.is_empty() && matching.iter().all(|rule| rule.accepts_domain(domain));
+        }
         self.domains.iter().any(|rule| rule.contains(domain))
             && !self.allow_unauthenticated
             && self.require_join_access_control
@@ -4735,6 +5687,14 @@ impl Governance {
     fn validate_protection(&self, domain: u32, dds_topic: Option<&str>) -> Result<(), String> {
         if !self.accepts_domain(domain) {
             return Err(format!("governance does not accept ROS domain {domain}"));
+        }
+        if !self.domain_rules.is_empty() {
+            for rule in &self.domain_rules {
+                if rule.contains_domain(domain) {
+                    rule.validate_protection(dds_topic)?;
+                }
+            }
+            return Ok(());
         }
         for kind in [
             self.discovery_protection_kind,
@@ -4839,6 +5799,19 @@ fn keystore_fingerprint(path: &Path) -> Result<[u8; 32], String> {
         Ok(())
     }
     collect(&path.join("enclaves"), &mut entries)?;
+    if let Some(trust_path) = env_nonempty("QAXON_PQ_CA_TRUST_FILE") {
+        let candidate = PathBuf::from(&trust_path);
+        if candidate.is_file() {
+            let digest = std::fs::read(&candidate)
+                .map(|bytes| sha256_fingerprint(&bytes))
+                .unwrap_or_else(|_| {
+                    let mut missing = [0u8; 32];
+                    missing[0] = 0xff;
+                    missing
+                });
+            entries.push((candidate, digest));
+        }
+    }
     for relative in [
         "public/permissions_ca.cert.pem",
         "public/ca.cert.pem",
@@ -4982,11 +5955,48 @@ fn verify_smime_signed_file(
     }
     ensure_certificate_current(&signer_der)
         .map_err(|error| format!("permissions CA certificate for {label} is invalid: {error}"))?;
-    if verified != canonicalize_crlf(unsigned) {
+    let canonical = canonicalize_crlf(unsigned);
+    if verified != canonical {
         return Err(format!(
             "{label} does not match the signed content in {}",
             signed_path.display()
         ));
+    }
+    let pq_trust = crate::pq::sros2_pq_trust_configured();
+    let pq_required = crate::pq::sros2_pq_required();
+    if pq_trust || pq_required {
+        if !pq_trust {
+            return Err(format!(
+                "QAXON_PQ_REQUIRE_KEYSTORE=1 requires QAXON_PQ_CA_TRUST_FILE pins for {label}"
+            ));
+        }
+        let sidecar_path = signed_path.with_extension("pqsig");
+        let sidecar = std::fs::read(&sidecar_path).map_err(|error| {
+            format!(
+                "missing ML-DSA sidecar assertion {} for {label}: {error}",
+                sidecar_path.display()
+            )
+        })?;
+        if sidecar.is_empty() || sidecar.len() > 64 * 1024 {
+            return Err(format!(
+                "ML-DSA sidecar assertion {} is empty or too large",
+                sidecar_path.display()
+            ));
+        }
+        let allowed = crate::pq::trusted_sros2_pq_keys_for_ca(&signer_der)?;
+        if allowed.is_empty() {
+            return Err(format!(
+                "QAXON_PQ_CA_TRUST_FILE has no ML-DSA key pinned for the permissions CA signing {label}"
+            ));
+        }
+        let smime_bytes = std::fs::read(signed_path).map_err(|error| {
+            format!(
+                "reread signed {label} {} for ML-DSA assertion: {error}",
+                signed_path.display()
+            )
+        })?;
+        crate::pq::verify_sros2_cms_sidecar(label, &canonical, &smime_bytes, &sidecar, &allowed)
+            .map_err(|error| format!("ML-DSA SROS2 CMS assertion failed for {label}: {error}"))?;
     }
     Ok(verified)
 }
@@ -5309,13 +6319,38 @@ impl Keystore {
         })
     }
 
-    /// Check one enclave's permission for a DDS topic and direction.
+    /// Check one enclave's permission for a DDS topic and direction using the
+    /// current process's DDS partition/data-tag environment.
     pub fn allows(
         &self,
         enclave: &str,
         domain_id: u32,
         dds_topic: &str,
         direction: AclDirection,
+    ) -> bool {
+        let partitions = dds_partitions();
+        let data_tags = dds_data_tags();
+        self.allows_with_context(
+            enclave,
+            domain_id,
+            dds_topic,
+            direction,
+            &partitions,
+            &data_tags,
+        )
+    }
+
+    /// Check one enclave's permission using explicit endpoint metadata. The
+    /// daemon/broker use this with per-endpoint partitions and data tags
+    /// propagated through SHM/graph sync instead of the host process's env.
+    pub fn allows_with_context(
+        &self,
+        enclave: &str,
+        domain_id: u32,
+        dds_topic: &str,
+        direction: AclDirection,
+        partitions: &[String],
+        data_tags: &HashMap<String, String>,
     ) -> bool {
         self.maybe_reload();
         let state = self.state.read().unwrap();
@@ -5345,7 +6380,7 @@ impl Keystore {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
-        grant.allows(domain_id, dds_topic, direction, now)
+        grant.allows_in_context(domain_id, dds_topic, direction, partitions, data_tags, now)
     }
 
     /// Whether a DDS topic is visible to an enclave in either direction.
@@ -5597,7 +6632,7 @@ impl EnclavePolicy {
     }
 }
 
-fn validate_enclave_name(enclave: &str) -> Result<(), String> {
+pub(crate) fn validate_enclave_name(enclave: &str) -> Result<(), String> {
     if enclave.trim().is_empty() {
         return Ok(());
     }
@@ -5655,7 +6690,7 @@ pub fn dds_topic_for_label(label: &str) -> String {
     }
 }
 
-fn enclave_dir(keystore: &Path, enclave: &str) -> PathBuf {
+pub(crate) fn enclave_dir(keystore: &Path, enclave: &str) -> PathBuf {
     let normalized = normalize_enclave(enclave);
     let relative = normalized.trim_start_matches('/');
     let enclaves = keystore.join("enclaves");
@@ -5675,6 +6710,58 @@ fn read_bounded_xml_bytes(path: &Path, label: &str) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|error| format!("read {label} {}: {error}", path.display()))
 }
 
+fn parse_xml_bool(label: &str, value: &str) -> Result<bool, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" => Ok(true),
+        "false" | "0" => Ok(false),
+        other => Err(format!("invalid boolean '{other}' for governance {label}")),
+    }
+}
+
+fn validate_governance_element(parent: Option<&str>, name: &str) -> Result<(), String> {
+    let allowed = match parent {
+        None => matches!(name, "dds"),
+        Some("dds") => matches!(name, "domain_access_rules"),
+        Some("domain_access_rules") => matches!(name, "domain_rule"),
+        Some("domain_rule") => matches!(
+            name,
+            "domains"
+                | "allow_unauthenticated_participants"
+                | "enable_join_access_control"
+                | "discovery_protection_kind"
+                | "liveliness_protection_kind"
+                | "rtps_protection_kind"
+                | "topic_access_rules"
+        ),
+        Some("domains") => matches!(name, "id" | "min" | "max"),
+        Some("topic_access_rules") => matches!(name, "topic_rule"),
+        Some("topic_rule") => matches!(
+            name,
+            "topic_expression"
+                | "enable_discovery_protection"
+                | "enable_liveliness_protection"
+                | "enable_read_access_control"
+                | "enable_write_access_control"
+                | "metadata_protection_kind"
+                | "liveliness_protection_kind"
+                | "readability_protection_kind"
+                | "topic_protection_kind"
+                | "data_protection_kind"
+        ),
+        _ => false,
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(format!(
+            "unsupported governance.xml element <{name}> under {}",
+            parent
+                .map(|p| format!("<{p}>"))
+                .unwrap_or_else(|| "root".to_string())
+        ))
+    }
+}
+
 fn parse_governance(xml: &str) -> Result<Governance, String> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
@@ -5683,39 +6770,87 @@ fn parse_governance(xml: &str) -> Result<Governance, String> {
     let mut result = Governance::default();
     let mut in_domain_rule = false;
     let mut in_topic_rule = false;
-    let mut rule = Governance::default();
+    let mut rule = GovernanceDomainRule {
+        domains: Vec::new(),
+        allow_unauthenticated: false,
+        require_join_access_control: false,
+        discovery_protection_kind: None,
+        liveliness_protection_kind: None,
+        rtps_protection_kind: None,
+        topic_rules: Vec::new(),
+    };
     let mut topic_rule = TopicAccessRule::default();
+    let mut saw_topic_expression = false;
     let mut min_value: Option<u32> = None;
     let mut max_value: Option<u32> = None;
     let mut saw_rule = false;
     let mut root_seen = false;
+    let mut saw_domain_access_rules = false;
 
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 let name = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
+                let parent = stack.last().map(String::as_str);
+                validate_governance_element(parent, &name)?;
+                if stack.len() >= 16 {
+                    return Err("governance.xml nesting is too deep".into());
+                }
                 if stack.is_empty() {
-                    if name != "dds" {
-                        return Err("governance.xml root element must be <dds>".into());
-                    }
                     root_seen = true;
+                }
+                if name == "domain_access_rules" {
+                    if saw_domain_access_rules {
+                        return Err(
+                            "governance.xml has multiple domain_access_rules sections".into()
+                        );
+                    }
+                    saw_domain_access_rules = true;
                 }
                 stack.push(name.clone());
                 if name == "domain_rule" {
                     in_domain_rule = true;
-                    rule = Governance::default();
+                    rule = GovernanceDomainRule {
+                        domains: Vec::new(),
+                        allow_unauthenticated: false,
+                        require_join_access_control: false,
+                        discovery_protection_kind: None,
+                        liveliness_protection_kind: None,
+                        rtps_protection_kind: None,
+                        topic_rules: Vec::new(),
+                    };
                     min_value = None;
                     max_value = None;
                 }
-                if name == "topic_rule" && in_domain_rule {
+                if name == "topic_rule" {
                     in_topic_rule = true;
                     topic_rule = TopicAccessRule::default();
+                    saw_topic_expression = false;
                 }
             }
             Ok(Event::End(e)) => {
                 let name = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
+                if stack.pop().as_deref() != Some(name.as_str()) {
+                    return Err(format!(
+                        "misnested governance.xml closing element </{name}>"
+                    ));
+                }
+                if name == "domains" {
+                    if let Some(min) = min_value.take() {
+                        let max = max_value.take().unwrap_or(min);
+                        if max < min {
+                            return Err(format!(
+                                "governance domain range max {max} is less than min {min}"
+                            ));
+                        }
+                        rule.domains.push(DomainRule::Range { min, max });
+                    }
+                    if max_value.is_some() {
+                        return Err("governance domain max without min".into());
+                    }
+                }
                 if name == "topic_rule" && in_topic_rule {
-                    if topic_rule.topic_expression.is_empty() {
+                    if !saw_topic_expression || topic_rule.topic_expression.is_empty() {
                         return Err("governance topic_rule has no topic_expression".into());
                     }
                     if glob::Pattern::new(&topic_rule.topic_expression).is_err() {
@@ -5726,6 +6861,7 @@ fn parse_governance(xml: &str) -> Result<Governance, String> {
                     }
                     rule.topic_rules.push(topic_rule);
                     topic_rule = TopicAccessRule::default();
+                    saw_topic_expression = false;
                     in_topic_rule = false;
                 }
                 if name == "domain_rule" && in_domain_rule {
@@ -5735,141 +6871,150 @@ fn parse_governance(xml: &str) -> Result<Governance, String> {
                     if let Some(min) = min_value.take() {
                         rule.domains.push(DomainRule::Range {
                             min,
-                            max: max_value.unwrap_or(min),
+                            max: max_value.take().unwrap_or(min),
                         });
+                    }
+                    if max_value.take().is_some() {
+                        return Err("governance domain max without min".into());
                     }
                     if rule.domains.is_empty() {
                         return Err("governance domain_rule has no domains".into());
                     }
                     if !saw_rule {
-                        result = rule.clone();
+                        result.domains = rule.domains.clone();
+                        result.allow_unauthenticated = rule.allow_unauthenticated;
+                        result.require_join_access_control = rule.require_join_access_control;
+                        result.discovery_protection_kind = rule.discovery_protection_kind;
+                        result.liveliness_protection_kind = rule.liveliness_protection_kind;
+                        result.rtps_protection_kind = rule.rtps_protection_kind;
+                        result.topic_rules = rule.topic_rules.clone();
                         saw_rule = true;
                     } else {
-                        // Multiple rules: accept a domain only if every rule
-                        // that lists it requires authenticated access control.
                         result.domains.extend(rule.domains.iter().cloned());
                         result.allow_unauthenticated |= rule.allow_unauthenticated;
                         result.require_join_access_control &= rule.require_join_access_control;
-                        // Conservatively require every protection kind present
-                        // in any overlapping rule.
-                        for (slot, value) in [
-                            (
-                                &mut result.discovery_protection_kind,
-                                rule.discovery_protection_kind,
-                            ),
-                            (
-                                &mut result.liveliness_protection_kind,
-                                rule.liveliness_protection_kind,
-                            ),
-                            (&mut result.rtps_protection_kind, rule.rtps_protection_kind),
-                        ] {
-                            if slot.is_none() {
-                                *slot = value;
-                            }
-                        }
+                        combine_protection_kind(
+                            &mut result.discovery_protection_kind,
+                            rule.discovery_protection_kind,
+                        );
+                        combine_protection_kind(
+                            &mut result.liveliness_protection_kind,
+                            rule.liveliness_protection_kind,
+                        );
+                        combine_protection_kind(
+                            &mut result.rtps_protection_kind,
+                            rule.rtps_protection_kind,
+                        );
                         result.topic_rules.extend(rule.topic_rules.iter().cloned());
                     }
+                    result.domain_rules.push(rule.clone());
                     in_domain_rule = false;
                 }
-                stack.pop();
             }
             Ok(Event::Text(text)) => {
-                if in_domain_rule && !stack.is_empty() {
-                    let current_element = stack.last().map(String::as_str).unwrap_or("");
-                    let value = text
-                        .unescape()
-                        .map_err(|error| format!("invalid governance XML text: {error}"))?
-                        .trim()
-                        .to_string();
-                    let protection_target =
-                        (in_topic_rule || in_domain_rule).then_some(current_element);
-                    match current_element {
-                        "topic_expression" if in_topic_rule => {
-                            topic_rule.topic_expression = value;
-                        }
-                        "enable_discovery_protection" if in_topic_rule => {
-                            topic_rule.enable_discovery_protection =
-                                matches!(value.to_ascii_lowercase().as_str(), "true" | "1");
-                        }
-                        "enable_liveliness_protection" if in_topic_rule => {
-                            topic_rule.enable_liveliness_protection =
-                                matches!(value.to_ascii_lowercase().as_str(), "true" | "1");
-                        }
-                        "enable_read_access_control" if in_topic_rule => {
-                            topic_rule.enable_read_access_control =
-                                matches!(value.to_ascii_lowercase().as_str(), "true" | "1");
-                        }
-                        "enable_write_access_control" if in_topic_rule => {
-                            topic_rule.enable_write_access_control =
-                                matches!(value.to_ascii_lowercase().as_str(), "true" | "1");
-                        }
-                        "metadata_protection_kind" if in_topic_rule => {
-                            topic_rule.metadata_protection_kind =
-                                Some(ProtectionKind::parse(&value)?);
-                        }
-                        "liveliness_protection_kind" if in_topic_rule => {
-                            topic_rule.liveliness_protection_kind =
-                                Some(ProtectionKind::parse(&value)?);
-                        }
-                        "readability_protection_kind" if in_topic_rule => {
-                            topic_rule.readability_protection_kind =
-                                Some(ProtectionKind::parse(&value)?);
-                        }
-                        "topic_protection_kind" if in_topic_rule => {
-                            topic_rule.topic_protection_kind = Some(ProtectionKind::parse(&value)?);
-                        }
-                        "data_protection_kind" if in_topic_rule => {
-                            topic_rule.data_protection_kind = Some(ProtectionKind::parse(&value)?);
-                        }
-                        "discovery_protection_kind"
-                            if protection_target.is_some() && !in_topic_rule =>
-                        {
-                            rule.discovery_protection_kind = Some(ProtectionKind::parse(&value)?);
-                        }
-                        "liveliness_protection_kind"
-                            if protection_target.is_some() && !in_topic_rule =>
-                        {
-                            rule.liveliness_protection_kind = Some(ProtectionKind::parse(&value)?);
-                        }
-                        "rtps_protection_kind" if protection_target.is_some() && !in_topic_rule => {
-                            rule.rtps_protection_kind = Some(ProtectionKind::parse(&value)?);
-                        }
-                        "id" if in_domain_rule && !in_topic_rule => {
-                            let domain = value
+                let value = text
+                    .unescape()
+                    .map_err(|error| format!("invalid governance XML text: {error}"))?
+                    .trim()
+                    .to_string();
+                if value.is_empty() {
+                    buf.clear();
+                    continue;
+                }
+                if stack.is_empty() {
+                    return Err("governance.xml has text outside the root element".into());
+                }
+                let current = stack.last().map(String::as_str).unwrap_or("");
+                let parent = stack
+                    .get(stack.len().saturating_sub(2))
+                    .map(String::as_str)
+                    .unwrap_or("");
+                if !in_domain_rule {
+                    return Err(format!(
+                        "unexpected text for governance element <{current}> outside domain_rule"
+                    ));
+                }
+                match (parent, current) {
+                    ("domains", "id") => {
+                        let domain = value
+                            .parse::<u32>()
+                            .map_err(|_| format!("invalid governance domain id '{value}'"))?;
+                        rule.domains.push(DomainRule::Id(domain));
+                    }
+                    ("domains", "min") => {
+                        min_value = Some(
+                            value
                                 .parse::<u32>()
-                                .map_err(|_| format!("invalid governance domain id '{value}'"))?;
-                            rule.domains.push(DomainRule::Id(domain));
-                        }
-                        "min" => {
-                            min_value =
-                                Some(value.parse::<u32>().map_err(|_| {
-                                    format!("invalid governance domain min '{value}'")
-                                })?);
-                        }
-                        "max" => {
-                            max_value =
-                                Some(value.parse::<u32>().map_err(|_| {
-                                    format!("invalid governance domain max '{value}'")
-                                })?);
-                        }
-                        "allow_unauthenticated_participants" => {
-                            rule.allow_unauthenticated =
-                                matches!(value.to_ascii_lowercase().as_str(), "true" | "1");
-                        }
-                        "enable_join_access_control" => {
-                            rule.require_join_access_control =
-                                matches!(value.to_ascii_lowercase().as_str(), "true" | "1");
-                        }
-                        _ => {}
+                                .map_err(|_| format!("invalid governance domain min '{value}'"))?,
+                        );
+                    }
+                    ("domains", "max") => {
+                        max_value = Some(
+                            value
+                                .parse::<u32>()
+                                .map_err(|_| format!("invalid governance domain max '{value}'"))?,
+                        );
+                    }
+                    ("domain_rule", "allow_unauthenticated_participants") => {
+                        rule.allow_unauthenticated = parse_xml_bool(current, &value)?;
+                    }
+                    ("domain_rule", "enable_join_access_control") => {
+                        rule.require_join_access_control = parse_xml_bool(current, &value)?;
+                    }
+                    ("domain_rule", "discovery_protection_kind") => {
+                        rule.discovery_protection_kind = Some(ProtectionKind::parse(&value)?);
+                    }
+                    ("domain_rule", "liveliness_protection_kind") => {
+                        rule.liveliness_protection_kind = Some(ProtectionKind::parse(&value)?);
+                    }
+                    ("domain_rule", "rtps_protection_kind") => {
+                        rule.rtps_protection_kind = Some(ProtectionKind::parse(&value)?);
+                    }
+                    ("topic_rule", "topic_expression") => {
+                        topic_rule.topic_expression = value;
+                        saw_topic_expression = true;
+                    }
+                    ("topic_rule", "enable_discovery_protection") => {
+                        topic_rule.enable_discovery_protection = parse_xml_bool(current, &value)?;
+                    }
+                    ("topic_rule", "enable_liveliness_protection") => {
+                        topic_rule.enable_liveliness_protection = parse_xml_bool(current, &value)?;
+                    }
+                    ("topic_rule", "enable_read_access_control") => {
+                        topic_rule.enable_read_access_control = parse_xml_bool(current, &value)?;
+                    }
+                    ("topic_rule", "enable_write_access_control") => {
+                        topic_rule.enable_write_access_control = parse_xml_bool(current, &value)?;
+                    }
+                    ("topic_rule", "metadata_protection_kind") => {
+                        topic_rule.metadata_protection_kind = Some(ProtectionKind::parse(&value)?);
+                    }
+                    ("topic_rule", "liveliness_protection_kind") => {
+                        topic_rule.liveliness_protection_kind =
+                            Some(ProtectionKind::parse(&value)?);
+                    }
+                    ("topic_rule", "readability_protection_kind") => {
+                        topic_rule.readability_protection_kind =
+                            Some(ProtectionKind::parse(&value)?);
+                    }
+                    ("topic_rule", "topic_protection_kind") => {
+                        topic_rule.topic_protection_kind = Some(ProtectionKind::parse(&value)?);
+                    }
+                    ("topic_rule", "data_protection_kind") => {
+                        topic_rule.data_protection_kind = Some(ProtectionKind::parse(&value)?);
+                    }
+                    _ => {
+                        return Err(format!(
+                            "unexpected text for governance element <{current}> under <{parent}>"
+                        ));
                     }
                 }
             }
             Ok(Event::Empty(e)) => {
-                // Empty domain_rule is invalid; empty other tags can be ignored.
                 let name = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
-                if name == "domain_rule" {
-                    return Err("empty governance domain_rule".into());
-                }
+                return Err(format!(
+                    "governance.xml contains empty element <{name}>; refusing incomplete policy"
+                ));
             }
             Ok(Event::Eof) => break,
             Err(error) => return Err(format!("parse governance.xml: {error}")),
@@ -5877,12 +7022,14 @@ fn parse_governance(xml: &str) -> Result<Governance, String> {
         }
         buf.clear();
     }
-    if !root_seen || !saw_rule {
+    if !stack.is_empty() {
+        return Err("governance.xml has unclosed elements".into());
+    }
+    if !root_seen || !saw_domain_access_rules || !saw_rule {
         return Err("governance.xml contains no domain_access_rules".into());
     }
     Ok(result)
 }
-
 fn load_governance(keystore: &Path, permissions_ca: &[Vec<u8>]) -> Result<Governance, String> {
     let governance_path = keystore.join("enclaves/governance.xml");
     let signed_governance = keystore.join("enclaves/governance.p7s");
@@ -5941,6 +7088,41 @@ fn parse_datetime_utc(value: &str) -> Option<i64> {
     Some(days * 86400 + hour * 3600 + minute * 60 + second)
 }
 
+fn validate_permissions_element(parent: Option<&str>, name: &str) -> Result<(), String> {
+    let allowed = match parent {
+        None => matches!(name, "dds"),
+        Some("dds") => matches!(name, "permissions"),
+        Some("permissions") => matches!(name, "grant"),
+        Some("grant") => matches!(
+            name,
+            "subject_name" | "validity" | "allow_rule" | "deny_rule" | "default"
+        ),
+        Some("validity") => matches!(name, "not_before" | "not_after"),
+        Some("allow_rule") | Some("deny_rule") => {
+            matches!(name, "domains" | "publish" | "subscribe")
+        }
+        Some("domains") => matches!(name, "id" | "min" | "max"),
+        Some("publish") | Some("subscribe") => {
+            matches!(name, "topics" | "partitions" | "data_tags")
+        }
+        Some("topics") => matches!(name, "topic"),
+        Some("partitions") => matches!(name, "partition"),
+        Some("data_tags") => matches!(name, "tag"),
+        Some("tag") => matches!(name, "name" | "value"),
+        _ => false,
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(format!(
+            "unsupported permissions.xml element <{name}> under {}",
+            parent
+                .map(|p| format!("<{p}>"))
+                .unwrap_or_else(|| "root".to_string())
+        ))
+    }
+}
+
 fn parse_permissions_xml_str(xml: &str) -> Result<Vec<PermissionGrant>, String> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
@@ -5964,14 +7146,12 @@ fn parse_permissions_xml_str(xml: &str) -> Result<Vec<PermissionGrant>, String> 
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 let name = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
+                validate_permissions_element(stack.last().map(String::as_str), &name)?;
                 if stack.is_empty() {
-                    if name != "dds" {
-                        return Err(format!(
-                            "permissions.xml {}: root element must be <dds>",
-                            "root"
-                        ));
-                    }
                     root_seen = true;
+                }
+                if stack.len() >= 16 {
+                    return Err("permissions.xml nesting is too deep".into());
                 }
                 stack.push(name.clone());
                 match name.as_str() {
@@ -6018,6 +7198,11 @@ fn parse_permissions_xml_str(xml: &str) -> Result<Vec<PermissionGrant>, String> 
             }
             Ok(Event::End(e)) => {
                 let name = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
+                if stack.last().map(String::as_str) != Some(name.as_str()) {
+                    return Err(format!(
+                        "misnested permissions.xml closing element </{name}>"
+                    ));
+                }
                 match name.as_str() {
                     "validity" => in_validity = false,
                     "partitions" => in_partitions = false,
@@ -6183,6 +7368,12 @@ fn parse_permissions_xml_str(xml: &str) -> Result<Vec<PermissionGrant>, String> 
                         }
                     }
                 }
+            }
+            Ok(Event::Empty(e)) => {
+                let name = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
+                return Err(format!(
+                    "permissions.xml contains empty element <{name}>; refusing incomplete policy"
+                ));
             }
             Ok(Event::Eof) => break,
             Err(error) => return Err(format!("parse permissions.xml: {error}")),
@@ -7254,5 +8445,198 @@ mod tests {
         assert_eq!(interests[0].hosts, vec![7]);
         assert_eq!(interests[0].topic_hash, hash);
         let _ = ShmDiscovery::destroy(&shm_name);
+    }
+
+    #[test]
+    fn governance_and_permissions_reject_unknown_xml_elements() {
+        let unknown_governance = governance_xml(0, true, false).replace(
+            "</domain_rule>",
+            "<unsupported_rule>true</unsupported_rule></domain_rule>",
+        );
+        assert!(parse_governance(&unknown_governance).is_err());
+        let unknown_permissions = permissions_xml("/a", "rt/a").replace(
+            "</grant>",
+            "<unsupported_grant_extension>x</unsupported_grant_extension></grant>",
+        );
+        assert!(parse_permissions_xml_str(&unknown_permissions).is_err());
+        assert!(parse_governance(&governance_xml(0, true, false).replace(
+            "<enable_join_access_control>true</enable_join_access_control>",
+            "<enable_join_access_control>not-a-bool</enable_join_access_control>"
+        ))
+        .is_err());
+    }
+
+    #[test]
+    fn governance_multi_rule_merges_protection_conservatively_per_domain() {
+        let xml = r#"<dds><domain_access_rules>
+            <domain_rule><domains><id>0</id></domains><allow_unauthenticated_participants>false</allow_unauthenticated_participants><enable_join_access_control>true</enable_join_access_control><discovery_protection_kind>SIGN</discovery_protection_kind></domain_rule>
+            <domain_rule><domains><id>0</id></domains><allow_unauthenticated_participants>false</allow_unauthenticated_participants><enable_join_access_control>false</enable_join_access_control><discovery_protection_kind>ENCRYPT</discovery_protection_kind></domain_rule>
+            <domain_rule><domains><id>1</id></domains><allow_unauthenticated_participants>false</allow_unauthenticated_participants><enable_join_access_control>true</enable_join_access_control></domain_rule>
+        </domain_access_rules></dds>"#;
+        let governance = parse_governance(xml).unwrap();
+        assert_eq!(
+            governance.discovery_protection_kind,
+            Some(ProtectionKind::EncryptWithOriginAuthentication),
+            "overlapping SIGN + ENCRYPT rules must conservatively require encryption and origin authentication"
+        );
+        // Domain 0 has one rule disabling join access control, so domain 0 is
+        // rejected; domain 1's own permissive rule is unaffected by domain 0.
+        assert!(!governance.accepts_domain(0));
+        assert!(governance.accepts_domain(1));
+    }
+
+    #[test]
+    fn control_signature_helpers_accept_rsa_pss_and_ed25519() {
+        // Ed25519 signs the message directly (verify_oneshot path).
+        let ed = PKey::generate_ed25519().unwrap();
+        let ed_public = PKey::public_key_from_der(&ed.public_key_to_der().unwrap()).unwrap();
+        let mut ed_signer = Signer::new_without_digest(&ed).unwrap();
+        let ed_sig = ed_signer
+            .sign_oneshot_to_vec(b"ed25519 control message")
+            .unwrap();
+        verify_control_signature(&ed_public, b"ed25519 control message", &ed_sig).unwrap();
+        assert!(verify_control_signature(&ed_public, b"different", &ed_sig).is_err());
+
+        // RSA control signatures use RSA-PSS/SHA-256 with digest-length salt.
+        let rsa = openssl::rsa::Rsa::generate(2048).unwrap();
+        let rsa_key = PKey::from_rsa(rsa).unwrap();
+        let rsa_public = PKey::public_key_from_der(&rsa_key.public_key_to_der().unwrap()).unwrap();
+        let mut rsa_signer = Signer::new(MessageDigest::sha256(), &rsa_key).unwrap();
+        rsa_signer
+            .set_rsa_padding(openssl::rsa::Padding::PKCS1_PSS)
+            .unwrap();
+        rsa_signer
+            .set_rsa_pss_saltlen(openssl::sign::RsaPssSaltlen::DIGEST_LENGTH)
+            .unwrap();
+        rsa_signer.update(b"rsa control message").unwrap();
+        let rsa_sig = rsa_signer.sign_to_vec().unwrap();
+        verify_control_signature(&rsa_public, b"rsa control message", &rsa_sig).unwrap();
+        assert!(verify_control_signature(&rsa_public, b"tampered", &rsa_sig).is_err());
+    }
+
+    #[test]
+    fn broker_planner_uses_per_endpoint_partitions_and_data_tags() {
+        use crate::broker::planner::derive_interests_authorized;
+        use crate::daemon::discovery_shm::{ShmDiscovery, TopicEntry};
+        use std::sync::atomic::Ordering;
+        let suffix = format!(
+            "{}_{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        );
+        let topic = format!("/qaxon_dds_meta_{suffix}");
+        let dds = dds_topic_name(&topic);
+        let hash = partitioned_fxhash_for(&topic, &["robot_1".to_string()]);
+        let shm_name = format!("/qaxon_dds_meta_planner_{suffix}");
+        let _ = ShmDiscovery::destroy(&shm_name);
+        let shm = ShmDiscovery::create(&shm_name, 4, 0).unwrap();
+        let make_entry = || {
+            let mut entry = TopicEntry {
+                hash,
+                ..Default::default()
+            };
+            entry.topic_name[..topic.len()].copy_from_slice(topic.as_bytes());
+            entry.topic_type[..4].copy_from_slice(b"test");
+            entry.set_dds_partitions(&["robot_1".to_string()]).unwrap();
+            let mut tags = HashMap::new();
+            tags.insert("zone".to_string(), "alpha".to_string());
+            entry.set_dds_data_tags(&tags).unwrap();
+            entry
+        };
+        {
+            let table = shm.node_table_mut();
+            let local_pub = &mut table[0];
+            local_pub.state.store(2, Ordering::Release);
+            local_pub.domain_id = 0;
+            local_pub.daemon_origin = 0;
+            local_pub.node_id = 101;
+            local_pub.pub_count = 1;
+            local_pub.published_topics[0] = make_entry();
+            local_pub.node_enclave[..4].copy_from_slice(b"/pub");
+
+            let remote_sub = &mut table[1];
+            remote_sub.state.store(2, Ordering::Release);
+            remote_sub.domain_id = 0;
+            remote_sub.daemon_origin = 7;
+            remote_sub.node_id = 201;
+            remote_sub.sub_count = 1;
+            remote_sub.subscribed_topics[0] = make_entry();
+            remote_sub.node_enclave[..4].copy_from_slice(b"/sub");
+        }
+        let dir = temp_dir("planner_dds_meta");
+        let pub_xml = permissions_xml_rules("/pub", &[&dds], &[]);
+        let sub_xml = format!(
+            r#"<dds><permissions><grant name="/sub"><subject_name>CN=/sub</subject_name><validity><not_before>2020-01-01T00:00:00</not_before><not_after>2099-01-01T00:00:00</not_after></validity><allow_rule><domains><id>0</id></domains><subscribe><topics><topic>{dds}</topic></topics><partitions><partition>robot_*</partition></partitions><data_tags><tag><name>zone</name><value>a*</value></tag></data_tags></subscribe></allow_rule><default>DENY</default></grant></permissions></dds>"#
+        );
+        write_keystore_xml(&dir.0, "", &[("/pub", pub_xml), ("/sub", sub_xml)]);
+        let ks = Keystore::from_path(&dir.0).unwrap();
+        let interests = derive_interests_authorized(&shm, 0, Some(&ks));
+        assert_eq!(interests.len(), 1);
+        assert_eq!(interests[0].hosts, vec![7]);
+        // Changing only the remote endpoint's propagated data tag must revoke
+        // the relay even though the process environment still matches.
+        {
+            let table = shm.node_table_mut();
+            let mut tags = HashMap::new();
+            tags.insert("zone".to_string(), "beta".to_string());
+            table[1].subscribed_topics[0]
+                .set_dds_data_tags(&tags)
+                .unwrap();
+        }
+        assert!(
+            derive_interests_authorized(&shm, 0, Some(&ks)).is_empty(),
+            "per-endpoint data-tag mismatch must deny the broker relay"
+        );
+        let _ = ShmDiscovery::destroy(&shm_name);
+    }
+
+    #[test]
+    fn remote_audit_spool_persists_bounded_queue() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("audit_spool");
+        let path = dir.0.join("remote.spool");
+        let make = |n: u64| RemoteAuditEvent {
+            line: format!("line-{n}"),
+            hash: format!("hash-{n}"),
+            prev: format!("prev-{n}"),
+            timestamp: n,
+            kind: "test".into(),
+            detail: format!("detail-{n}"),
+        };
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back(make(1));
+        queue.push_back(make(2));
+        save_remote_audit_spool(&path, &queue).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let loaded = load_remote_audit_spool(&path, 10);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].line, "line-1");
+        assert_eq!(loaded[1].line, "line-2");
+        let bounded = load_remote_audit_spool(&path, 1);
+        assert_eq!(bounded.len(), 1);
+        assert_eq!(bounded[0].line, "line-2");
+        std::fs::write(&path, b"not json\n").unwrap();
+        assert!(load_remote_audit_spool(&path, 10).is_empty());
+    }
+
+    #[test]
+    fn audit_hmac_key_file_requires_strict_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("audit_hmac_perm");
+        let path = dir.0.join("audit.key");
+        std::fs::write(&path, [0x42u8; 32]).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            read_private_key_bytes(&path, "audit HMAC key file").is_err(),
+            "audit HMAC keys must reject group/world-readable permissions"
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            read_private_key_bytes(&path, "audit HMAC key file").unwrap(),
+            vec![0x42u8; 32]
+        );
     }
 }

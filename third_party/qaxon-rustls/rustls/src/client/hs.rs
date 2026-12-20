@@ -316,7 +316,8 @@ fn emit_client_hello_for_retry(
             .iter()
             .any(|skxg| skxg.usable_for_version(ProtocolVersion::TLSv1_3));
         exts.preshared_key_modes = Some(PskKeyExchangeModes {
-            psk: !has_groups && config.external_psk.is_some(),
+            // QAXON never offers legacy psk_ke; external PSKs require psk_dhe_ke.
+            psk: false,
             psk_dhe: has_groups,
         });
     }

@@ -348,18 +348,52 @@ fn shm_encryption_opt_out_key_hardening_and_audit_log() {
         "unsigned raw QKD control must be rejected by default"
     );
     std::env::set_var("QAXON_QKD_CONTROL_KEY_FILE", &qkd_control_key);
+    std::env::set_var("QAXON_QKD_CONTROL_ALLOWED_SENDERS", "7,9");
+    qaxon_core::qkd::clear_qkd_control_replay_cache();
     let control = qaxon_core::qkd::encode_qkd_control(7, b"\x51payload").unwrap();
     assert_eq!(
         qaxon_core::qkd::decode_qkd_control(&control).unwrap(),
         (b"\x51payload".to_vec(), 7)
     );
+    assert!(
+        qaxon_core::qkd::decode_qkd_control(&control)
+            .unwrap_err()
+            .contains("replay"),
+        "replayed QKD control datagram must be rejected"
+    );
     let mut tampered_control = control.clone();
     let last = tampered_control.len() - 1;
     tampered_control[last] ^= 0x01;
     assert!(qaxon_core::qkd::decode_qkd_control(&tampered_control).is_err());
+    // A correctly HMAC-authenticated but stale timestamp must fail freshness.
+    let base_len = control.len() - 33;
+    let mut stale = control.clone();
+    let stale_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .saturating_sub(100_000);
+    stale[16..24].copy_from_slice(&stale_ts.to_le_bytes());
+    let hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &[0x5au8; 32]);
+    let tag = ring::hmac::sign(&hmac_key, &stale[..base_len]);
+    stale[base_len + 1..].copy_from_slice(tag.as_ref());
+    assert!(
+        qaxon_core::qkd::decode_qkd_control(&stale)
+            .unwrap_err()
+            .contains("freshness"),
+        "stale QKD control datagram must be rejected"
+    );
+    let outsider = qaxon_core::qkd::encode_qkd_control(42, b"\x51payload").unwrap();
+    assert!(
+        qaxon_core::qkd::decode_qkd_control(&outsider)
+            .unwrap_err()
+            .contains("ALLOWED_SENDERS"),
+        "HMAC sender identity outside the allow-list must be rejected"
+    );
     assert!(qaxon_core::qkd::decode_qkd_control(b"raw-unsigned")
         .unwrap_err()
         .contains("unauthenticated"));
+    std::env::remove_var("QAXON_QKD_CONTROL_ALLOWED_SENDERS");
     std::env::remove_var("QAXON_QKD_CONTROL_KEY_FILE");
     std::env::set_var("QAXON_QKD_ALLOW_UNAUTHENTICATED_CONTROL", "1");
     assert_eq!(

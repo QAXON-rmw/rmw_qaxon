@@ -20,13 +20,17 @@ shared-memory protection. The exact claims and residual limits are documented in
   optional `messages10` envelope). Peer authentication comes from the PSK with
   forward secrecy; no certificate-only or plaintext fallback exists.
   Pre-session key-announcement/ACK/error datagrams require a TLS/ML-DSA
-  signature or shared HMAC key (`QAXON_QKD_CONTROL_KEY_FILE`) and reject
-  unsigned/tampered input. Production SAE profiles are validated and provisioned
-  with `qaxon_qkd_provision`; beta profiles are marked simulator-only and can be
+  signature or shared HMAC key (`QAXON_QKD_CONTROL_KEY_FILE` plus
+  `QAXON_QKD_CONTROL_ALLOWED_SENDERS`) and reject unsigned, stale, replayed,
+  tampered, or sender-spoofed input (v2 timestamps/nonces and replay cache).
+  SAE certificates must chain to the QKD CA and carry `id-kp-clientAuth` EKU;
+  TLS external PSKs require `psk_dhe_ke` and never fall back to `psk_ke`.
+  Production SAE profiles are validated and provisioned with
+  `qaxon_qkd_provision`; beta profiles are marked simulator-only and can be
   rejected with `QAXON_QKD_REQUIRE_PRODUCTION=1`.
 - **Daemon and graph-sync identity.** Daemon ids are derived from certificate
   fingerprints when TLS is configured. Broker HELLO, TCP/TLS links, and
-  `QXSYNC02` graph-sync frames verify the claimed daemon id against the
+  `QXSYNC03` graph-sync frames verify the claimed daemon id against the
   authenticated peer identity. Graph sync rejects legacy frames, replays,
   out-of-order sequences, and origin mismatches. UDP discovery HELLOs are
   certificate-signed and verified when TLS is configured (or HMAC-authenticated
@@ -39,11 +43,14 @@ shared-memory protection. The exact claims and residual limits are documented in
   `QAXON_TLS_OCSP_RESPONSE_FILE`; clients validate it and can require it with
   `QAXON_TLS_REQUIRE_OCSP=1` (including signed discovery HELLOs).
   `QAXON_TLS_ONLINE_REVOCATION=1` fetches CRL distribution points and AIA OCSP
-  responses with single-flight, bounded timeouts, positive/negative caches, and
-  SSRF URL/IP filtering (opt-in private targets); it fails closed without valid
-  material. `QAXON_OCSP_RESPONDER_LISTEN` hosts a bounded OCSP HTTP responder
-  from a CA index, and authenticated UDP/file revocation pushes invalidate
-  active links. `qaxon_daemon`, `qaxon_broker`, broker TCP/TLS links, and direct
+  responses with single-flight background workers, bounded handshake budget,
+  positive/negative caches, pinned resolved IPs against DNS rebinding, URL count
+  caps, and SSRF URL/IP filtering (opt-in private targets); it fails closed
+  without valid material. `QAXON_OCSP_RESPONDER_LISTEN` hosts a bounded OCSP
+  HTTP responder from a CA index with responder key/ownership, key-match,
+  chain/EKU validation and single-binder daemon/broker coordination.
+  Authenticated UDP/file revocation pushes with bounded datagrams, sender
+  pinning, retry/ACK handling invalidate active links. `qaxon_daemon`, `qaxon_broker`, broker TCP/TLS links, and direct
   session/bulk TLS contexts reload trust material on inotify events (with poll
   fallback); changed/rejected reloads close tracked connections and force
   re-authentication, malformed/removed reloads fail closed, and
@@ -56,11 +63,17 @@ shared-memory protection. The exact claims and residual limits are documented in
   `QAXON_STRICT_KEY_PERMISSIONS=1`), encrypted PKCS#8 keys and inline whitespace
   passphrases are supported, encrypted/plain keystore keys derive identical SHM
   keys, and keystore CN validation is enforced during session and
-  daemon/broker TLS credential loading. External HSM/TPM/PKCS#11 bridges use
-  `QAXON_TLS_KEY_PROVIDER` + `QAXON_EXTERNAL_SIGNER_CMD` with startup
-  certificate-key self-tests. Private-PKI enrollment/renewal uses
-  `QAXON_PKI_ENROLL_URL` with CSR, chain/CN/key-match verification, and atomic
-  installation.
+  daemon/broker TLS credential loading; daemon startup validates signed
+  governance/permissions for its enclave and domain. Parsed TLS credentials are
+  cached by configuration/file fingerprint so maintenance loops do not re-run
+  external signer self-tests. Native PKCS#11 signing is available through
+  `QAXON_TLS_KEY_PROVIDER=pkcs11`/`hsm` + `QAXON_PKCS11_MODULE` (PIN/session
+  lifecycle, EC/RSA-PSS/Ed25519); other HSM/TPM wrappers use
+  `QAXON_EXTERNAL_SIGNER_CMD` with startup certificate-key self-tests.
+  Private-PKI enrollment/renewal uses `QAXON_PKI_ENROLL_URL` with direct CSR
+  POST or RFC 7030 EST, SAN/EKU/chain/key-match/CRL validation, locked
+  transactional installation with rollback, and keystore enclave
+  auto-enrollment.
 - **SROS2 keystore and permissions.** Standard `ros2 security` keystores are
   loaded per enclave. `governance.xml`/`governance.p7s` and
   `permissions.xml`/`permissions.p7s` are verified with OpenSSL CMS against the
@@ -70,10 +83,13 @@ shared-memory protection. The exact claims and residual limits are documented in
   enclaves), and local SHM ring attach (creator and attacher). Named DDS
   partitions (`QAXON_DDS_PARTITION`) are enforced against `<partitions>` and
   mixed into topic/service hashes; static `<data_tags>` (`QAXON_DDS_DATA_TAGS`)
-  are evaluated; governance protection kinds (domain and topic metadata,
-  liveliness, readability, topic/data kinds, read/write access-control flags)
-  are parsed and fail closed when unavailable. Legacy QAXON ACL environment
-  variables layer on top.
+  are evaluated per endpoint using metadata stored in SHM and propagated in
+  `QXSYNC03` graph sync (and exposed through graph RPC endpoint info);
+  governance protection kinds (domain and topic metadata, liveliness,
+  readability, topic/data kinds, read/write access-control flags) are parsed
+  and fail closed when unavailable, with conservative multi-rule combination
+  and unknown XML element rejection. Legacy QAXON ACL environment variables
+  layer on top.
 - **Local SHM protection.** Payload spans, creator enclave/direction metadata
   (layout v7), and per-slot timestamps/source QoS/GIDs are sealed with
   ChaCha20-Poly1305 or AES-256-GCM by default. Structural header fields remain
@@ -84,15 +100,20 @@ shared-memory protection. The exact claims and residual limits are documented in
 - **Audit events.** Rejected peers, graph-sync rejections, failed reloads,
   insecure key permissions, and permission denials are logged through tracing
   and optional `QAXON_AUDIT_LOG`. Local audit lines are hash/HMAC-chained and
-  verifiable; `QAXON_AUDIT_REMOTE_URL` anchors chained events asynchronously to
-  an authenticated HTTPS endpoint.
+  verifiable (strict `0600` HMAC key validation); `QAXON_AUDIT_REMOTE_URL`
+  anchors chained events asynchronously with bounded retry/backoff, HTTP 2xx
+  acknowledgement, and an optional durable bounded spool file.
 - **Post-quantum signatures.** Optional composite ML-DSA-65 signatures
   (AWS-LC FIPS 204) protect discovery HELLOs and revocation pushes alongside the
   classical certificate signature; public keys are pinned per daemon id in
-  `QAXON_PQ_TRUST_FILE`, and `QAXON_PQ_REQUIRE=1` rejects classical-only
-  control messages.
+  `QAXON_PQ_TRUST_FILE` (multiple pins per daemon support overlap key
+  rollover), optional pinned ML-DSA SROS2 CMS sidecars (`permissions.pqsig`,
+  `governance.pqsig` via `QAXON_PQ_CA_TRUST_FILE`), and `QAXON_PQ_REQUIRE=1`
+  rejects classical-only control messages (with
+  `QAXON_PQ_REQUIRE_KEYSTORE=1` requiring CMS sidecars).
 - **Protocol compatibility.** Graph sync and broker framing changes are gated by
-  `GATEWAY_VERSION=7`; mixed gateway versions fail closed.
+  `GATEWAY_VERSION=7`; graph sync uses `QXSYNC03` frames carrying per-endpoint
+  DDS metadata, and mixed versions fail closed.
 - **Validation.** Rust unit/integration tests, `security_env`, `security_tls`,
   the live `security_test.sh` SROS2 keystore validation, and expanded stress
   scenarios cover delta CRLs, online revocation, hosted OCSP responder, push
@@ -115,12 +136,14 @@ shared-memory protection. The exact claims and residual limits are documented in
   CertificateVerify signatures still depend on the classical OpenSSL/rustls/
   webpki stack. A fully post-quantum certificate chain requires ML-DSA-capable
   CA tooling and stable rustls/webpki certificate-signature support.
-- **External hardware/service boundaries.** QAXON's HSM/TPM/PKCS#11 bridge
-  protocol, startup self-test, OCSP responder hosting, PKI enrollment/renewal,
-  and SAE profile provisioning are implemented, but physical devices, production
-  CA/KME services, TPM/HSM drivers, physical QKD hardware, and separately
-  provisioned SAE secrets are deployment components. Pinned-only mode without an
-  issuer chain cannot validate CRL/OCSP and fails closed.
+- **External hardware/service boundaries.** QAXON's native PKCS#11 provider,
+  external HSM/TPM command bridge, startup self-tests, OCSP responder hosting,
+  PKI enrollment/renewal (CSR POST and EST), and SAE profile provisioning are
+  implemented, but physical devices, production CA/KME services (including ACME
+  and SCEP services/clients), TPM device drivers, physical QKD hardware, and
+  separately provisioned SAE secrets are deployment components. Pinned-only mode
+  without an issuer chain cannot validate CRL/OCSP and fails closed.
+  Certificate-transparency checking is not implemented.
 - **Hard same-UID enclave isolation.** Same-UID processes can read keystore keys,
   map rings, and override the enclave selector; metadata is encrypted and key
   files can be mode/ownership checked, but mutually hostile same-user processes

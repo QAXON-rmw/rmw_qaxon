@@ -14,6 +14,7 @@ pub mod events;
 pub mod filter;
 /// Graph cache for topic/service/node registry.
 pub mod graph_cache;
+mod hsm;
 /// Local shared-memory pub/sub transport.
 pub mod local;
 /// Private-PKI OCSP responder hosting.

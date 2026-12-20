@@ -310,8 +310,14 @@ pub fn validate_sae_credentials(
     use openssl::pkey::PKey;
     use openssl::x509::X509;
     let cert_pem = read_secret_file(cert_path, "QKD SAE certificate")?;
-    let cert = X509::from_pem(&cert_pem)
+    let cert_chain = X509::stack_from_pem(&cert_pem)
         .map_err(|error| format!("parse QKD SAE certificate {}: {error}", cert_path.display()))?;
+    let cert = cert_chain.first().ok_or_else(|| {
+        format!(
+            "QKD SAE certificate {} contains no certificates",
+            cert_path.display()
+        )
+    })?;
     let now = openssl::asn1::Asn1Time::days_from_now(0)
         .map_err(|error| format!("read current time: {error}"))?;
     if cert
@@ -346,13 +352,54 @@ pub fn validate_sae_credentials(
             "QKD SAE certificate CN '{cn}' does not match local SAE id '{expected_sae_id}'"
         ));
     }
-    if let Some(ca_path) = ca_cert {
+    let Some(usage) = cert.extended_key_usage() else {
+        return Err(
+            "QKD SAE certificate is missing an ExtendedKeyUsage extension with id-kp-clientAuth"
+                .into(),
+        );
+    };
+    if !usage.contains(openssl::x509::X509ExtendedKeyUsage::SSL_CLIENT) {
+        return Err(
+            "QKD SAE certificate ExtendedKeyUsage does not permit TLS client authentication".into(),
+        );
+    }
+    let ca_path = ca_cert.ok_or_else(|| {
+        "QKD SAE certificate chain validation requires a QKD CA bundle".to_string()
+    })?;
+    {
         let ca_pem = read_secret_file(ca_path, "QKD CA certificate")?;
-        let certs = openssl::x509::X509::stack_from_pem(&ca_pem)
+        let ca_certs = X509::stack_from_pem(&ca_pem)
             .map_err(|error| format!("invalid QKD CA bundle {}: {error}", ca_path.display()))?;
-        if certs.is_empty() {
+        if ca_certs.is_empty() {
             return Err(format!(
                 "QKD CA certificate {} contains no certificates",
+                ca_path.display()
+            ));
+        }
+        let mut store_builder = openssl::x509::store::X509StoreBuilder::new()
+            .map_err(|error| format!("create QKD SAE verify store: {error}"))?;
+        for ca in &ca_certs {
+            store_builder
+                .add_cert(ca.clone())
+                .map_err(|error| format!("add QKD CA certificate: {error}"))?;
+        }
+        let store = store_builder.build();
+        let mut chain =
+            openssl::stack::Stack::new().map_err(|error| format!("create QKD chain: {error}"))?;
+        for extra in cert_chain.iter().skip(1) {
+            chain
+                .push(extra.clone())
+                .map_err(|error| format!("push QKD SAE chain certificate: {error}"))?;
+        }
+        let mut ctx = openssl::x509::X509StoreContext::new()
+            .map_err(|error| format!("create QKD SAE verify context: {error}"))?;
+        let verified = ctx
+            .init(&store, cert, &chain, |ctx| ctx.verify_cert())
+            .map_err(|error| format!("verify QKD SAE certificate chain: {error}"))?;
+        if !verified {
+            return Err(format!(
+                "QKD SAE certificate {} does not verify against CA bundle {}",
+                cert_path.display(),
                 ca_path.display()
             ));
         }
@@ -1950,8 +1997,11 @@ impl Drop for QkdDaemonManager {
 }
 
 /// Authentication envelope for pre-session QKD discovery control datagrams.
-pub const QKD_CONTROL_MAGIC: &[u8; 8] = b"\x9aQKDCTL1";
-const QKD_CONTROL_HEADER_LEN: usize = 8 + 8 + 2;
+/// Version 2 carries a timestamp and random nonce so captured datagrams cannot
+/// be replayed indefinitely.
+pub const QKD_CONTROL_MAGIC: &[u8; 8] = b"\x9aQKDCTL2";
+const QKD_CONTROL_HEADER_LEN: usize = 8 + 8 + 8 + 16 + 2;
+const QKD_CONTROL_NONCE_LEN: usize = 16;
 const QKD_CONTROL_AUTH_NONE: u8 = 0;
 const QKD_CONTROL_AUTH_TLS: u8 = 1;
 const QKD_CONTROL_AUTH_HMAC: u8 = 2;
@@ -1971,8 +2021,81 @@ fn qkd_control_key() -> Result<Option<Vec<u8>>, String> {
     Ok(Some(bytes.to_vec()))
 }
 
+fn qkd_control_allowed_senders() -> Result<Option<Vec<u64>>, String> {
+    let raw = match std::env::var("QAXON_QKD_CONTROL_ALLOWED_SENDERS")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+    {
+        Some(raw) => raw,
+        None => return Ok(None),
+    };
+    let mut senders = Vec::new();
+    for token in raw
+        .split([',', ';', ' '])
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    {
+        let id = token.parse::<u64>().map_err(|_| {
+            format!("invalid QAXON_QKD_CONTROL_ALLOWED_SENDERS daemon id '{token}'")
+        })?;
+        if id == 0 {
+            return Err("QAXON_QKD_CONTROL_ALLOWED_SENDERS must not contain daemon id 0".into());
+        }
+        if !senders.contains(&id) {
+            senders.push(id);
+        }
+    }
+    if senders.is_empty() {
+        return Err("QAXON_QKD_CONTROL_ALLOWED_SENDERS contains no daemon ids".into());
+    }
+    Ok(Some(senders))
+}
+
 fn qkd_control_allow_unauthenticated() -> bool {
     env_bool("QAXON_QKD_ALLOW_UNAUTHENTICATED_CONTROL", false)
+}
+
+fn qkd_control_max_skew_secs() -> u64 {
+    std::env::var("QAXON_QKD_CONTROL_MAX_SKEW_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(300)
+        .clamp(30, 3600)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct QkdControlReplayKey {
+    sender: u64,
+    nonce: [u8; QKD_CONTROL_NONCE_LEN],
+}
+
+fn qkd_control_replay_cache(
+) -> &'static Mutex<std::collections::HashMap<QkdControlReplayKey, std::time::Instant>> {
+    static CACHE: std::sync::OnceLock<
+        Mutex<std::collections::HashMap<QkdControlReplayKey, std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Clear the QKD control anti-replay cache (test helper).
+pub fn clear_qkd_control_replay_cache() {
+    qkd_control_replay_cache().lock().unwrap().clear();
+}
+
+fn record_qkd_control_nonce(sender: u64, nonce: [u8; QKD_CONTROL_NONCE_LEN]) -> Result<(), String> {
+    let ttl = Duration::from_secs(qkd_control_max_skew_secs().saturating_mul(2).max(120));
+    let mut cache = qkd_control_replay_cache().lock().unwrap();
+    cache.retain(|_, seen| seen.elapsed() < ttl);
+    if cache.len() > 8192 {
+        return Err("QKD control replay cache is full".into());
+    }
+    let key = QkdControlReplayKey { sender, nonce };
+    if cache.contains_key(&key) {
+        return Err("QKD control datagram replay detected".into());
+    }
+    cache.insert(key, std::time::Instant::now());
+    Ok(())
 }
 
 /// Validate that this QKD process has authentication material for pre-session
@@ -1982,25 +2105,51 @@ pub fn validate_control_auth_config() -> Result<(), String> {
     if crate::security_config::tls_hello_auth_payload(b"qaxon-qkd-control-probe")?.is_some() {
         return Ok(());
     }
-    if qkd_control_key()?.is_some() || qkd_control_allow_unauthenticated() {
+    if qkd_control_key()?.is_some() {
+        if qkd_control_allowed_senders()?.is_none() {
+            return Err(
+                "QKD control HMAC authentication requires QAXON_QKD_CONTROL_ALLOWED_SENDERS so peer identities cannot be spoofed".into(),
+            );
+        }
+        return Ok(());
+    }
+    if qkd_control_allow_unauthenticated() {
         return Ok(());
     }
     Err(
-        "QKD pre-session control datagrams require TLS credentials, QAXON_QKD_CONTROL_KEY_FILE, or explicit QAXON_QKD_ALLOW_UNAUTHENTICATED_CONTROL=1 for simulator tests"
+        "QKD pre-session control datagrams require TLS credentials, QAXON_QKD_CONTROL_KEY_FILE (+ QAXON_QKD_CONTROL_ALLOWED_SENDERS), or explicit QAXON_QKD_ALLOW_UNAUTHENTICATED_CONTROL=1 for simulator tests"
             .into(),
     )
 }
 
 /// Wrap a QKD bootstrap control payload (key announcement/ACK/error) in an
-/// authenticated envelope. Uses the configured TLS certificate signature when
-/// available, otherwise HMAC-SHA256 with `QAXON_QKD_CONTROL_KEY_FILE`.
+/// authenticated, freshness-protected envelope. Uses the configured TLS
+/// certificate signature when available, otherwise HMAC-SHA256 with
+/// `QAXON_QKD_CONTROL_KEY_FILE`.
 pub fn encode_qkd_control(sender_daemon_id: u64, payload: &[u8]) -> Result<Vec<u8>, String> {
+    if sender_daemon_id == 0 {
+        return Err("QKD control sender daemon id must not be 0".into());
+    }
     if payload.is_empty() || payload.len() > MAX_QKD_CONTROL_PAYLOAD {
         return Err("QKD control payload is empty or too large".into());
     }
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    if timestamp == 0 {
+        return Err("system clock is unavailable for QKD control timestamp".into());
+    }
+    use ring::rand::SecureRandom as _;
+    let mut nonce = [0u8; QKD_CONTROL_NONCE_LEN];
+    ring::rand::SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| "generate QKD control nonce failed".to_string())?;
     let mut base = Vec::with_capacity(QKD_CONTROL_HEADER_LEN + payload.len());
     base.extend_from_slice(QKD_CONTROL_MAGIC);
     base.extend_from_slice(&sender_daemon_id.to_le_bytes());
+    base.extend_from_slice(&timestamp.to_le_bytes());
+    base.extend_from_slice(&nonce);
     base.extend_from_slice(&(payload.len() as u16).to_le_bytes());
     base.extend_from_slice(payload);
     if let Some(auth) = crate::security_config::tls_hello_auth_payload(&base)? {
@@ -2042,7 +2191,16 @@ pub fn decode_qkd_control(data: &[u8]) -> Result<(Vec<u8>, u64), String> {
         return Err("truncated QKD control datagram".into());
     }
     let sender = u64::from_le_bytes(data[8..16].try_into().unwrap());
-    let len = u16::from_le_bytes([data[16], data[17]]) as usize;
+    if sender == 0 {
+        return Err("QKD control sender daemon id must not be 0".into());
+    }
+    let timestamp = u64::from_le_bytes(data[16..24].try_into().unwrap());
+    if timestamp == 0 {
+        return Err("QKD control datagram has no timestamp".into());
+    }
+    let mut nonce = [0u8; QKD_CONTROL_NONCE_LEN];
+    nonce.copy_from_slice(&data[24..40]);
+    let len = u16::from_le_bytes([data[40], data[41]]) as usize;
     if len == 0 || len > MAX_QKD_CONTROL_PAYLOAD || data.len() < QKD_CONTROL_HEADER_LEN + len + 1 {
         return Err("invalid QKD control payload length".into());
     }
@@ -2078,8 +2236,27 @@ pub fn decode_qkd_control(data: &[u8]) -> Result<(Vec<u8>, u64), String> {
             let hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key);
             ring::hmac::verify(&hmac_key, &data[..base_len], &data[base_len + 1..])
                 .map_err(|_| "invalid QKD control HMAC".to_string())?;
+            let allowed = qkd_control_allowed_senders()?.ok_or_else(|| {
+                "QKD control HMAC requires QAXON_QKD_CONTROL_ALLOWED_SENDERS".to_string()
+            })?;
+            if !allowed.contains(&sender) {
+                return Err(format!(
+                    "QKD control HMAC sender {sender} is not in QAXON_QKD_CONTROL_ALLOWED_SENDERS"
+                ));
+            }
         }
         _ => return Err("unknown QKD control authentication kind".into()),
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let skew = qkd_control_max_skew_secs();
+    if timestamp > now.saturating_add(skew) || now.saturating_sub(timestamp) > skew {
+        return Err("QKD control timestamp is outside the accepted freshness window".into());
+    }
+    if auth_kind != QKD_CONTROL_AUTH_NONE {
+        record_qkd_control_nonce(sender, nonce)?;
     }
     Ok((payload, sender))
 }
@@ -2213,16 +2390,27 @@ mod tests {
                 builder.set_serial_number(&serial).unwrap();
                 builder.set_subject_name(&name).unwrap();
                 builder.set_pubkey(&key).unwrap();
-                if let Some((ca_key, ca_cert)) = ca {
+                if let Some((_, ca_cert)) = ca {
                     builder.set_issuer_name(ca_cert.subject_name()).unwrap();
-                    builder.sign(ca_key, MessageDigest::sha256()).unwrap();
+                    builder
+                        .append_extension(
+                            openssl::x509::extension::ExtendedKeyUsage::new()
+                                .client_auth()
+                                .build()
+                                .unwrap(),
+                        )
+                        .unwrap();
                 } else {
                     builder.set_issuer_name(&name).unwrap();
                     let bc = BasicConstraints::new().critical().ca().build().unwrap();
                     builder.append_extension(bc).unwrap();
-                    let ku = KeyUsage::new().critical().key_cert_sign().build().unwrap();
+                    let ku = KeyUsage::new()
+                        .critical()
+                        .key_cert_sign()
+                        .crl_sign()
+                        .build()
+                        .unwrap();
                     builder.append_extension(ku).unwrap();
-                    builder.sign(&key, MessageDigest::sha256()).unwrap();
                 }
                 builder
                     .set_not_before(&Asn1Time::from_unix(now - 3600).unwrap())
@@ -2230,6 +2418,11 @@ mod tests {
                 builder
                     .set_not_after(&Asn1Time::from_unix(now + 3600).unwrap())
                     .unwrap();
+                if let Some((ca_key, _)) = ca {
+                    builder.sign(ca_key, MessageDigest::sha256()).unwrap();
+                } else {
+                    builder.sign(&key, MessageDigest::sha256()).unwrap();
+                }
                 (key, builder.build())
             };
         let (ca_key, ca_cert) = make_cert("QKD Test CA", None);
@@ -2253,6 +2446,20 @@ mod tests {
         assert!(
             validate_sae_credentials(Some(&ca_path), &cert_path, &key_path, "sae-other", true)
                 .is_err()
+        );
+        let (_, other_ca) = make_cert("Other QKD CA", None);
+        let wrong_ca_path = root.join("wrong_ca.pem");
+        std::fs::write(&wrong_ca_path, other_ca.to_pem().unwrap()).unwrap();
+        assert!(
+            validate_sae_credentials(
+                Some(&wrong_ca_path),
+                &cert_path,
+                &key_path,
+                "sae-prod-1",
+                true
+            )
+            .is_err(),
+            "SAE certificate must chain to the configured QKD CA bundle"
         );
         let output = root.join("profile_out");
         provision_qkd_profile(

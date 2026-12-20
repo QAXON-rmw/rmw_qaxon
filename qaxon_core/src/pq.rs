@@ -179,12 +179,14 @@ fn decode_hex(value: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Load the pinned ML-DSA-65 public key for `daemon_id` from
+/// Load all pinned ML-DSA-65 public keys for `daemon_id` from
 /// `QAXON_PQ_TRUST_FILE`. Each non-comment line is
-/// `<daemon_id_decimal_or_0xhex> <hex-encoded-raw-public-key>`.
-pub fn trusted_pq_key_for_daemon(daemon_id: u64) -> Result<Option<Vec<u8>>, String> {
+/// `<daemon_id_decimal_or_0xhex> <hex-encoded-raw-public-key>`. Multiple
+/// lines for one daemon id are allowed so operators can roll over ML-DSA keys
+/// (pin new key alongside old, switch the signer, then remove the old pin).
+pub fn trusted_pq_keys_for_daemon(daemon_id: u64) -> Result<Vec<Vec<u8>>, String> {
     let Some(path) = env_nonempty("QAXON_PQ_TRUST_FILE") else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     let metadata =
         std::fs::metadata(&path).map_err(|error| format!("read PQ trust file {path}: {error}"))?;
@@ -193,7 +195,7 @@ pub fn trusted_pq_key_for_daemon(daemon_id: u64) -> Result<Option<Vec<u8>>, Stri
     }
     let text = std::fs::read_to_string(&path)
         .map_err(|error| format!("read PQ trust file {path}: {error}"))?;
-    let mut found = None;
+    let mut found = Vec::new();
     for (line_number, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -228,11 +230,146 @@ pub fn trusted_pq_key_for_daemon(daemon_id: u64) -> Result<Option<Vec<u8>>, Stri
         })?;
         let key = decode_hex(key_text)
             .map_err(|error| format!("PQ trust file line {}: {error}", line_number + 1))?;
-        if id == daemon_id {
-            found = Some(key);
+        if id == daemon_id && !found.iter().any(|existing| existing == &key) {
+            found.push(key);
         }
     }
     Ok(found)
+}
+
+/// Load the first pinned ML-DSA-65 public key for `daemon_id` (compatibility
+/// helper; verification attempts every key returned by
+/// [`trusted_pq_keys_for_daemon`]).
+pub fn trusted_pq_key_for_daemon(daemon_id: u64) -> Result<Option<Vec<u8>>, String> {
+    Ok(trusted_pq_keys_for_daemon(daemon_id)?.into_iter().next())
+}
+
+fn cms_pq_message(label: &str, xml: &[u8], p7s: &[u8]) -> Vec<u8> {
+    let mut message = Vec::new();
+    message.extend_from_slice(b"QAXON-SROS2-CMS-PQ-v1\0");
+    message.extend_from_slice(&(label.len() as u32).to_le_bytes());
+    message.extend_from_slice(label.as_bytes());
+    let xml_hash = crate::security_config::sha256_fingerprint(xml);
+    let p7s_hash = crate::security_config::sha256_fingerprint(p7s);
+    message.extend_from_slice(&xml_hash);
+    message.extend_from_slice(&p7s_hash);
+    message
+}
+
+/// Build an ML-DSA-65 sidecar assertion for a signed SROS2 CMS artifact
+/// (`permissions.p7s` / `governance.p7s`). It binds the artifact label, the
+/// canonical XML bytes, and the S/MIME signature bytes.
+pub fn sign_sros2_cms_sidecar(
+    signer: &PqSigner,
+    label: &str,
+    xml: &[u8],
+    p7s: &[u8],
+) -> Result<Vec<u8>, String> {
+    let message = cms_pq_message(label, xml, p7s);
+    let signature = signer.sign(&message)?;
+    let public_key = signer.public_key();
+    if public_key.len() > u16::MAX as usize || signature.len() > u16::MAX as usize {
+        return Err("ML-DSA-65 SROS2 CMS key or signature exceeds bounds".into());
+    }
+    let mut out = Vec::with_capacity(4 + public_key.len() + signature.len());
+    out.extend_from_slice(&(public_key.len() as u16).to_le_bytes());
+    out.extend_from_slice(public_key);
+    out.extend_from_slice(&(signature.len() as u16).to_le_bytes());
+    out.extend_from_slice(&signature);
+    Ok(out)
+}
+
+/// Returns true when an ML-DSA CA trust file is configured for SROS2 CMS
+/// sidecar assertions.
+pub fn sros2_pq_trust_configured() -> bool {
+    env_nonempty("QAXON_PQ_CA_TRUST_FILE").is_some()
+}
+
+/// Returns true when SROS2 CMS artifacts must carry an ML-DSA sidecar.
+pub fn sros2_pq_required() -> bool {
+    std::env::var("QAXON_PQ_REQUIRE_KEYSTORE")
+        .ok()
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Load pinned ML-DSA-65 public keys authorized for a permissions CA
+/// certificate from `QAXON_PQ_CA_TRUST_FILE`. Lines are
+/// `<sha256-of-CA-cert-hex> <ml-dsa-public-key-hex>` and may repeat for key
+/// rollover.
+pub fn trusted_sros2_pq_keys_for_ca(ca_der: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    let Some(path) = env_nonempty("QAXON_PQ_CA_TRUST_FILE") else {
+        return Ok(Vec::new());
+    };
+    let metadata = std::fs::metadata(&path)
+        .map_err(|error| format!("read PQ CA trust file {path}: {error}"))?;
+    if metadata.len() as usize > MAX_PQ_TRUST_FILE_BYTES {
+        return Err(format!("PQ CA trust file {path} is too large"));
+    }
+    let text = std::fs::read_to_string(&path)
+        .map_err(|error| format!("read PQ CA trust file {path}: {error}"))?;
+    let ca_fp = crate::security_config::sha256_fingerprint(ca_der);
+    let mut ca_hex = String::with_capacity(64);
+    for byte in ca_fp {
+        ca_hex.push_str(&format!("{byte:02x}"));
+    }
+    let mut keys = Vec::new();
+    for (line_number, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let ca_text = parts.next().ok_or_else(|| {
+            format!(
+                "PQ CA trust file line {} is missing CA fingerprint",
+                line_number + 1
+            )
+        })?;
+        let key_text = parts.next().ok_or_else(|| {
+            format!(
+                "PQ CA trust file line {} is missing public key",
+                line_number + 1
+            )
+        })?;
+        if parts.next().is_some() {
+            return Err(format!(
+                "PQ CA trust file line {} has trailing fields",
+                line_number + 1
+            ));
+        }
+        let ca_text = ca_text.strip_prefix("sha256:").unwrap_or(ca_text);
+        let key = decode_hex(key_text)
+            .map_err(|error| format!("PQ CA trust file line {}: {error}", line_number + 1))?;
+        if ca_text.eq_ignore_ascii_case(&ca_hex) && !keys.iter().any(|existing| existing == &key) {
+            keys.push(key);
+        }
+    }
+    Ok(keys)
+}
+
+/// Verify an ML-DSA-65 sidecar assertion for a signed SROS2 CMS artifact.
+pub fn verify_sros2_cms_sidecar(
+    label: &str,
+    xml: &[u8],
+    p7s: &[u8],
+    sidecar: &[u8],
+    allowed_public_keys: &[Vec<u8>],
+) -> Result<(), String> {
+    let (public_key, signature) = parse_composite_trailer(sidecar)?;
+    if !allowed_public_keys
+        .iter()
+        .any(|allowed| allowed.as_slice() == public_key)
+    {
+        return Err("SROS2 CMS ML-DSA public key is not pinned for this permissions CA".into());
+    }
+    let message = cms_pq_message(label, xml, p7s);
+    verify_ml_dsa_65(public_key, &message, signature)
 }
 
 fn composite_message(base: &[u8], classical_payload: &[u8]) -> Vec<u8> {
@@ -304,13 +441,17 @@ pub fn verify_composite_trailer(
         return Ok(());
     }
     let (public_key, signature) = parse_composite_trailer(trailer)?;
-    let Some(trusted) = trusted_pq_key_for_daemon(daemon_id)? else {
+    let trusted_keys = trusted_pq_keys_for_daemon(daemon_id)?;
+    if trusted_keys.is_empty() {
         return Err(format!(
             "no pinned ML-DSA-65 public key for daemon {daemon_id} in QAXON_PQ_TRUST_FILE"
         ));
-    };
-    if public_key != trusted.as_slice() {
-        return Err("ML-DSA-65 public key does not match the pinned key for this daemon".into());
+    }
+    if !trusted_keys
+        .iter()
+        .any(|trusted| trusted.as_slice() == public_key)
+    {
+        return Err("ML-DSA-65 public key does not match any pinned key for this daemon".into());
     }
     let message = composite_message(base, classical_payload);
     verify_ml_dsa_65(public_key, &message, signature)

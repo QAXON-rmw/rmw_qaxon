@@ -631,6 +631,7 @@ pub fn start_daemon_multicast_listener_authenticated(
                             | Some(&crate::qkd::MSG_QKD_KEY_ACK)
                             | Some(&crate::qkd::MSG_QKD_KEY_ERROR)
                             | Some(&crate::security_config::MSG_REVOCATION_PUSH)
+                            | Some(&crate::security_config::MSG_REVOCATION_PUSH_ACK)
                     ) || buf[..n].starts_with(crate::qkd::QKD_CONTROL_MAGIC)
                     {
                         let _ = qkd_tx.try_send(QkdControlMessage {
@@ -675,32 +676,80 @@ pub fn send_hello_multicast_all_interfaces(sockets: &[UdpSocket], hello: &HelloD
 
 /// Send an authenticated daemon control datagram (for example a revocation
 /// push) over multicast, limited broadcast, and each interface's directed
-/// broadcast address.
-pub fn send_control_all_interfaces(sockets: &[UdpSocket], packet: &[u8], port: u16) {
+/// broadcast address. Returns the number of sockets/datagrams accepted.
+pub fn send_control_all_interfaces_checked(
+    sockets: &[UdpSocket],
+    packet: &[u8],
+    port: u16,
+) -> Result<usize, String> {
     let mcast_addr: std::net::SocketAddr = format!("{}:{}", DAEMON_MULTICAST_ADDR, port)
         .parse()
         .unwrap();
     let bcast_addr: std::net::SocketAddr = format!("255.255.255.255:{}", port).parse().unwrap();
     let directed = directed_broadcasts(port);
+    let mut targets = vec![mcast_addr, bcast_addr];
+    targets.extend(directed);
+    let mut sent = 0usize;
+    let mut errors = Vec::new();
     for socket in sockets {
-        let _ = socket.send_to(packet, mcast_addr);
-        let _ = socket.send_to(packet, bcast_addr);
-        for addr in &directed {
-            let _ = socket.send_to(packet, addr);
+        for addr in &targets {
+            match socket.send_to(packet, addr) {
+                Ok(written) if written == packet.len() => sent += 1,
+                Ok(written) => errors.push(format!(
+                    "short send to {addr}: wrote {written}/{} bytes",
+                    packet.len()
+                )),
+                Err(error) => errors.push(format!("send to {addr}: {error}")),
+            }
         }
+    }
+    if sent > 0 {
+        Ok(sent)
+    } else if errors.is_empty() {
+        Err("no control send interfaces are available".into())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+pub fn send_control_all_interfaces(sockets: &[UdpSocket], packet: &[u8], port: u16) {
+    let _ = send_control_all_interfaces_checked(sockets, packet, port);
+}
+
+pub fn send_control_multicast_checked(
+    socket: &UdpSocket,
+    packet: &[u8],
+    port: u16,
+) -> Result<usize, String> {
+    let mcast_addr: std::net::SocketAddr = format!("{}:{}", DAEMON_MULTICAST_ADDR, port)
+        .parse()
+        .unwrap();
+    let bcast_addr: std::net::SocketAddr = format!("255.255.255.255:{}", port).parse().unwrap();
+    let mut targets = vec![mcast_addr, bcast_addr];
+    targets.extend(directed_broadcasts(port));
+    let mut sent = 0usize;
+    let mut errors = Vec::new();
+    for addr in targets {
+        match socket.send_to(packet, addr) {
+            Ok(written) if written == packet.len() => sent += 1,
+            Ok(written) => errors.push(format!(
+                "short send to {addr}: wrote {written}/{} bytes",
+                packet.len()
+            )),
+            Err(error) => errors.push(format!("send to {addr}: {error}")),
+        }
+    }
+    if sent > 0 {
+        Ok(sent)
+    } else if errors.is_empty() {
+        Err("no control multicast targets are available".into())
+    } else {
+        Err(errors.join("; "))
     }
 }
 
 pub fn send_control_multicast(socket: &UdpSocket, packet: &[u8], port: u16) {
-    let addr: std::net::SocketAddr = format!("{}:{}", DAEMON_MULTICAST_ADDR, port)
-        .parse()
-        .unwrap();
-    let _ = socket.send_to(packet, addr);
-    let bcast_addr: std::net::SocketAddr = format!("255.255.255.255:{}", port).parse().unwrap();
-    let _ = socket.send_to(packet, bcast_addr);
-    for addr in directed_broadcasts(port) {
-        let _ = socket.send_to(packet, addr);
-    }
+    let _ = send_control_multicast_checked(socket, packet, port);
 }
 
 /// Directed subnet broadcasts, e.g. 192.168.1.255:7403 for 192.168.1.80/24.

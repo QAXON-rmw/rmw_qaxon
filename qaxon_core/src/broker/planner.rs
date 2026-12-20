@@ -140,17 +140,20 @@ pub fn derive_interests_authorized(
 ) -> Vec<TopicInterest> {
     use crate::types::AclDirection;
 
-    let allowed = |enclave: &str, label: &str, direction: AclDirection| -> bool {
-        match keystore {
-            None => true,
-            Some(keystore) => keystore.allows(
-                enclave,
-                domain_id,
-                &crate::security_config::dds_topic_for_label(label),
-                direction,
-            ),
-        }
-    };
+    let allowed =
+        |enclave: &str, label: &str, direction: AclDirection, entry: &TopicEntry| -> bool {
+            match keystore {
+                None => true,
+                Some(keystore) => keystore.allows_with_context(
+                    enclave,
+                    domain_id,
+                    &crate::security_config::dds_topic_for_label(label),
+                    direction,
+                    &entry.dds_partition_list(),
+                    &entry.dds_tag_map(),
+                ),
+            }
+        };
 
     // Local publish/subscribe topics with their label, type/qos and enclave.
     let mut local_pub: HashMap<u64, Vec<(String, &TopicEntry, String)>> = HashMap::new();
@@ -174,7 +177,7 @@ pub fn derive_interests_authorized(
         if node.daemon_origin == 0 {
             for entry in node_published_topics(table, node_idx) {
                 let label = entry_label(entry);
-                if allowed(&enclave, &label, AclDirection::Publish) {
+                if allowed(&enclave, &label, AclDirection::Publish, entry) {
                     local_pub
                         .entry(entry.hash)
                         .or_default()
@@ -183,7 +186,7 @@ pub fn derive_interests_authorized(
             }
             for entry in node_subscribed_topics(table, node_idx) {
                 let label = entry_label(entry);
-                if allowed(&enclave, &label, AclDirection::Subscribe) {
+                if allowed(&enclave, &label, AclDirection::Subscribe, entry) {
                     local_sub
                         .entry(entry.hash)
                         .or_insert((label, entry, enclave.clone()));
@@ -193,7 +196,7 @@ pub fn derive_interests_authorized(
             has_remote_nodes = true;
             for entry in node_subscribed_topics(table, node_idx) {
                 let label = entry_label(entry);
-                if allowed(&enclave, &label, AclDirection::Subscribe) {
+                if allowed(&enclave, &label, AclDirection::Subscribe, entry) {
                     remote_sub.entry(entry.hash).or_default().push((
                         node.daemon_origin,
                         label,
@@ -205,7 +208,7 @@ pub fn derive_interests_authorized(
             for entry in node_published_topics(table, node_idx) {
                 let label = entry_label(entry);
                 remote_pub_known.insert(entry.hash);
-                if allowed(&enclave, &label, AclDirection::Publish) {
+                if allowed(&enclave, &label, AclDirection::Publish, entry) {
                     remote_pub_allowed.insert(entry.hash);
                 }
             }
@@ -219,12 +222,17 @@ pub fn derive_interests_authorized(
             (Some(publishers), Some(subscribers)) => {
                 let mut hosts = BTreeSet::new();
                 for (pub_label, publisher, pub_enclave) in publishers {
-                    if !allowed(pub_enclave, pub_label, AclDirection::Publish) {
+                    if !allowed(pub_enclave, pub_label, AclDirection::Publish, publisher) {
                         continue;
                     }
                     for (host, sub_label, subscription, sub_enclave) in subscribers {
                         if topic_entry_qos_compatible(publisher, subscription)
-                            && allowed(sub_enclave, sub_label, AclDirection::Subscribe)
+                            && allowed(
+                                sub_enclave,
+                                sub_label,
+                                AclDirection::Subscribe,
+                                subscription,
+                            )
                         {
                             hosts.insert(*host);
                         }

@@ -12,11 +12,17 @@ out of this repository.
   encryption opt-out/key hardening, encrypted-vs-plain key-seed equivalence,
   hash/HMAC-chained local and remote audit anchoring, mTLS and pinned QUIC/TCP
   handshakes (positive and negative), CRL/delta-CRL/OCSP, online revocation,
-  hosted OCSP responder, signed push revocation, runtime TLS/keystore inotify
-  reload and periodic reauthentication teardown, composite ML-DSA-65 control
-  signatures, external HSM signer handshakes/self-tests, PKI enrollment/renewal,
-  authenticated discovery HELLOs with OCSP enforcement, SROS2 partition/data-tag/
-  governance protection-kind enforcement, authenticated QKD control datagrams,
+  hosted OCSP responder, signed push revocation with ACK/sender pinning,
+  runtime TLS/keystore inotify reload and periodic reauthentication teardown,
+  composite ML-DSA-65 control signatures and multi-pin key rollover, SROS2
+  ML-DSA CMS sidecars, external HSM signer handshakes/self-tests (ECDSA,
+  RSA-PSS, Ed25519) with credential-cache checks, native PKCS#11 signer tests
+  (mock module/PIN/session lifecycle), PKI enrollment/renewal with SAN/EKU/CRL
+  checks and keystore auto-enrollment, EST response parsing, authenticated
+  discovery HELLOs with OCSP enforcement, per-endpoint SROS2 partition/data-tag/
+  governance protection-kind enforcement on QXSYNC03, authenticated QKD control
+  datagrams with replay/freshness/sender pinning, durable bounded remote-audit
+  spooling,
   daemon discovery, daemon-restart registration recovery, session APIs,
   external-PSK `psk_dhe_ke` QKD, QUIC transport, stall recovery, and the broker
   link/bridge/gateway/integration/lifecycle/registry paths.

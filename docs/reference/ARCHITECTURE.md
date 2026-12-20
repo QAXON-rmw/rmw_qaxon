@@ -174,7 +174,7 @@ one path.
 | File                       | Responsibility                                                                                                                                                                           |
 | -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `bin/qaxon_daemon.rs`      | Daemon entry point: argument parsing, daemonization, socket binding, peer accept loop, graph sync scheduling, QKD negotiation driving, broker supervision, security-profile enforcement. |
-| `daemon/peer_sync.rs`      | Daemon-to-daemon graph sync: `QXSYNC02` versioned frames with sender identity and monotonic sequence/replay checks, origin binding, node merging, `handle_sync_payload_authenticated`.                                                                  |
+| `daemon/peer_sync.rs`      | Daemon-to-daemon graph sync: `QXSYNC03` versioned frames with sender identity and monotonic sequence/replay checks, origin binding, node merging, `handle_sync_payload_authenticated`.                                                                  |
 | `daemon/discovery_shm.rs`  | Shared-memory registry that local sessions and the daemon use to exchange graph and match information.                                                                                   |
 | `daemon/rpc.rs`            | XML-RPC server answering graph queries from local ROS CLI tools.                                                                                                                         |
 | `daemon/peer_discovery.rs` | UDP multicast/broadcast HELLO and QKD bootstrap control delivery, including advertised SAE ID, security mode, gateway version, and broker port.                                          |
@@ -265,7 +265,8 @@ restore it.
 | `qkd.rs`                   | ETSI GS QKD 014 KME client, daemon-pair key negotiation messages, authenticated pre-session control envelopes, production SAE validation/provisioning, and the user-only SHM key store. |
 | `pq.rs`                    | ML-DSA-65 (AWS-LC) composite control-message signatures and pinned per-daemon trust.                                       |
 | `pki.rs`                   | Private-PKI CSR generation, enrollment/renewal HTTP client, chain/CN/key verification, and atomic certificate installation. |
-| `ocsp_responder.rs`        | Bounded HTTP OCSP responder hosting backed by an OpenSSL CA index.                                                        |
+| `ocsp_responder.rs`        | Bounded HTTP OCSP responder hosting backed by an OpenSSL CA index, with responder key/chain/EKU validation and daemon/broker bind coordination. |
+| `hsm.rs`                   | Native PKCS#11 signer via `dlopen`/`CK_FUNCTION_LIST`: token/slot selection, PIN file login/logout, session lifecycle, EC/RSA-PSS/Ed25519 signing and key-match self-test. |
 | `security_mode.rs`         | Strict `classic` / `qkd` mode parsing and ChaCha20/AES-256 traffic cipher selection.                                     |
 | `third_party/qaxon-rustls` | Pinned vendored fork: rustls 0.23.40 plus the narrow TLS 1.3 external-PSK API used by QKD mode.                          |
 
@@ -682,7 +683,10 @@ wait set.
   (cert/key errors isolated per enclave; governance/permissions/signatures fail
   globally), and checked for CRL/delta-CRL/stapled/online-OCSP/pushed
   revocation. Named DDS partitions (`QAXON_DDS_PARTITION`), static data tags
-  (`QAXON_DDS_DATA_TAGS`), and governance protection kinds are enforced.
+  (`QAXON_DDS_DATA_TAGS`), and governance protection kinds are enforced;
+  per-endpoint partition/tag metadata travels through SHM and `QXSYNC03` graph
+  sync and is exposed in graph RPC endpoint info. PKI enrollment supports direct
+  CSR POST and EST; ACME/SCEP are not implemented.
 - Multiple service servers with the same name in one session share the request
   ring but claim each request through unique server tokens, so each request is
   handled by exactly one server.

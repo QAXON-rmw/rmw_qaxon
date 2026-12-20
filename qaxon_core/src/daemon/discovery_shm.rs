@@ -31,6 +31,12 @@ pub const MAX_ENCLAVE_LEN: usize = 256;
 pub const MAX_NODE_NAME_LEN: usize = 128;
 pub const MAX_NODE_NS_LEN: usize = 128;
 pub const MAX_QUIC_ADDRS: usize = 8;
+/// Per-endpoint DDS metadata propagated through daemon SHM/topic entries and
+/// graph sync. Fixed-size inline storage keeps `TopicEntry` trivially copyable.
+pub const MAX_DDS_PARTITIONS: usize = 16;
+pub const MAX_DDS_PARTITIONS_LEN: usize = 256;
+pub const MAX_DDS_DATA_TAGS: usize = 32;
+pub const MAX_DDS_DATA_TAGS_LEN: usize = 512;
 
 /// Process-wide lock serializing daemon threads that mutate the shared node
 /// table. The table's fields (counts, matches, addresses) are not individually
@@ -82,6 +88,14 @@ pub struct TopicEntry {
     pub node_namespace: [u8; MAX_NODE_NS_LEN],
     /// Endpoint GID reported by topic info introspection.
     pub gid: [u8; 16],
+    /// Length in bytes of the encoded DDS partition list (0 = default `""`).
+    pub dds_partitions_len: u16,
+    /// Length-prefixed UTF-8 DDS partition names configured for this endpoint.
+    pub dds_partitions: [u8; MAX_DDS_PARTITIONS_LEN],
+    /// Length in bytes of the encoded static DDS data-tag map.
+    pub dds_data_tags_len: u16,
+    /// Length-prefixed UTF-8 `(name, value)` static DDS data tags.
+    pub dds_data_tags: [u8; MAX_DDS_DATA_TAGS_LEN],
 }
 
 impl Default for TopicEntry {
@@ -105,7 +119,172 @@ impl Default for TopicEntry {
             node_name: [0u8; MAX_NODE_NAME_LEN],
             node_namespace: [0u8; MAX_NODE_NS_LEN],
             gid: [0u8; 16],
+            dds_partitions_len: 0,
+            dds_partitions: [0u8; MAX_DDS_PARTITIONS_LEN],
+            dds_data_tags_len: 0,
+            dds_data_tags: [0u8; MAX_DDS_DATA_TAGS_LEN],
         }
+    }
+}
+
+impl TopicEntry {
+    /// Store this endpoint's DDS partition list in canonical form. The DDS
+    /// default partition (`""`) is encoded as an empty payload.
+    pub fn set_dds_partitions(&mut self, partitions: &[String]) -> Result<(), String> {
+        let mut canonical: Vec<String> = if partitions.is_empty() {
+            vec![String::new()]
+        } else {
+            partitions
+                .iter()
+                .map(|part| part.trim().to_string())
+                .collect()
+        };
+        canonical.sort();
+        canonical.dedup();
+        if canonical.len() > MAX_DDS_PARTITIONS {
+            return Err(format!(
+                "endpoint DDS partition list exceeds {MAX_DDS_PARTITIONS} entries"
+            ));
+        }
+        if canonical.len() == 1 && canonical[0].is_empty() {
+            self.dds_partitions_len = 0;
+            self.dds_partitions = [0u8; MAX_DDS_PARTITIONS_LEN];
+            return Ok(());
+        }
+        let mut encoded = Vec::new();
+        for part in &canonical {
+            if part.len() > u16::MAX as usize
+                || part.contains('\0')
+                || part.chars().any(|c| c.is_control())
+            {
+                return Err("invalid DDS partition name in endpoint metadata".into());
+            }
+            encoded.extend_from_slice(&(part.len() as u16).to_le_bytes());
+            encoded.extend_from_slice(part.as_bytes());
+        }
+        if encoded.len() > MAX_DDS_PARTITIONS_LEN {
+            return Err(format!(
+                "encoded DDS partition metadata exceeds {MAX_DDS_PARTITIONS_LEN} bytes"
+            ));
+        }
+        self.dds_partitions = [0u8; MAX_DDS_PARTITIONS_LEN];
+        self.dds_partitions[..encoded.len()].copy_from_slice(&encoded);
+        self.dds_partitions_len = encoded.len() as u16;
+        Ok(())
+    }
+
+    /// Decode this endpoint's DDS partition list. Missing/empty metadata maps
+    /// to the DDS default partition `[""]`.
+    pub fn dds_partition_list(&self) -> Vec<String> {
+        let len = (self.dds_partitions_len as usize).min(MAX_DDS_PARTITIONS_LEN);
+        if len == 0 {
+            return vec![String::new()];
+        }
+        let mut out = Vec::new();
+        let mut off = 0usize;
+        while off + 2 <= len {
+            let part_len =
+                u16::from_le_bytes([self.dds_partitions[off], self.dds_partitions[off + 1]])
+                    as usize;
+            off += 2;
+            if part_len == 0 || off + part_len > len || out.len() >= MAX_DDS_PARTITIONS {
+                return vec![String::new()];
+            }
+            let part = match std::str::from_utf8(&self.dds_partitions[off..off + part_len]) {
+                Ok(part) => part.to_string(),
+                Err(_) => return vec![String::new()],
+            };
+            out.push(part);
+            off += part_len;
+        }
+        if off != len || out.is_empty() {
+            return vec![String::new()];
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Store static endpoint DDS data tags in canonical (name-sorted) form.
+    pub fn set_dds_data_tags(&mut self, tags: &HashMap<String, String>) -> Result<(), String> {
+        if tags.len() > MAX_DDS_DATA_TAGS {
+            return Err(format!(
+                "endpoint DDS data tags exceed {MAX_DDS_DATA_TAGS} entries"
+            ));
+        }
+        let mut entries: Vec<(&String, &String)> = tags.iter().collect();
+        entries.sort_by(|left, right| left.0.cmp(right.0));
+        let mut encoded = Vec::new();
+        for (name, value) in entries {
+            if name.is_empty()
+                || value.is_empty()
+                || name.len() > u16::MAX as usize
+                || value.len() > u16::MAX as usize
+                || name.contains('\0')
+                || value.contains('\0')
+            {
+                return Err("invalid DDS data tag in endpoint metadata".into());
+            }
+            encoded.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            encoded.extend_from_slice(&(value.len() as u16).to_le_bytes());
+            encoded.extend_from_slice(name.as_bytes());
+            encoded.extend_from_slice(value.as_bytes());
+        }
+        if encoded.len() > MAX_DDS_DATA_TAGS_LEN {
+            return Err(format!(
+                "encoded DDS data-tag metadata exceeds {MAX_DDS_DATA_TAGS_LEN} bytes"
+            ));
+        }
+        self.dds_data_tags = [0u8; MAX_DDS_DATA_TAGS_LEN];
+        self.dds_data_tags[..encoded.len()].copy_from_slice(&encoded);
+        self.dds_data_tags_len = encoded.len() as u16;
+        Ok(())
+    }
+
+    /// Decode static endpoint DDS data tags. Malformed metadata yields an
+    /// empty map so permission checks fail closed.
+    pub fn dds_tag_map(&self) -> HashMap<String, String> {
+        let mut result = HashMap::new();
+        let len = (self.dds_data_tags_len as usize).min(MAX_DDS_DATA_TAGS_LEN);
+        let mut off = 0usize;
+        while off < len {
+            if off + 4 > len {
+                return HashMap::new();
+            }
+            let name_len =
+                u16::from_le_bytes([self.dds_data_tags[off], self.dds_data_tags[off + 1]]) as usize;
+            let value_len =
+                u16::from_le_bytes([self.dds_data_tags[off + 2], self.dds_data_tags[off + 3]])
+                    as usize;
+            off += 4;
+            if off + name_len + value_len > len || name_len == 0 || value_len == 0 {
+                return HashMap::new();
+            }
+            let Ok(name) = std::str::from_utf8(&self.dds_data_tags[off..off + name_len]) else {
+                return HashMap::new();
+            };
+            let Ok(value) = std::str::from_utf8(
+                &self.dds_data_tags[off + name_len..off + name_len + value_len],
+            ) else {
+                return HashMap::new();
+            };
+            result.insert(name.to_string(), value.to_string());
+            off += name_len + value_len;
+            if result.len() > MAX_DDS_DATA_TAGS {
+                return HashMap::new();
+            }
+        }
+        if off != len {
+            return HashMap::new();
+        }
+        result
+    }
+
+    pub fn clear_dds_metadata(&mut self) {
+        self.dds_partitions_len = 0;
+        self.dds_partitions = [0u8; MAX_DDS_PARTITIONS_LEN];
+        self.dds_data_tags_len = 0;
+        self.dds_data_tags = [0u8; MAX_DDS_DATA_TAGS_LEN];
     }
 }
 

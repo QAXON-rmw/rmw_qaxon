@@ -185,9 +185,6 @@ pub(super) fn handle_server_hello(
             .store
             .set_kx_hint(server_name.clone(), their_key_share.group);
         secret
-    } else if using_external_psk && config.provider.kx_groups.is_empty() {
-        // Legacy psk_ke is only accepted when the provider has no groups.
-        SharedSecret::from(&[][..])
     } else {
         return Err(cx.common.send_fatal_alert(
             AlertDescription::MissingExtension,

@@ -13,6 +13,8 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
+
 use openssl::asn1::Asn1Time;
 use openssl::bn::BigNum;
 use openssl::ec::{EcGroup, EcKey};
@@ -48,8 +50,17 @@ fn env_flag(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PkiProtocol {
+    /// QAXON's direct `application/pkcs10` CSR POST protocol.
+    CsrPost,
+    /// RFC 7030 EST simple enrollment/re-enrollment endpoint.
+    Est,
+}
+
 #[derive(Clone, Debug)]
 struct PkiConfig {
+    protocol: PkiProtocol,
     enroll_url: reqwest::Url,
     ca_file: PathBuf,
     cert_file: PathBuf,
@@ -60,12 +71,27 @@ struct PkiConfig {
     renew_before: Duration,
     timeout: Duration,
     check_interval: Duration,
+    crl_file: Option<PathBuf>,
+    keystore_enclave: Option<String>,
 }
 
 impl PkiConfig {
     fn from_env() -> Result<Option<Self>, String> {
         let Some(url_raw) = env_nonempty("QAXON_PKI_ENROLL_URL") else {
             return Ok(None);
+        };
+        let protocol = match env_nonempty("QAXON_PKI_PROTOCOL")
+            .unwrap_or_else(|| "csr".to_string())
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "csr" | "post" | "qaxon" => PkiProtocol::CsrPost,
+            "est" | "est-simple" => PkiProtocol::Est,
+            other => {
+                return Err(format!(
+                    "unsupported QAXON_PKI_PROTOCOL '{other}' (supported: csr, est)"
+                ))
+            }
         };
         let enroll_url = reqwest::Url::parse(&url_raw)
             .map_err(|error| format!("invalid QAXON_PKI_ENROLL_URL '{url_raw}': {error}"))?;
@@ -83,12 +109,46 @@ impl PkiConfig {
         if !enroll_url.username().is_empty() || enroll_url.password().is_some() {
             return Err("QAXON_PKI_ENROLL_URL must not contain credentials".into());
         }
+        let keystore = env_nonempty("ROS_SECURITY_KEYSTORE").map(PathBuf::from);
+        let explicit_cert =
+            env_nonempty("QAXON_PKI_CERT_FILE").or_else(|| env_nonempty("QAXON_TLS_CERT_FILE"));
+        let explicit_key =
+            env_nonempty("QAXON_PKI_KEY_FILE").or_else(|| env_nonempty("QAXON_TLS_KEY_FILE"));
+        let mut keystore_enclave = None;
+        let (cert_file, key_file) = match (explicit_cert, explicit_key) {
+            (Some(cert), Some(key)) => (PathBuf::from(cert), PathBuf::from(key)),
+            (None, None) => {
+                let keystore_root = keystore.as_ref().ok_or_else(|| {
+                    "PKI enrollment requires QAXON_PKI_CERT_FILE/QAXON_PKI_KEY_FILE, QAXON_TLS_CERT_FILE/QAXON_TLS_KEY_FILE, or ROS_SECURITY_KEYSTORE"
+                        .to_string()
+                })?;
+                let enclave = env_nonempty("QAXON_TLS_ENCLAVE")
+                    .or_else(|| env_nonempty("ROS_SECURITY_ENCLAVE_OVERRIDE"))
+                    .unwrap_or_else(|| "/".to_string());
+                crate::security_config::validate_enclave_name(&enclave)?;
+                let normalized = if enclave.trim().is_empty() || enclave.trim() == "/" {
+                    "/".to_string()
+                } else if enclave.trim().starts_with('/') {
+                    enclave.trim().trim_end_matches('/').to_string()
+                } else {
+                    format!("/{}", enclave.trim().trim_matches('/'))
+                };
+                let dir = crate::security_config::enclave_dir(keystore_root, &normalized);
+                keystore_enclave = Some(normalized);
+                (dir.join("cert.pem"), dir.join("key.pem"))
+            }
+            _ => {
+                return Err(
+                    "PKI enrollment requires both certificate and key target paths; configure both QAXON_PKI_CERT_FILE/QAXON_PKI_KEY_FILE (or fall back to both QAXON_TLS_CERT_FILE/QAXON_TLS_KEY_FILE)"
+                        .into(),
+                )
+            }
+        };
         let ca_file = env_nonempty("QAXON_PKI_CA_FILE")
             .or_else(|| env_nonempty("QAXON_TLS_CA_FILE"))
             .map(PathBuf::from)
             .or_else(|| {
-                env_nonempty("ROS_SECURITY_KEYSTORE").and_then(|root| {
-                    let root = PathBuf::from(root);
+                keystore.as_ref().and_then(|root| {
                     [
                         root.join("public/identity_ca.cert.pem"),
                         root.join("public/ca.cert.pem"),
@@ -104,32 +164,37 @@ impl PkiConfig {
         if !ca_file.is_file() {
             return Err(format!("PKI CA file is missing: {}", ca_file.display()));
         }
-        let cert_file = env_nonempty("QAXON_PKI_CERT_FILE")
-            .or_else(|| env_nonempty("QAXON_TLS_CERT_FILE"))
-            .map(PathBuf::from)
-            .ok_or_else(|| {
-                "PKI enrollment requires QAXON_PKI_CERT_FILE or QAXON_TLS_CERT_FILE".to_string()
-            })?;
-        let key_file = env_nonempty("QAXON_PKI_KEY_FILE")
-            .or_else(|| env_nonempty("QAXON_TLS_KEY_FILE"))
-            .map(PathBuf::from)
-            .ok_or_else(|| {
-                "PKI enrollment requires QAXON_PKI_KEY_FILE or QAXON_TLS_KEY_FILE".to_string()
-            })?;
         let token_file = env_nonempty("QAXON_PKI_TOKEN_FILE").map(PathBuf::from);
         if let Some(path) = &token_file {
             if !path.is_file() {
                 return Err(format!("PKI token file is missing: {}", path.display()));
             }
         }
-        let subject_cn = env_nonempty("QAXON_PKI_SUBJECT_CN")
-            .or_else(|| env_nonempty("QAXON_TLS_SERVER_NAME"))
+        let crl_file = env_nonempty("QAXON_PKI_CRL_FILE")
+            .or_else(|| env_nonempty("QAXON_TLS_CRL_FILE"))
+            .map(PathBuf::from);
+        if let Some(path) = &crl_file {
+            if !path.is_file() {
+                return Err(format!("PKI CRL file is missing: {}", path.display()));
+            }
+        }
+        let explicit_cn =
+            env_nonempty("QAXON_PKI_SUBJECT_CN").or_else(|| env_nonempty("QAXON_TLS_SERVER_NAME"));
+        let subject_cn = explicit_cn
+            .clone()
+            .or_else(|| keystore_enclave.clone())
             .unwrap_or_else(|| "qaxon".to_string());
         if subject_cn.is_empty()
-            || subject_cn.len() > 64
+            || subject_cn.len() > 255
             || subject_cn.chars().any(|c| c.is_control())
         {
             return Err("invalid QAXON_PKI_SUBJECT_CN".into());
+        }
+        if keystore_enclave.is_some() && !subject_cn.starts_with('/') {
+            return Err(
+                "keystore enclave PKI enrollment requires an enclave-path CN beginning with '/'"
+                    .into(),
+            );
         }
         let san_dns = match env_nonempty("QAXON_PKI_SAN_DNS") {
             Some(raw) => raw
@@ -138,10 +203,14 @@ impl PkiConfig {
                 .filter(|value| !value.is_empty())
                 .map(str::to_string)
                 .collect(),
+            None if keystore_enclave.is_some() => Vec::new(),
             None => vec![subject_cn.clone()],
         };
         for name in &san_dns {
-            if name.len() > 253 || name.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            if name.len() > 253
+                || name.chars().any(|c| c.is_control() || c.is_whitespace())
+                || name.starts_with('/')
+            {
                 return Err(format!("invalid PKI SAN DNS name '{name}'"));
             }
         }
@@ -161,6 +230,7 @@ impl PkiConfig {
             .unwrap_or(3600)
             .clamp(10, 86_400);
         Ok(Some(Self {
+            protocol,
             enroll_url,
             ca_file,
             cert_file,
@@ -171,6 +241,8 @@ impl PkiConfig {
             renew_before: Duration::from_secs(renew_before_secs),
             timeout: Duration::from_millis(timeout_ms),
             check_interval: Duration::from_secs(check_secs),
+            crl_file,
+            keystore_enclave,
         }))
     }
 }
@@ -295,43 +367,10 @@ fn existing_certificate_valid(config: &PkiConfig) -> bool {
     if certificate_current(leaf).is_err() || certificate_renewal_due(leaf, config.renew_before) {
         return false;
     }
-    let cn = leaf.subject_name().entries().find_map(|entry| {
-        (entry.object().nid() == Nid::COMMONNAME)
-            .then(|| String::from_utf8_lossy(entry.data().as_slice()).to_string())
-    });
-    if cn.as_deref() != Some(config.subject_cn.as_str()) {
-        return false;
-    }
     let Ok(key) = PKey::private_key_from_pem(&key_pem) else {
         return false;
     };
-    let Ok(public) = leaf.public_key() else {
-        return false;
-    };
-    if !key.public_eq(&public) {
-        return false;
-    }
-    let Ok(ca_certs) = load_ca_certs(&config.ca_file) else {
-        return false;
-    };
-    let Ok(mut store_builder) = X509StoreBuilder::new() else {
-        return false;
-    };
-    for ca in ca_certs {
-        if store_builder.add_cert(ca).is_err() {
-            return false;
-        }
-    }
-    let store = store_builder.build();
-    let Ok(mut chain) = Stack::new() else {
-        return false;
-    };
-    for intermediate in certs.iter().skip(1) {
-        let _ = chain.push(intermediate.clone());
-    }
-    X509StoreContext::new()
-        .and_then(|mut ctx| ctx.init(&store, leaf, &chain, |ctx| ctx.verify_cert()))
-        .unwrap_or(false)
+    verify_issued_certificate(config, leaf, &certs[1..], &key).is_ok()
 }
 
 fn generate_key() -> Result<PKey<Private>, String> {
@@ -383,6 +422,61 @@ fn build_csr(key: &PKey<Private>, config: &PkiConfig) -> Result<Vec<u8>, String>
         .map_err(|error| format!("encode CSR PEM: {error}"))
 }
 
+fn pkcs7_certificates_to_pem(p7: &openssl::pkcs7::Pkcs7) -> Result<Vec<u8>, String> {
+    let certs = p7
+        .signed()
+        .and_then(|signed| signed.certificates())
+        .ok_or_else(|| "PKCS#7 response is not a certificates-only signedData".to_string())?;
+    let mut out = Vec::new();
+    for cert in certs {
+        out.extend_from_slice(
+            &cert
+                .to_pem()
+                .map_err(|error| format!("encode PKCS#7 certificate: {error}"))?,
+        );
+    }
+    if out.is_empty() {
+        return Err("PKCS#7 response contains no certificates".into());
+    }
+    Ok(out)
+}
+
+fn decode_est_or_pem_response(bytes: &[u8], protocol: PkiProtocol) -> Result<Vec<u8>, String> {
+    let looks_pem = bytes
+        .windows(b"-----BEGIN".len())
+        .any(|window| window == b"-----BEGIN");
+    if looks_pem {
+        if let Ok(p7) = openssl::pkcs7::Pkcs7::from_pem(bytes) {
+            return pkcs7_certificates_to_pem(&p7);
+        }
+        if bytes
+            .windows(b"-----BEGIN CERTIFICATE".len())
+            .any(|window| window == b"-----BEGIN CERTIFICATE")
+        {
+            return Ok(bytes.to_vec());
+        }
+        return Err("unrecognized PEM PKI response".into());
+    }
+    if protocol == PkiProtocol::CsrPost {
+        return Err("PKI response is not a PEM certificate chain".into());
+    }
+    let compact: Vec<u8> = bytes
+        .iter()
+        .copied()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(&compact)
+        .map_err(|error| format!("decode EST PKCS#7 response as base64: {error}"))?;
+    let p7 = openssl::pkcs7::Pkcs7::from_der(&decoded)
+        .map_err(|error| format!("parse EST PKCS#7 response: {error}"))?;
+    pkcs7_certificates_to_pem(&p7)
+}
+
+fn decode_enrollment_response(bytes: &[u8], protocol: PkiProtocol) -> Result<Vec<u8>, String> {
+    decode_est_or_pem_response(bytes, protocol)
+}
+
 fn request_certificate(config: &PkiConfig, csr_pem: &[u8]) -> Result<Vec<u8>, String> {
     let ca_pem = std::fs::read(&config.ca_file)
         .map_err(|error| format!("read PKI CA file {}: {error}", config.ca_file.display()))?;
@@ -393,6 +487,7 @@ fn request_certificate(config: &PkiConfig, csr_pem: &[u8]) -> Result<Vec<u8>, St
     let url = config.enroll_url.to_string();
     let timeout = config.timeout;
     let csr_pem = csr_pem.to_vec();
+    let protocol = config.protocol;
     let worker = std::thread::Builder::new()
         .name("qaxon-pki-enroll".into())
         .spawn(move || -> Result<Vec<u8>, String> {
@@ -413,14 +508,41 @@ fn request_certificate(config: &PkiConfig, csr_pem: &[u8]) -> Result<Vec<u8>, St
                 let client = builder
                     .build()
                     .map_err(|error| format!("create PKI HTTP client: {error}"))?;
-                let mut request = client
-                    .post(&url)
-                    .header(reqwest::header::CONTENT_TYPE, "application/pkcs10")
-                    .header(
-                        reqwest::header::ACCEPT,
+                let (request_url, body, content_type, accept) = match protocol {
+                    PkiProtocol::CsrPost => (
+                        url,
+                        csr_pem,
+                        "application/pkcs10",
                         "application/x-pem-file, application/pem-certificate-chain",
-                    )
-                    .body(csr_pem);
+                    ),
+                    PkiProtocol::Est => {
+                        let mut parsed = reqwest::Url::parse(&url)
+                            .map_err(|error| format!("invalid EST URL: {error}"))?;
+                        let path = parsed.path().trim_end_matches('/').to_string();
+                        if !path.ends_with("/simpleenroll") && !path.ends_with("/simplereenroll") {
+                            let new_path = format!("{path}/simpleenroll");
+                            parsed.set_path(&new_path);
+                        }
+                        let req = openssl::x509::X509Req::from_pem(&csr_pem)
+                            .map_err(|error| format!("parse CSR for EST: {error}"))?;
+                        let der = req
+                            .to_der()
+                            .map_err(|error| format!("encode CSR DER for EST: {error}"))?;
+                        (
+                            parsed.to_string(),
+                            base64::engine::general_purpose::STANDARD
+                                .encode(der)
+                                .into_bytes(),
+                            "application/pkcs10",
+                            "application/pkcs7-mime",
+                        )
+                    }
+                };
+                let mut request = client
+                    .post(&request_url)
+                    .header(reqwest::header::CONTENT_TYPE, content_type)
+                    .header(reqwest::header::ACCEPT, accept)
+                    .body(body);
                 if let Some(token) = token.as_deref() {
                     let token = std::str::from_utf8(token)
                         .map_err(|_| "PKI token is not valid UTF-8".to_string())?;
@@ -434,6 +556,12 @@ fn request_certificate(config: &PkiConfig, csr_pem: &[u8]) -> Result<Vec<u8>, St
                 if !status.is_success() {
                     return Err(format!("PKI enrollment failed: HTTP {status}"));
                 }
+                let content_type = response
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
                 let bytes = response
                     .bytes()
                     .await
@@ -441,7 +569,11 @@ fn request_certificate(config: &PkiConfig, csr_pem: &[u8]) -> Result<Vec<u8>, St
                 if bytes.is_empty() || bytes.len() > MAX_ENROLL_RESPONSE_BYTES {
                     return Err("PKI enrollment response is empty or too large".into());
                 }
-                Ok(bytes.to_vec())
+                if protocol == PkiProtocol::Est && content_type.contains("pkcs7") {
+                    decode_est_or_pem_response(&bytes, protocol)
+                } else {
+                    decode_enrollment_response(&bytes, protocol)
+                }
             })
         })
         .map_err(|error| format!("spawn PKI enrollment worker: {error}"))?;
@@ -468,6 +600,35 @@ fn verify_issued_certificate(
             config.subject_cn
         ));
     }
+    if !config.san_dns.is_empty() {
+        let present: Vec<String> = leaf
+            .subject_alt_names()
+            .map(|names| {
+                names
+                    .iter()
+                    .filter_map(|name| name.dnsname().map(|value| value.to_ascii_lowercase()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for required in &config.san_dns {
+            let required_lower = required.to_ascii_lowercase();
+            if !present.contains(&required_lower) {
+                return Err(format!(
+                    "issued certificate SAN DNS names {:?} do not include requested '{}'",
+                    present, required
+                ));
+            }
+        }
+    }
+    if let Some(usage) = leaf.extended_key_usage() {
+        use openssl::x509::X509ExtendedKeyUsage as Eku;
+        if !usage.contains(Eku::SSL_SERVER) || !usage.contains(Eku::SSL_CLIENT) {
+            return Err(
+                "issued certificate EKU must permit both TLS server and client authentication"
+                    .into(),
+            );
+        }
+    }
     let public = leaf
         .public_key()
         .map_err(|error| format!("read issued certificate public key: {error}"))?;
@@ -477,9 +638,9 @@ fn verify_issued_certificate(
     let ca_certs = load_ca_certs(&config.ca_file)?;
     let mut store_builder =
         X509StoreBuilder::new().map_err(|error| format!("create PKI verify store: {error}"))?;
-    for ca in ca_certs {
+    for ca in &ca_certs {
         store_builder
-            .add_cert(ca)
+            .add_cert(ca.clone())
             .map_err(|error| format!("add PKI CA certificate: {error}"))?;
     }
     let store = store_builder.build();
@@ -497,7 +658,86 @@ fn verify_issued_certificate(
     if !verified {
         return Err("issued certificate chain does not verify against configured CA".into());
     }
+    if certificate_revoked_by_crl(config, leaf)? {
+        return Err("issued certificate is revoked by configured PKI/TLS CRL".into());
+    }
     Ok(())
+}
+
+fn certificate_revoked_by_crl(config: &PkiConfig, leaf: &X509) -> Result<bool, String> {
+    let Some(crl_path) = &config.crl_file else {
+        return Ok(false);
+    };
+    let bytes = std::fs::read(crl_path)
+        .map_err(|error| format!("read PKI CRL {}: {error}", crl_path.display()))?;
+    let mut crls: Vec<Vec<u8>> = Vec::new();
+    if bytes
+        .windows(b"-----BEGIN".len())
+        .any(|window| window == b"-----BEGIN")
+    {
+        for crl in openssl::x509::X509Crl::from_pem(&bytes).into_iter() {
+            crls.push(
+                crl.to_der()
+                    .map_err(|error| format!("encode PKI CRL: {error}"))?,
+            );
+        }
+        // PEM bundles can contain multiple CRLs; parse each block manually.
+        let text = String::from_utf8_lossy(&bytes);
+        let mut rest = text.as_ref();
+        const BEGIN: &str = "-----BEGIN X509 CRL-----";
+        const END: &str = "-----END X509 CRL-----";
+        while let Some(start) = rest.find(BEGIN) {
+            let after = &rest[start..];
+            let Some(end) = after.find(END) else {
+                return Err("unterminated PEM CRL block in PKI CRL bundle".into());
+            };
+            let block = &after[..end + END.len()];
+            let crl = openssl::x509::X509Crl::from_pem(block.as_bytes())
+                .map_err(|error| format!("parse PKI CRL block: {error}"))?;
+            let der = crl
+                .to_der()
+                .map_err(|error| format!("encode PKI CRL: {error}"))?;
+            if !crls.iter().any(|existing| existing == &der) {
+                crls.push(der);
+            }
+            rest = &after[end + END.len()..];
+        }
+    } else if !bytes.is_empty() {
+        openssl::x509::X509Crl::from_der(&bytes)
+            .map_err(|error| format!("parse PKI der CRL: {error}"))?;
+        crls.push(bytes);
+    }
+    let ca_certs = load_ca_certs(&config.ca_file)?;
+    let now = Asn1Time::days_from_now(0).map_err(|error| format!("read current time: {error}"))?;
+    for der in &crls {
+        let crl = openssl::x509::X509Crl::from_der(der)
+            .map_err(|error| format!("parse PKI CRL: {error}"))?;
+        if let Some(next) = crl.next_update() {
+            if next
+                .compare(&now)
+                .map_err(|error| format!("compare PKI CRL nextUpdate: {error}"))?
+                == std::cmp::Ordering::Less
+            {
+                continue;
+            }
+        }
+        let mut signer = None;
+        for ca in &ca_certs {
+            if let Ok(key) = ca.public_key() {
+                if crl.verify(&key).unwrap_or(false) {
+                    signer = Some(ca);
+                    break;
+                }
+            }
+        }
+        if signer.is_none() {
+            continue;
+        }
+        if matches!(crl.get_by_cert(leaf), openssl::x509::CrlStatus::Revoked(_)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn atomic_install(
@@ -507,60 +747,161 @@ fn atomic_install(
     key_pem: &[u8],
 ) -> Result<(), String> {
     use std::io::Write;
-    for (path, label) in [(cert_path, "certificate"), (key_path, "private key")] {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|error| format!("create PKI {label} directory: {error}"))?;
-            }
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    let cert_parent = cert_path.parent().filter(|p| !p.as_os_str().is_empty());
+    let key_parent = key_path.parent().filter(|p| !p.as_os_str().is_empty());
+    for (parent, label) in [(cert_parent, "certificate"), (key_parent, "private key")] {
+        if let Some(parent) = parent {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("create PKI {label} directory: {error}"))?;
         }
     }
-    let cert_tmp = cert_path.with_extension(format!(
-        "{}.tmp",
+    let lock_path = cert_path.with_extension(format!(
+        "{}.lock",
         cert_path
             .extension()
             .and_then(|ext| ext.to_str())
             .unwrap_or("cert")
     ));
-    let key_tmp = key_path.with_extension(format!(
-        "{}.tmp",
-        key_path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .unwrap_or("key")
-    ));
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&lock_path)
+        .map_err(|error| format!("open PKI install lock {}: {error}", lock_path.display()))?;
+    {
+        use std::os::fd::AsRawFd;
+        let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(format!(
+                "lock PKI install {}: {}",
+                lock_path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    let sequence = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp_for = |path: &Path, tag: &str| {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("pki");
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        parent.join(format!(
+            ".{name}.{tag}.tmp.{}.{sequence}",
+            std::process::id()
+        ))
+    };
+    let cert_tmp = temp_for(cert_path, "cert");
+    let key_tmp = temp_for(key_path, "key");
     let write_file = |path: &Path, bytes: &[u8], mode: u32| -> Result<(), String> {
         let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .write(true)
             .mode(mode)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(path)
             .map_err(|error| format!("open {}: {error}", path.display()))?;
         let _ = file.set_permissions(std::fs::Permissions::from_mode(mode));
-        file.write_all(bytes)
-            .and_then(|_| file.sync_all())
-            .map_err(|error| format!("write {}: {error}", path.display()))?;
+        if let Err(error) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+            let _ = std::fs::remove_file(path);
+            return Err(format!("write {}: {error}", path.display()));
+        }
         Ok(())
     };
-    write_file(&cert_tmp, cert_pem, 0o644)?;
-    write_file(&key_tmp, key_pem, 0o600)?;
-    std::fs::rename(&key_tmp, key_path)
-        .map_err(|error| format!("install PKI private key {}: {error}", key_path.display()))?;
-    if let Err(error) = std::fs::rename(&cert_tmp, cert_path) {
+    let cleanup = || {
+        let _ = std::fs::remove_file(&cert_tmp);
         let _ = std::fs::remove_file(&key_tmp);
+    };
+    if let Err(error) = write_file(&cert_tmp, cert_pem, 0o644) {
+        cleanup();
+        return Err(error);
+    }
+    if let Err(error) = write_file(&key_tmp, key_pem, 0o600) {
+        cleanup();
+        return Err(error);
+    }
+    let old_key = std::fs::read(key_path).ok();
+    let old_cert = std::fs::read(cert_path).ok();
+    // Install the private key first, then the certificate that matches it.
+    // If the second rename fails, restore the previous key so an existing
+    // valid pair is never left with a mismatched key.
+    if let Err(error) = std::fs::rename(&key_tmp, key_path) {
+        cleanup();
+        return Err(format!(
+            "install PKI private key {}: {error}",
+            key_path.display()
+        ));
+    }
+    if let Err(error) = std::fs::rename(&cert_tmp, cert_path) {
+        cleanup();
+        match old_key {
+            Some(bytes) => {
+                let restore_tmp = temp_for(key_path, "restore");
+                if write_file(&restore_tmp, &bytes, 0o600).is_ok() {
+                    let _ = std::fs::rename(&restore_tmp, key_path);
+                }
+                let _ = std::fs::remove_file(&restore_tmp);
+            }
+            None => {
+                let _ = std::fs::remove_file(key_path);
+            }
+        }
         return Err(format!(
             "install PKI certificate {}: {error}",
             cert_path.display()
         ));
     }
+    let _ = old_cert;
     let _ = std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600));
     let _ = std::fs::set_permissions(cert_path, std::fs::Permissions::from_mode(0o644));
+    for parent in [cert_parent, key_parent].into_iter().flatten() {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
     Ok(())
 }
 
-fn enroll_or_renew(config: &PkiConfig) -> Result<(), String> {
+fn enroll_or_renew(config: &PkiConfig, allow_existing_valid: bool) -> Result<bool, String> {
+    let lock_path = config.cert_file.with_extension(format!(
+        "{}.renew.lock",
+        config
+            .cert_file
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or("cert")
+    ));
+    if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("create PKI lock directory {}: {error}", parent.display()))?;
+    }
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&lock_path)
+        .map_err(|error| format!("open PKI renewal lock {}: {error}", lock_path.display()))?;
+    {
+        use std::os::fd::AsRawFd;
+        let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(format!(
+                "lock PKI renewal {}: {}",
+                lock_path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    if allow_existing_valid && existing_certificate_valid(config) {
+        return Ok(false);
+    }
     let key = generate_key()?;
     let csr = build_csr(&key, config)?;
     let response_pem = request_certificate(config, &csr)?;
@@ -573,7 +914,6 @@ fn enroll_or_renew(config: &PkiConfig) -> Result<(), String> {
     let key_pem = key
         .private_key_to_pem_pkcs8()
         .map_err(|error| format!("encode PKI private key: {error}"))?;
-    // Validate the certificate/key pair again before touching the target paths.
     let mut installed_pem = Vec::new();
     for cert in &certs {
         installed_pem.extend_from_slice(
@@ -593,7 +933,7 @@ fn enroll_or_renew(config: &PkiConfig) -> Result<(), String> {
         &config.key_file,
         &config.ca_file,
     )?;
-    Ok(())
+    Ok(true)
 }
 
 /// Perform certificate enrollment or renewal when `QAXON_PKI_ENROLL_URL` is
@@ -603,16 +943,16 @@ pub fn maybe_enroll_or_renew_from_env() -> Result<bool, String> {
     let Some(config) = PkiConfig::from_env()? else {
         return Ok(false);
     };
-    if existing_certificate_valid(&config) {
+    if !enroll_or_renew(&config, true)? {
         return Ok(false);
     }
-    enroll_or_renew(&config)?;
     crate::security_config::audit_event(
         "pki_certificate_installed",
         &format!(
-            "cert={} key={}",
+            "cert={} key={} enclave={}",
             config.cert_file.display(),
-            config.key_file.display()
+            config.key_file.display(),
+            config.keystore_enclave.as_deref().unwrap_or("<explicit>")
         ),
     );
     Ok(true)
@@ -630,11 +970,12 @@ pub fn start_renewal_watcher_from_env() -> Result<(), String> {
             if existing_certificate_valid(&config) {
                 continue;
             }
-            match enroll_or_renew(&config) {
-                Ok(()) => crate::security_config::audit_event(
+            match enroll_or_renew(&config, true) {
+                Ok(true) => crate::security_config::audit_event(
                     "pki_certificate_installed",
                     &format!("renewed cert={}", config.cert_file.display()),
                 ),
+                Ok(false) => {}
                 Err(error) => crate::security_config::audit_event("pki_enroll_failed", &error),
             }
         })
@@ -752,4 +1093,55 @@ pub fn generate_test_ca(common_name: &str) -> Result<(PKey<Private>, X509), Stri
         .sign(&key, MessageDigest::sha256())
         .map_err(|error| format!("sign CA: {error}"))?;
     Ok((key, builder.build()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openssl::stack::Stack;
+
+    #[test]
+    fn est_pkcs7_response_decodes_to_leaf_pem() {
+        let leaf_key = generate_key().unwrap();
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", "sae-1").unwrap();
+        let name = name.build();
+        let mut builder = X509Builder::new().unwrap();
+        builder.set_version(2).unwrap();
+        builder.set_subject_name(&name).unwrap();
+        builder.set_issuer_name(name.as_ref()).unwrap();
+        builder.set_pubkey(&leaf_key).unwrap();
+        let now = Asn1Time::days_from_now(0).unwrap();
+        let after = Asn1Time::days_from_now(30).unwrap();
+        builder.set_not_before(&now).unwrap();
+        builder.set_not_after(&after).unwrap();
+        builder.sign(&leaf_key, MessageDigest::sha256()).unwrap();
+        let leaf = builder.build();
+        let certs = Stack::new().unwrap();
+        let p7 = openssl::pkcs7::Pkcs7::sign(
+            &leaf,
+            &leaf_key,
+            &certs,
+            b"",
+            openssl::pkcs7::Pkcs7Flags::BINARY | openssl::pkcs7::Pkcs7Flags::DETACHED,
+        )
+        .unwrap();
+        let der = p7.to_der().unwrap();
+        let body = base64::engine::general_purpose::STANDARD.encode(der);
+        let pem = decode_enrollment_response(body.as_bytes(), PkiProtocol::Est).unwrap();
+        let parsed = X509::stack_from_pem(&pem).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(
+            parsed[0]
+                .subject_name()
+                .entries()
+                .next()
+                .unwrap()
+                .data()
+                .as_slice(),
+            b"sae-1"
+        );
+        // Malformed base64 or non-PKCS#7 input fails closed.
+        assert!(decode_enrollment_response(b"not-valid-base64!!", PkiProtocol::Est).is_err());
+    }
 }

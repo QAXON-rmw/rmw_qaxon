@@ -268,6 +268,11 @@ export QAXON_TLS_CA_FILE=/path/to/ca.pem
 export QAXON_TLS_CERT_FILE=/path/to/host.crt
 export QAXON_TLS_KEY_PROVIDER=hsm   # or tpm/pkcs11/external
 export QAXON_EXTERNAL_SIGNER_CMD=/path/to/hsm-bridge
+# Or native PKCS#11:
+# export QAXON_TLS_KEY_PROVIDER=pkcs11
+# export QAXON_PKCS11_MODULE=/usr/lib/.../libpkcs11.so
+# export QAXON_PKCS11_KEY_LABEL=qaxon-host
+# export QAXON_PKCS11_PIN_FILE=$HOME/.config/qaxon/pkcs11.pin
 # never set QAXON_TLS_KEY_FILE in this mode
 ```
 
@@ -314,7 +319,8 @@ mounted and built).
 ## 6. End-to-end QKD test
 
 Pre-session QKD control datagrams are authenticated by default. Configure the
-same `QAXON_QKD_CONTROL_KEY_FILE` (`0600`, at least 16 random bytes) on both
+same `QAXON_QKD_CONTROL_KEY_FILE` (`0600`, at least 16 random bytes) and
+`QAXON_QKD_CONTROL_ALLOWED_SENDERS` (both peer daemon IDs) on both
 hosts (or configure TLS credentials so QAXON signs control datagrams with its
 certificate); for the bundled simulator demo only, the validation script sets
 `QAXON_QKD_ALLOW_UNAUTHENTICATED_CONTROL=1` when no key file is supplied. For a

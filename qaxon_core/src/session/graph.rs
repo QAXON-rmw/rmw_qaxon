@@ -1,4 +1,22 @@
 use super::{Session, TopicEndpointInfo};
+
+fn local_dds_partitions() -> Vec<String> {
+    crate::security_config::dds_partitions()
+}
+
+fn local_dds_data_tags() -> Vec<(String, String)> {
+    let mut tags: Vec<(String, String)> = crate::security_config::dds_data_tags()
+        .into_iter()
+        .collect();
+    tags.sort_by(|left, right| left.0.cmp(&right.0));
+    tags
+}
+
+fn entry_dds_data_tags(entry: &crate::daemon::discovery_shm::TopicEntry) -> Vec<(String, String)> {
+    let mut tags: Vec<(String, String)> = entry.dds_tag_map().into_iter().collect();
+    tags.sort_by(|left, right| left.0.cmp(&right.0));
+    tags
+}
 use crate::daemon::discovery_shm::MAX_TOPIC_TYPE_LEN;
 use crate::types::*;
 use std::collections::HashMap;
@@ -197,6 +215,12 @@ impl Session {
     fn topic_entry_matches_partition(te: &crate::daemon::discovery_shm::TopicEntry) -> bool {
         let name = fixed_cstr(&te.topic_name, "");
         if name.is_empty() {
+            return false;
+        }
+        // DDS named partitions are separate namespaces: an endpoint from a
+        // different partition must not appear in this process's graph, and
+        // the stored per-endpoint metadata must agree with the topic hash.
+        if te.dds_partition_list() != crate::security_config::dds_partitions() {
             return false;
         }
         if let Some(service) = name.strip_prefix(super::SERVICE_REQUEST_PREFIX) {
@@ -1284,6 +1308,8 @@ impl Session {
                 gid: e.gid,
                 qos: e.qos,
                 transport_kind: "qaxon".to_string(),
+                partitions: local_dds_partitions(),
+                data_tags: local_dds_data_tags(),
             });
         }
         drop(pubs);
@@ -1382,6 +1408,8 @@ impl Session {
                             gid,
                             qos: pub_qos,
                             transport_kind: "qaxon".to_string(),
+                            partitions: te.dds_partition_list(),
+                            data_tags: entry_dds_data_tags(te),
                         });
                     }
                 }
@@ -1419,6 +1447,8 @@ impl Session {
                 gid: e.gid,
                 qos: e.qos,
                 transport_kind: "qaxon".to_string(),
+                partitions: local_dds_partitions(),
+                data_tags: local_dds_data_tags(),
             });
         }
         drop(subs);
@@ -1517,6 +1547,8 @@ impl Session {
                             gid,
                             qos: sub_qos,
                             transport_kind: "qaxon".to_string(),
+                            partitions: te.dds_partition_list(),
+                            data_tags: entry_dds_data_tags(te),
                         });
                     }
                 }

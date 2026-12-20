@@ -321,6 +321,32 @@ fn main() -> Result<(), String> {
     let transport = BrokerTransport::from_env()?;
     transport.ensure_allowed()?;
     let keystore = qaxon_core::security_config::Keystore::from_env()?;
+    if let Some(keystore) = keystore.as_ref() {
+        let enclave = std::env::var("QAXON_TLS_ENCLAVE")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| {
+                std::env::var("ROS_SECURITY_ENCLAVE_OVERRIDE")
+                    .ok()
+                    .filter(|value| !value.trim().is_empty())
+            })
+            .unwrap_or_else(|| "/".to_string());
+        let check_domains: Vec<u32> = if domains.is_empty() {
+            vec![std::env::var("ROS_DOMAIN_ID")
+                .ok()
+                .and_then(|value| value.trim().parse::<u32>().ok())
+                .unwrap_or(0)]
+        } else {
+            domains.clone()
+        };
+        for domain in check_domains {
+            keystore.load_enclave(&enclave, domain).map_err(|error| {
+                format!(
+                    "broker keystore validation failed for enclave '{enclave}' domain {domain}: {error}"
+                )
+            })?;
+        }
+    }
 
     // `local_domains` is borrowed for the manager's lifetime; leak the parsed
     // set so the config can hold a `&'static [u32]`.
