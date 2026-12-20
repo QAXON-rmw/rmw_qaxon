@@ -16,6 +16,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: Install OpenSSL development headers
         run: |
@@ -36,6 +38,14 @@ jobs:
       - name: Build
         run: cargo build --locked --manifest-path qaxon_core/Cargo.toml
 
+      - name: Check formatting, strict Clippy, and shell script syntax
+        run: |
+          cargo fmt --manifest-path qaxon_core/Cargo.toml --all -- --check
+          cargo clippy --locked --manifest-path qaxon_core/Cargo.toml --all-targets -- -D warnings
+          for script in .github/scripts/*.sh scripts/*.sh; do
+            bash -n "$script"
+          done
+
       # Deterministic suites: unit tests plus the integration suites that do not
       # depend on bidirectional QUIC/UDP loopback timing.
       - name: Test (unit + SHM + daemon + remote + security)
@@ -46,6 +56,7 @@ jobs:
             --test daemon_integration \
             --test remote_integration \
             --test qkd_quic_psk \
+            --test qkd_credential_reload \
             --test security_env \
             --test security_tls \
             --test security_pki \
@@ -54,6 +65,7 @@ jobs:
             --test security_ct_paths \
             --test security_dds \
             --test security_audit \
+            --test security_audit_durability \
             --test security_hardening
 
       # The test binary skips only bidirectional QUIC service-call cases under

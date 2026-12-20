@@ -69,6 +69,14 @@ fail() {
 
 echo "== rmw_qaxon two-host mTLS/CRL/OCSP/HELLO validation (${ROS_DISTRO}) =="
 
+if ! unshare --mount --ipc --net true >/dev/null 2>&1; then
+  echo "::error::two-host security test requires CAP_SYS_ADMIN and mount/IPC/network namespace privileges" >&2
+  echo "hint: run inside a privileged Linux namespace/container, for example:" >&2
+  echo "  docker run --privileged --rm -v \"$PWD\":/ws -w /ws ros:jazzy bash -lc 'source /opt/ros/jazzy/setup.bash && source install/setup.bash && ./.github/scripts/two_host_security_test.sh'" >&2
+  exit 1
+fi
+echo "  [ok] privileged namespace preflight"
+
 # --- certificate, CRL, and OCSP fixture generation -------------------------
 ca_config="${cert_dir}/ca.cnf"
 cat >"${cert_dir}/leaf.ext" <<'EOF'

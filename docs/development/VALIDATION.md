@@ -6,7 +6,8 @@ out of this repository.
 
 ## Automated baseline
 
-- Rust formatting, strict Clippy, and rustdoc pass with the pinned lockfile.
+- Rust formatting, strict Clippy, shell-script syntax checks (`bash -n`), and
+  rustdoc are enforced in CI with the pinned lockfile.
 - The Rust unit and deterministic integration suites pass. The CI integration
   set covers SHM, SHM payload/metadata encryption and per-enclave key discovery,
   encryption opt-out/key hardening, encrypted-vs-plain key-seed equivalence,
@@ -23,9 +24,13 @@ out of this repository.
   reload, authenticated discovery HELLOs with OCSP enforcement, per-endpoint
   SROS2 partition/data-tag/governance protection-kind enforcement on QXSYNC03,
   authenticated QKD control datagrams with replay/freshness/sender pinning and
-  persistent/per-sender replay/key files, revocation-push chunking/per-peer ACK
-  tracking, durable bounded remote-audit retry/spooling and symlink-safe local
-  audit logs, Certificate Transparency embedded SCT/log pinning/enforcement,
+  persistent/per-sender replay/key files and event-driven KME credential
+  rotation, request-id-bound revocation-push chunking/per-peer ACK tracking and
+  authenticated `QXRPF002` files, durable bounded remote-audit batching/ACK
+  retry/spooling and symlink-safe fsynced local audit logs, private HTTPS
+  revocation CA/mTLS, in-process OCSP responder mTLS/rate-limit/rotation cache
+  invalidation, and fail-closed mixed-fleet rejection tests (layout v8,
+  `QXSYNC03`, QKD v2 control, legacy HELLO/push formats), Certificate Transparency embedded SCT/log pinning/enforcement,
   ML-DSA-65 X.509/TLS CertificateVerify/standard CMS and SROS2 p7s, ACME v2
   http-01/EST `/cacerts`/`/csrattrs`/multipart/SCEP enrollment, native TPM2
   quote/PCR/key-certification and PKCS#11 token identity/attestation, process
@@ -55,7 +60,10 @@ out of this repository.
   `unshare`/`nsenter`/`ip` and fails closed when the namespaces cannot be
   created. `.github/scripts/two_host_security_test.sh` adds a privileged
   two-host mTLS/CRL/stapled-OCSP broker relay and unsigned-HELLO rejection pass;
-  Jazzy CI runs both in a privileged container.
+  it performs an early `unshare --mount --ipc --net` capability preflight and
+  prints a privileged-container hint instead of partially generating fixtures
+  when `CAP_SYS_ADMIN` is unavailable. Jazzy CI runs both in a privileged
+  container; unprivileged local validation can run `bash -n` on the scripts.
 - The QKD QUIC integration test exercises the external-PSK `psk_dhe_ke`
   handshake, rejects missing or mismatched key material, and the QKD/security
   tests cover production profile validation/provisioning and authenticated
