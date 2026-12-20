@@ -669,6 +669,7 @@ impl PkiConfig {
 }
 
 fn read_token(path: &Path) -> Result<Vec<u8>, String> {
+    crate::hardening::verify_private_parent(path, "PKI token")?;
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -782,6 +783,7 @@ fn persist_est_cacerts(config: &PkiConfig, certs: &[X509]) -> Result<(), String>
                 parent.display()
             )
         })?;
+        crate::hardening::verify_owned_nonwritable_directory(parent, "PKI EST cacerts cache")?;
     }
     let mut pem = Vec::new();
     for cert in certs {
@@ -2238,6 +2240,7 @@ fn load_or_create_acme_account_key(path: &Path) -> Result<PKey<Private>, String>
                     parent.display()
                 )
             })?;
+            crate::hardening::verify_private_secret_directory(parent, "PKI ACME account key")?;
         }
     }
     match std::fs::OpenOptions::new()
@@ -2585,6 +2588,7 @@ fn write_acme_account_key(path: &Path, key: &PKey<Private>) -> Result<(), String
                 parent.display()
             )
         })?;
+        crate::hardening::verify_private_secret_directory(parent, "PKI ACME account key")?;
     }
     let tmp = path.with_extension(format!(
         "acme-key.tmp.{}.{}",
@@ -2914,6 +2918,7 @@ async fn acme_request(
                 challenge_dir.display()
             )
         })?;
+        crate::hardening::verify_owned_nonwritable_directory(challenge_dir, "ACME challenge")?;
     }
     let authorizations = order
         .get("authorizations")
@@ -4213,9 +4218,22 @@ pub fn scep_query_from_env() -> Result<Vec<u8>, String> {
                 format!("create SCEP output directory {}: {error}", parent.display())
             })?;
         }
-        std::fs::write(path, &bytes)
-            .map_err(|error| format!("write SCEP output {}: {error}", path.display()))?;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        crate::hardening::verify_private_parent(path, "SCEP output")?;
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(path)
+                .map_err(|error| format!("open SCEP output {}: {error}", path.display()))?;
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+            file.write_all(&bytes)
+                .and_then(|_| file.sync_all())
+                .map_err(|error| format!("write SCEP output {}: {error}", path.display()))?;
+        }
     }
     Ok(bytes)
 }
@@ -4652,6 +4670,11 @@ fn atomic_install(
         if let Some(parent) = parent {
             std::fs::create_dir_all(parent)
                 .map_err(|error| format!("create PKI {label} directory: {error}"))?;
+            if label == "private key" {
+                crate::hardening::verify_private_secret_directory(parent, "PKI private key")?;
+            } else {
+                crate::hardening::verify_owned_nonwritable_directory(parent, "PKI certificate")?;
+            }
         }
     }
     let lock_path = cert_path.with_extension(format!(
@@ -4775,6 +4798,7 @@ fn enroll_or_renew(config: &PkiConfig, allow_existing_valid: bool) -> Result<boo
     if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("create PKI lock directory {}: {error}", parent.display()))?;
+        crate::hardening::verify_owned_nonwritable_directory(parent, "PKI lock")?;
     }
     let lock_file = std::fs::OpenOptions::new()
         .create(true)

@@ -177,11 +177,16 @@ shared-memory protection. The exact claims and residual limits are documented in
   implemented, but physical HSM/TPM/QKD hardware/drivers, production CA/KME/SAE
   services and secrets, and separate service UIDs/user namespaces for
   same-UID isolation are deployment components. `QAXON_HARDEN_PROCESS=1`
-  disables dumpable/ptrace and sets `no_new_privs`; `QAXON_REQUIRE_UID_ISOLATION=1`
-  requires hardening/yama ptrace_scope and enforces same-UID peer rejection at
-  daemon local-node registration/restore, broker attach, and session daemon
-  connection (directly mapped SHM rings and network/direct-session peers still
-  require deployment UID/namespace isolation). Pinned-only
+  disables dumpable/ptrace and sets `no_new_privs`;
+  `QAXON_DROP_CAPABILITIES=1` clears capability sets and
+  `QAXON_SECCOMP=1` installs a deny-list seccomp filter (with hardened user and
+  system systemd units provided); `QAXON_REQUIRE_UID_ISOLATION=1` requires
+  hardening/yama ptrace_scope/cleared capabilities and enforces same-UID peer
+  rejection at daemon local-node registration/restore, broker attach, and
+  session daemon connection (directly mapped SHM rings and network/direct-session
+  peers still require deployment UID/namespace isolation). Secret-directory
+  loaders enforce owner/symlink/non-writable checks and strict `0700` mode under
+  `QAXON_STRICT_KEY_PERMISSIONS=1`. Pinned-only
   mode without an issuer chain cannot validate CRL/OCSP and fails closed.
 - **Default PKI/TLS signatures and DDS transport limits.** ML-DSA-44/65/87
   X.509/TLS/CMS is opt-in (`QAXON_TLS_KEY_PROVIDER=mldsa` or

@@ -142,6 +142,7 @@ impl QkdConfig {
     }
 
     fn from_beta_profile_dir(profile_dir: &Path) -> Result<Self, String> {
+        crate::hardening::verify_private_secret_directory(profile_dir, "QKD profile")?;
         let profile_path = profile_dir.join("profile");
         let profile_text = std::fs::read_to_string(&profile_path).map_err(|error| {
             format!(
@@ -199,6 +200,7 @@ impl QkdConfig {
     }
 
     fn from_production_profile(profile_dir: &Path, text: &str) -> Result<Self, String> {
+        crate::hardening::verify_private_secret_directory(profile_dir, "QKD profile")?;
         let mut kme_url = None;
         let mut sae_id = None;
         let mut ca_rel = None;
@@ -496,6 +498,7 @@ pub fn provision_qkd_profile(
         .map_err(|error| format!("create QKD profile dir {}: {error}", output_dir.display()))?;
     std::fs::set_permissions(output_dir, std::fs::Permissions::from_mode(0o700))
         .map_err(|error| format!("chmod QKD profile dir: {error}"))?;
+    crate::hardening::verify_private_path(output_dir)?;
     let ca_bytes = std::fs::read(ca_cert)
         .map_err(|error| format!("read CA certificate {}: {error}", ca_cert.display()))?;
     let cert_bytes = std::fs::read(client_cert)
@@ -2283,6 +2286,7 @@ fn record_qkd_control_nonce_persistent(
             )
         })?;
     }
+    crate::hardening::verify_private_parent(path, "QKD replay file")?;
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .read(true)

@@ -222,6 +222,7 @@ fn shm_encryption_opt_out_key_hardening_and_audit_log() {
     for (enclave, seed) in [("talker", [0x11u8; 32]), ("listener", [0x22u8; 32])] {
         let dir = keystore.join("enclaves").join(enclave);
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::write(dir.join("key.pem"), seed).unwrap();
     }
     std::env::set_var("ROS_SECURITY_KEYSTORE", &keystore);

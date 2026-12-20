@@ -116,11 +116,12 @@ AES-256-GCM with a per-user or per-enclave key. See
   secrets. Hardware testing uses compiled mock PKCS#11 and software TPM
   transports. Physical hardware, production services, and separate service
   UIDs/namespaces for same-UID isolation remain deployment components;
-  `QAXON_HARDEN_PROCESS=1`/`QAXON_REQUIRE_UID_ISOLATION=1` provide process
-  hardening and enforce fail-closed same-UID peer checks at daemon local-node
-  registration/restore, broker attach, and session daemon connection (directly
-  mapped SHM rings and network/direct-session peers still require deployment
-  UID/namespace isolation).
+  `QAXON_HARDEN_PROCESS=1`/`QAXON_DROP_CAPABILITIES=1`/`QAXON_SECCOMP=1` provide
+  process hardening, capability dropping, and seccomp deny-list controls, and
+  `QAXON_REQUIRE_UID_ISOLATION=1` enforces fail-closed same-UID peer checks at
+  daemon local-node registration/restore, broker attach, and session daemon
+  connection (directly mapped SHM rings and network/direct-session peers still
+  require deployment UID/namespace isolation).
 - **Same-UID SHM isolation is not a cryptographic enclave boundary.** Keystore
   key files are readable by processes running as the same Unix user, and those
   processes can map rings or override the enclave selector. Metadata encryption

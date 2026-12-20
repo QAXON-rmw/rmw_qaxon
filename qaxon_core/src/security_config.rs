@@ -823,6 +823,7 @@ impl TlsCredentials {
                 .unwrap_or_else(|| "/".to_string());
             validate_enclave_name(&enclave)?;
             let keystore_path = PathBuf::from(keystore_path);
+            crate::hardening::verify_private_secret_directory(&keystore_path, "ROS keystore")?;
             let enclave_dir = enclave_dir(&keystore_path, &enclave);
             let cert_path = enclave_dir.join("cert.pem");
             let key_path = enclave_dir.join("key.pem");
@@ -1240,6 +1241,7 @@ pub(crate) fn read_private_key_bytes(path: &Path, label: &str) -> Result<Vec<u8>
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::sync::OnceLock;
     static WARNED: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
+    crate::hardening::verify_private_parent(path, label)?;
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -4962,6 +4964,8 @@ fn write_audit_line(path: &Path, base: &str) -> (String, String, String) {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
+        crate::hardening::verify_private_parent(path, "audit log")
+            .map_err(std::io::Error::other)?;
         let file = std::fs::OpenOptions::new()
             .create(true)
             .read(true)
@@ -5094,6 +5098,7 @@ fn remote_audit_config() -> Result<Option<RemoteAuditConfig>, String> {
                 )
             })?;
         }
+        crate::hardening::verify_private_parent(path, "audit remote spool")?;
     }
     let spool_max_events = std::env::var("QAXON_AUDIT_REMOTE_SPOOL_MAX_EVENTS")
         .ok()
@@ -5167,6 +5172,7 @@ fn append_remote_audit_spool_event(path: &Path, event: &RemoteAuditEvent) -> Res
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)
         .map_err(|error| format!("create audit spool directory {}: {error}", parent.display()))?;
+    crate::hardening::verify_private_secret_directory(parent, "audit spool")?;
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -5253,6 +5259,7 @@ fn save_remote_audit_spool(
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)
         .map_err(|error| format!("create audit spool directory {}: {error}", parent.display()))?;
+    crate::hardening::verify_private_secret_directory(parent, "audit spool")?;
     let temp = parent.join(format!(
         ".{}.tmp.{}",
         path.file_name()
@@ -7979,6 +7986,7 @@ fn validate_enclave_key_material(
 }
 
 fn load_keystore_state(path: &Path) -> Result<KeystoreState, String> {
+    crate::hardening::verify_private_secret_directory(path, "ROS keystore")?;
     let permissions_ca_path = [
         path.join("public/permissions_ca.cert.pem"),
         path.join("public/ca.cert.pem"),

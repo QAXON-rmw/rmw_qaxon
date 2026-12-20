@@ -82,6 +82,8 @@ install(PROGRAMS "${QAXON_BROKER_BIN}" DESTINATION lib)
 install(PROGRAMS "${QAXON_QKD_PROVISION_BIN}" DESTINATION lib)
 install(FILES resource/qaxon-daemon.service
     DESTINATION share/${PROJECT_NAME}/systemd/user)
+install(FILES resource/qaxon-daemon.system.service
+    DESTINATION share/${PROJECT_NAME}/systemd/system)
 install(DIRECTORY include/ DESTINATION include)
 
 # A normal build installs no SAE identity and is ready for classic mode.

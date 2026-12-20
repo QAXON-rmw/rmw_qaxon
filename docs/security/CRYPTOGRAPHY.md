@@ -593,11 +593,16 @@ Connection setup rejects:
   enforcement. Physical HSM/TPM2 devices and drivers, production CA/KME/SAE
   services and secrets, and same-UID kernel isolation (use distinct service
   accounts/user namespaces; `QAXON_HARDEN_PROCESS=1` disables dumpable/ptrace
-  and sets `no_new_privs`, while `QAXON_REQUIRE_UID_ISOLATION=1` requires
-  hardened startup and enforces fail-closed same-UID peer checks at daemon
-  local-node registration/restore, broker attach, and session daemon connection;
-  directly mapped SHM rings and network/direct-session peers still require
-  deployment-level UID/namespace isolation)
+  and sets `no_new_privs`, `QAXON_DROP_CAPABILITIES=1` clears ambient/bounded/
+  effective/permitted/inheritable capabilities, `QAXON_SECCOMP=1` installs a
+  deny-list seccomp filter, and `QAXON_REQUIRE_UID_ISOLATION=1` requires
+  hardened non-root startup with cleared capabilities and enforces fail-closed
+  same-UID peer checks at daemon local-node registration/restore, broker attach,
+  and session daemon connection; directly mapped SHM rings and
+  network/direct-session peers still require deployment-level UID/namespace
+  isolation. Secret loaders verify parent/directory ownership, symlink, and
+  non-writability (strict `0700` directories with
+  `QAXON_STRICT_KEY_PERMISSIONS=1`).)
   remain deployment components. OCSP response generation still
   invokes the system `openssl` CLI. ML-DSA revocation is not supported by the
   custom ML-DSA verifier: revocation configuration with ML-DSA chains is

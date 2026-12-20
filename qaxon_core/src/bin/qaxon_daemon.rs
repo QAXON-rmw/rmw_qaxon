@@ -556,6 +556,16 @@ fn parse_args() -> Config {
                     process::exit(1);
                 }
             },
+            "--isolation-report" => match qaxon_core::hardening::process_isolation_report() {
+                Ok(report) => {
+                    println!("{}", report.summary());
+                    process::exit(0);
+                }
+                Err(error) => {
+                    eprintln!("qaxon_daemon: read process isolation report failed: {error}");
+                    process::exit(1);
+                }
+            },
             "--help" => {
                 println!("QAXON Daemon - persistent graph cache for ros2 CLI");
                 println!();
@@ -565,6 +575,7 @@ fn parse_args() -> Config {
                 println!("FLAGS:");
                 println!("  --foreground    Run in foreground (don't daemonize)");
                 println!("  --status        Check if daemon is running");
+                println!("  --isolation-report Print applied process isolation controls");
                 println!("  --help          Print this help");
                 println!();
                 println!("OPTIONS:");
