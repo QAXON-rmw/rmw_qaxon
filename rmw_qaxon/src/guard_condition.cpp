@@ -270,8 +270,7 @@ rmw_ret_t rmw_subscription_set_content_filter(
     if (!qaxon_init_filter_cache(sub_data->type_support, *new_cache)) {
       delete new_cache;
       free(new_expression);
-      RMW_SET_ERROR_MSG(
-          "content filters require introspection type support");
+      RMW_SET_ERROR_MSG("content filters require introspection type support");
       return RMW_RET_UNSUPPORTED;
     }
     if (!parse_filter_expression(expanded, new_cache->clauses) ||

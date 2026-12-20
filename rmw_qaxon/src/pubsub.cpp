@@ -581,8 +581,8 @@ rmw_ret_t rmw_publish_serialized_message(
   qaxon_publisher_data_t *data = (qaxon_publisher_data_t *)publisher->data;
 
   int64_t seq = qaxon_session_publish_with_gid(
-      data->session_id, data->topic_name, data->gid,
-      serialized_message->buffer, serialized_message->buffer_length);
+      data->session_id, data->topic_name, data->gid, serialized_message->buffer,
+      serialized_message->buffer_length);
 
   if (seq < 0) {
     RMW_SET_ERROR_MSG("qaxon_session_publish failed");
@@ -788,16 +788,15 @@ rmw_take_serialized_message(const rmw_subscription_t *subscription,
     uint32_t actual_len = 0;
     for (int resize_attempt = 0; resize_attempt < 8; ++resize_attempt) {
       actual_len = static_cast<uint32_t>(expected_size);
-      ret =
-          data->reader_token != 0
-              ? qaxon_session_take_next_reader(
-                    data->session_id, data->topic_name, &data->next_seq,
-                    &data->last_start_seq, serialized_message->buffer,
-                    &actual_len, data->reader_token)
-              : qaxon_session_take_next(data->session_id, data->topic_name,
-                                        &data->next_seq, &data->last_start_seq,
-                                        serialized_message->buffer,
-                                        &actual_len);
+      ret = data->reader_token != 0
+                ? qaxon_session_take_next_reader(
+                      data->session_id, data->topic_name, &data->next_seq,
+                      &data->last_start_seq, serialized_message->buffer,
+                      &actual_len, data->reader_token)
+                : qaxon_session_take_next(
+                      data->session_id, data->topic_name, &data->next_seq,
+                      &data->last_start_seq, serialized_message->buffer,
+                      &actual_len);
       if (ret == 0) {
         break;
       }
@@ -829,10 +828,9 @@ rmw_take_serialized_message(const rmw_subscription_t *subscription,
     if (ret == -3) {
       break; // no data or slot still being written
     }
-    if (has_filter &&
-        !qaxon_filter_accepts_serialized(filter_cache, data->callbacks,
-                                         serialized_message->buffer,
-                                         actual_len)) {
+    if (has_filter && !qaxon_filter_accepts_serialized(
+                          filter_cache, data->callbacks,
+                          serialized_message->buffer, actual_len)) {
       continue; // filtered out — try the next queued sample
     }
     serialized_message->buffer_length = actual_len;

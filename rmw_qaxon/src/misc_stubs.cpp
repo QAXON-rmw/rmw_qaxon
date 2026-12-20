@@ -577,8 +577,7 @@ rmw_ret_t rmw_take_serialized_message_with_info(
       out_len = static_cast<uint32_t>(serialized_message->buffer_capacity);
       ret = qaxon_session_take_serialized_message_with_info_next(
           data->session_id, data->topic_name, &data->next_seq,
-          serialized_message->buffer, &out_len, &source_ts, &recv_ts,
-          &seq_num);
+          serialized_message->buffer, &out_len, &source_ts, &recv_ts, &seq_num);
       if (ret == 0) {
         break;
       }
@@ -616,8 +615,7 @@ rmw_ret_t rmw_take_serialized_message_with_info(
     }
     if (has_filter &&
         !qaxon_filter_accepts_serialized(filter_cache, data->callbacks,
-                                         serialized_message->buffer,
-                                         out_len)) {
+                                         serialized_message->buffer, out_len)) {
       continue; // filtered out — try the next queued sample
     }
     *taken = true;
@@ -1055,6 +1053,39 @@ rmw_ret_t rmw_get_publishers_info_by_topic(
   return fill_endpoint_info(sid, topic_name, allocator, publishers_info,
                             RMW_ENDPOINT_PUBLISHER);
 }
+
+#if RMW_QAXON_HAS_SERVICE_ENDPOINT_INFO
+static rmw_ret_t fill_service_endpoint_info(
+    const rmw_node_t *node, rcutils_allocator_t *allocator,
+    const char *service_name, bool no_mangle, bool servers,
+    rmw_service_endpoint_info_array_t *info_array) {
+  if (!node || !allocator || !service_name || !info_array)
+    return RMW_RET_INVALID_ARGUMENT;
+  (void)no_mangle;
+  (void)servers;
+  if (info_array->size != 0 || info_array->info_array != nullptr)
+    return RMW_RET_INVALID_ARGUMENT;
+  // Service endpoint introspection is not populated by rmw_qaxon yet, but
+  // Lyrical resolves these RMW ABI entry points during initialization.
+  return RMW_RET_OK;
+}
+
+rmw_ret_t rmw_get_clients_info_by_service(
+    const rmw_node_t *node, rcutils_allocator_t *allocator,
+    const char *service_name, bool no_mangle,
+    rmw_service_endpoint_info_array_t *clients_info) {
+  return fill_service_endpoint_info(node, allocator, service_name, no_mangle,
+                                    false, clients_info);
+}
+
+rmw_ret_t rmw_get_servers_info_by_service(
+    const rmw_node_t *node, rcutils_allocator_t *allocator,
+    const char *service_name, bool no_mangle,
+    rmw_service_endpoint_info_array_t *servers_info) {
+  return fill_service_endpoint_info(node, allocator, service_name, no_mangle,
+                                    true, servers_info);
+}
+#endif
 
 // ─── QoS compatibility and service QoS stubs ────────────────────────────────
 

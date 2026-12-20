@@ -9244,16 +9244,51 @@ fn load_governance(keystore: &Path, permissions_ca: &[Vec<u8>]) -> Result<Govern
 }
 
 fn parse_datetime_utc(value: &str) -> Option<i64> {
-    let value = value.trim().trim_end_matches('Z');
-    let (date, time) = value.split_once('T').or_else(|| value.split_once(' '))?;
+    let value = value.trim();
+    let (datetime, offset_secs) =
+        if let Some(stripped) = value.strip_suffix('Z').or_else(|| value.strip_suffix('z')) {
+            (stripped, 0i64)
+        } else {
+            let time_sep = value.find(['T', ' '])?;
+            if let Some(rel_pos) = value[time_sep + 1..].rfind(['+', '-']) {
+                let pos = time_sep + 1 + rel_pos;
+                let tz = &value[pos..];
+                let sign = if tz.starts_with('-') { -1i64 } else { 1i64 };
+                let body = &tz[1..];
+                let (tz_hour, tz_minute) = if let Some((hour, minute)) = body.split_once(':') {
+                    (hour, minute)
+                } else if body.len() == 4 {
+                    (&body[..2], &body[2..])
+                } else {
+                    return None;
+                };
+                let tz_hour: i64 = tz_hour.parse().ok()?;
+                let tz_minute: i64 = tz_minute.parse().ok()?;
+                if tz_hour > 23 || tz_minute > 59 {
+                    return None;
+                }
+                (&value[..pos], sign * (tz_hour * 3600 + tz_minute * 60))
+            } else {
+                (value, 0i64)
+            }
+        };
+    let (date, time) = datetime
+        .split_once('T')
+        .or_else(|| datetime.split_once(' '))?;
     let mut date_parts = date.split('-');
     let year: i64 = date_parts.next()?.parse().ok()?;
     let month: i64 = date_parts.next()?.parse().ok()?;
     let day: i64 = date_parts.next()?.parse().ok()?;
+    if date_parts.next().is_some() {
+        return None;
+    }
     let mut time_parts = time.split(':');
     let hour: i64 = time_parts.next()?.parse().ok()?;
     let minute: i64 = time_parts.next()?.parse().ok()?;
     let second_part = time_parts.next()?;
+    if time_parts.next().is_some() {
+        return None;
+    }
     let second: i64 = second_part.split('.').next()?.parse().ok()?;
     if !(1..=12).contains(&month)
         || !(1..=31).contains(&day)
@@ -9271,7 +9306,7 @@ fn parse_datetime_utc(value: &str) -> Option<i64> {
     let doy = (153 * mp + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146097 + doe - 719468;
-    Some(days * 86400 + hour * 3600 + minute * 60 + second)
+    Some(days * 86400 + hour * 3600 + minute * 60 + second - offset_secs)
 }
 
 fn validate_permissions_element(parent: Option<&str>, name: &str) -> Result<(), String> {
@@ -11006,5 +11041,19 @@ mod tests {
             &partitions,
             &overridden,
         ));
+    }
+
+    #[test]
+    fn parse_datetime_accepts_rfc3339_offsets() {
+        let base = parse_datetime_utc("2026-12-20T23:44:44").unwrap();
+        assert_eq!(parse_datetime_utc("2026-12-20T23:44:44Z"), Some(base));
+        assert_eq!(parse_datetime_utc("2026-12-20T23:44:44+00:00"), Some(base));
+        assert_eq!(parse_datetime_utc("2026-12-21T01:44:44+02:00"), Some(base));
+        assert_eq!(parse_datetime_utc("2026-12-20T18:44:44-05:00"), Some(base));
+        assert_eq!(
+            parse_datetime_utc("2026-12-20T23:44:44.123456+00:00"),
+            Some(base)
+        );
+        assert_eq!(parse_datetime_utc("2026-12-20T23:44:44+25:00"), None);
     }
 }

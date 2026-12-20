@@ -68,7 +68,7 @@ public:
     return *dispatcher;
   }
 
-    rmw_ret_t set(CallbackKind kind, uint64_t session_id, const char *name,
+  rmw_ret_t set(CallbackKind kind, uint64_t session_id, const char *name,
                 const std::shared_ptr<qaxon_callback_state> &state,
                 rmw_event_callback_t callback, const void *user_data) {
     if (!name || !state) {
@@ -188,8 +188,8 @@ private:
             const int64_t count =
                 qaxon_session_event_count(it->session_id, it->event_handle);
             if (count > 0 && it->event_notified &&
-                it->event_notified->exchange(count, std::memory_order_acq_rel) !=
-                    count) {
+                it->event_notified->exchange(
+                    count, std::memory_order_acq_rel) != count) {
               calls.emplace_back(it->callback, it->user_data);
             }
             ++it;
@@ -294,9 +294,9 @@ rmw_ret_t rmw_event_set_callback(rmw_event_t *event,
   auto *ev = static_cast<qaxon_event_data_t *>(event->data);
   ev->on_event_callback.store(callback, std::memory_order_relaxed);
   ev->on_event_user_data.store(user_data, std::memory_order_relaxed);
-  CallbackDispatcher::instance().set_event(
-      ev->session_id, ev->event_handle, callback, user_data,
-      &ev->last_notified_count);
+  CallbackDispatcher::instance().set_event(ev->session_id, ev->event_handle,
+                                           callback, user_data,
+                                           &ev->last_notified_count);
   if (!callback) {
     ev->last_notified_count.store(-1, std::memory_order_relaxed);
     return RMW_RET_OK;

@@ -12,6 +12,12 @@
 #include "rmw/get_network_flow_endpoints.h"
 #include "rmw/get_node_info_and_types.h"
 #include "rmw/get_service_names_and_types.h"
+#if __has_include("rmw/get_service_endpoint_info.h")
+#include "rmw/get_service_endpoint_info.h"
+#define RMW_QAXON_HAS_SERVICE_ENDPOINT_INFO 1
+#else
+#define RMW_QAXON_HAS_SERVICE_ENDPOINT_INFO 0
+#endif
 #include "rmw/get_topic_endpoint_info.h"
 #include "rmw/get_topic_names_and_types.h"
 #include "rmw/rmw.h"
@@ -260,10 +266,10 @@ extern int64_t qaxon_session_publish_with_tags(uint64_t session_id,
                                                const char *topic,
                                                const uint8_t *publisher_gid,
                                                const uint8_t *data,
-                                               uint32_t len,
-                                               const char *tags);
+                                               uint32_t len, const char *tags);
 extern char *qaxon_session_sample_data_tags(uint64_t session_id,
-                                            const char *topic_name, uint64_t seq);
+                                            const char *topic_name,
+                                            uint64_t seq);
 extern int32_t qaxon_session_set_dds_partition_qos(uint64_t session_id,
                                                    const char *partitions);
 extern int32_t qaxon_session_set_dds_data_tags_qos(uint64_t session_id,
@@ -359,8 +365,9 @@ extern int32_t qaxon_session_create_service_with_qos_token(
     uint64_t *server_token_out, uint64_t *initial_seq_out);
 extern int32_t qaxon_session_destroy_service(uint64_t session_id,
                                              const char *service_name);
-extern int32_t qaxon_session_destroy_service_token(
-    uint64_t session_id, const char *service_name, uint64_t server_token);
+extern int32_t qaxon_session_destroy_service_token(uint64_t session_id,
+                                                   const char *service_name,
+                                                   uint64_t server_token);
 extern int32_t qaxon_session_create_client(uint64_t session_id,
                                            const char *service_name,
                                            const char *service_type,
@@ -584,9 +591,10 @@ extern int32_t qaxon_session_publisher_gid(uint64_t session_id,
 extern int32_t qaxon_session_subscription_gid(uint64_t session_id,
                                               const char *topic_name,
                                               uint8_t *gid_out);
-extern int32_t qaxon_session_subscription_gid_for_reader(
-    uint64_t session_id, const char *topic_name, uint64_t reader_token,
-    uint8_t *gid_out);
+extern int32_t qaxon_session_subscription_gid_for_reader(uint64_t session_id,
+                                                         const char *topic_name,
+                                                         uint64_t reader_token,
+                                                         uint8_t *gid_out);
 extern int32_t qaxon_session_client_gid(uint64_t session_id,
                                         const char *service_name,
                                         uint8_t *gid_out);
@@ -1291,7 +1299,7 @@ static inline bool parse_single_constraint(const std::string &expr,
           (ch == '!' && next == '=')) {
         op_pos = i;
         op_len = 2;
-        op = (ch == '>') ? FilterOp::GE
+        op = (ch == '>')   ? FilterOp::GE
              : (ch == '<') ? FilterOp::LE
                            : FilterOp::NE;
         break;
@@ -1300,7 +1308,9 @@ static inline bool parse_single_constraint(const std::string &expr,
     if (ch == '=' || ch == '>' || ch == '<') {
       op_pos = i;
       op_len = 1;
-      op = (ch == '=') ? FilterOp::EQ : (ch == '>') ? FilterOp::GT : FilterOp::LT;
+      op = (ch == '=')   ? FilterOp::EQ
+           : (ch == '>') ? FilterOp::GT
+                         : FilterOp::LT;
       break;
     }
   }
@@ -1351,9 +1361,10 @@ static inline bool parse_single_constraint(const std::string &expr,
 }
 
 /// Replace standard `%N` expression parameters with typed SQL literals.
-static inline bool qaxon_expand_filter_parameters(
-    const std::string &expression,
-    const std::vector<std::string> &parameters, std::string &expanded) {
+static inline bool
+qaxon_expand_filter_parameters(const std::string &expression,
+                               const std::vector<std::string> &parameters,
+                               std::string &expanded) {
   expanded.clear();
   expanded.reserve(expression.size() + 32);
   bool in_single = false;
@@ -1414,8 +1425,9 @@ static inline bool qaxon_expand_filter_parameters(
 
 /// Find ` AND ` or ` OR ` outside quoted string literals (case-insensitive).
 /// Returns the index of the leading space, or std::string::npos.
-static inline size_t qaxon_find_keyword_outside_quotes(
-    const std::string &text, const char *keyword, size_t start) {
+static inline size_t qaxon_find_keyword_outside_quotes(const std::string &text,
+                                                       const char *keyword,
+                                                       size_t start) {
   const size_t length = strlen(keyword);
   bool in_single = false;
   bool in_double = false;
@@ -1434,8 +1446,7 @@ static inline size_t qaxon_find_keyword_outside_quotes(
       continue;
     bool match = true;
     for (size_t k = 0; k < length; ++k) {
-      const unsigned char left =
-          static_cast<unsigned char>(text[i + 1 + k]);
+      const unsigned char left = static_cast<unsigned char>(text[i + 1 + k]);
       const unsigned char right = static_cast<unsigned char>(keyword[k]);
       if (std::tolower(left) != std::tolower(right)) {
         match = false;
@@ -1501,7 +1512,8 @@ parse_filter_expression(const std::string &expression,
     std::vector<FilterConstraint> clause;
     size_t and_start = 0;
     while (true) {
-      size_t and_end = qaxon_find_keyword_outside_quotes(or_part, "AND", and_start);
+      size_t and_end =
+          qaxon_find_keyword_outside_quotes(or_part, "AND", and_start);
       FilterConstraint c;
       if (!parse_single_constraint(
               (and_end == std::string::npos)
@@ -1544,11 +1556,11 @@ get_introspection_members_cpp(
   if (!type_support)
     return NULL;
   const rosidl_message_type_support_t *ts = dispatch_message_typesupport(
-      type_support, rosidl_typesupport_introspection_cpp::typesupport_identifier);
+      type_support,
+      rosidl_typesupport_introspection_cpp::typesupport_identifier);
   if (ts && ts->data) {
     return static_cast<
-        const rosidl_typesupport_introspection_cpp::MessageMembers *>(
-        ts->data);
+        const rosidl_typesupport_introspection_cpp::MessageMembers *>(ts->data);
   }
   rcutils_reset_error();
   return NULL;
@@ -1590,15 +1602,14 @@ struct QaxonFilterCache {
   bool use_cpp = false;
   size_t message_size = 0;
   const void *root_members = nullptr;
-  const rosidl_typesupport_introspection_c__MessageMembers *c_members =
-      nullptr;
+  const rosidl_typesupport_introspection_c__MessageMembers *c_members = nullptr;
   const rosidl_typesupport_introspection_cpp::MessageMembers *cpp_members =
       nullptr;
 };
 
 /// Map a scalar introspection type id to storage.
-static inline bool qaxon_filter_scalar_storage(
-    uint8_t type_id, bool cpp_string, QaxonFilterFieldStorage &out) {
+static inline bool qaxon_filter_scalar_storage(uint8_t type_id, bool cpp_string,
+                                               QaxonFilterFieldStorage &out) {
   switch (type_id) {
   case rosidl_typesupport_introspection_c__ROS_TYPE_BOOL:
     out = QaxonFilterFieldStorage::BOOL;
@@ -1651,9 +1662,8 @@ static inline bool qaxon_select_member(const QaxonFilterCache &cache,
   if (!members)
     return false;
   if (cache.use_cpp) {
-    const auto *cpp_members =
-        static_cast<const rosidl_typesupport_introspection_cpp::MessageMembers *>(
-            members);
+    const auto *cpp_members = static_cast<
+        const rosidl_typesupport_introspection_cpp::MessageMembers *>(members);
     for (uint32_t i = 0; i < cpp_members->member_count_; ++i) {
       const auto &member = cpp_members->members_[i];
       if (member.name_ && name == member.name_) {
@@ -1697,8 +1707,9 @@ static inline const void *qaxon_nested_members(const QaxonFilterCache &cache,
   return get_introspection_members(member.nested_ts);
 }
 
-static inline bool qaxon_validate_path(const QaxonFilterCache &cache,
-                                       const std::vector<FilterPathToken> &path) {
+static inline bool
+qaxon_validate_path(const QaxonFilterCache &cache,
+                    const std::vector<FilterPathToken> &path) {
   const void *members = cache.root_members;
   if (!members || path.empty())
     return false;
@@ -1708,13 +1719,15 @@ static inline bool qaxon_validate_path(const QaxonFilterCache &cache,
     if (!qaxon_select_member(cache, members, token.name, member))
       return false;
     if (member.is_array) {
-      if (!token.has_index || (member.array_size == 0 && !member.size_function) ||
+      if (!token.has_index ||
+          (member.array_size == 0 && !member.size_function) ||
           !member.get_const_function)
         return false;
     } else if (token.has_index) {
       return false;
     }
-    if (member.type_id == rosidl_typesupport_introspection_c__ROS_TYPE_MESSAGE) {
+    if (member.type_id ==
+        rosidl_typesupport_introspection_c__ROS_TYPE_MESSAGE) {
       const bool array_ok =
           !member.is_array || (member.size_function || member.array_size > 0);
       if (!array_ok)
@@ -1749,13 +1762,12 @@ static inline bool qaxon_validate_filter_cache(const QaxonFilterCache &cache) {
 
 /// Populate a filter cache from C or C++ introspection metadata. Prefer the
 /// layout that matches the type-support handle, then fall back to the other.
-static inline bool qaxon_init_filter_cache(
-    const rosidl_message_type_support_t *type_support,
-    QaxonFilterCache &cache) {
+static inline bool
+qaxon_init_filter_cache(const rosidl_message_type_support_t *type_support,
+                        QaxonFilterCache &cache) {
   if (!type_support)
     return false;
-  const bool prefer_c =
-      is_c_typesupport(type_support->typesupport_identifier);
+  const bool prefer_c = is_c_typesupport(type_support->typesupport_identifier);
   for (int attempt = 0; attempt < 2; ++attempt) {
     const bool use_c = (attempt == 0) ? prefer_c : !prefer_c;
     if (use_c) {
@@ -1891,11 +1903,10 @@ static inline bool qaxon_resolve_field_value(
       if (index + 1 != constraint.path.size())
         return false;
       QaxonFilterFieldStorage storage;
-      if (!qaxon_filter_scalar_storage(member.type_id, cache.use_cpp,
-                                       storage))
+      if (!qaxon_filter_scalar_storage(member.type_id, cache.use_cpp, storage))
         return false;
-      return qaxon_read_scalar(element, storage, out_type, out_int,
-                               out_double, out_str);
+      return qaxon_read_scalar(element, storage, out_type, out_int, out_double,
+                               out_str);
     }
     if (token.has_index)
       return false;
@@ -1912,8 +1923,8 @@ static inline bool qaxon_resolve_field_value(
     QaxonFilterFieldStorage storage;
     if (!qaxon_filter_scalar_storage(member.type_id, cache.use_cpp, storage))
       return false;
-    return qaxon_read_scalar(member_ptr, storage, out_type, out_int,
-                             out_double, out_str);
+    return qaxon_read_scalar(member_ptr, storage, out_type, out_int, out_double,
+                             out_str);
   }
   return false;
 }
@@ -2047,6 +2058,5 @@ static inline bool qaxon_filter_accepts_serialized(
   free(message);
   return accepted;
 }
-
 
 #endif // RMW_QAXON__INTERNAL_HPP_

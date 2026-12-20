@@ -160,8 +160,7 @@ rmw_ret_t rmw_destroy_service(rmw_node_t *node, rmw_service_t *service) {
       (void)unregister_ret;
       qaxon_trace_fd_event("destroy", "service", data->request_eventfd,
                            data->service_name);
-      qaxon_session_destroy_service_token(data->session_id,
-                                          data->service_name,
+      qaxon_session_destroy_service_token(data->session_id, data->service_name,
                                           data->server_token);
       if (data->service_name)
         free(data->service_name);

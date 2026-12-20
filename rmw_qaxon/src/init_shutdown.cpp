@@ -38,8 +38,9 @@ rmw_ret_t rmw_init(const rmw_init_options_t *options, rmw_context_t *context) {
   if (options->domain_id != RMW_DEFAULT_DOMAIN_ID) {
     domain_id = options->domain_id;
   }
-  const char *enclave =
-      (options->enclave && options->enclave[0] != '\0') ? options->enclave : "/";
+  const char *enclave = (options->enclave && options->enclave[0] != '\0')
+                            ? options->enclave
+                            : "/";
   // ROS_SECURITY_ENCLAVE_OVERRIDE is the standard way for tools that do not
   // pass --enclave to select an enclave explicitly.
   const char *enclave_override = getenv("ROS_SECURITY_ENCLAVE_OVERRIDE");
