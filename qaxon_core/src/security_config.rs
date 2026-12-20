@@ -4919,6 +4919,24 @@ fn audit_line_hash(input: &[u8]) -> [u8; 32] {
     }
 }
 
+fn parse_audit_hash_line(line: &str) -> Option<[u8; 32]> {
+    let pos = line.rfind(" hash=")?;
+    let hex = line[pos + 6..].trim();
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (index, chunk) in hex.as_bytes().chunks_exact(2).enumerate() {
+        let byte = u8::from_str_radix(std::str::from_utf8(chunk).ok()?, 16).ok()?;
+        out[index] = byte;
+    }
+    Some(out)
+}
+
+/// Read the last non-empty audit line by scanning backwards in bounded chunks
+/// rather than assuming the line fits in the last 8 KiB. Long event details
+/// and trailing blank padding therefore cannot break chain continuation after
+/// a restart.
 fn last_audit_hash(file: &mut std::fs::File) -> [u8; 32] {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(len) = file.seek(SeekFrom::End(0)) else {
@@ -4927,33 +4945,40 @@ fn last_audit_hash(file: &mut std::fs::File) -> [u8; 32] {
     if len == 0 {
         return [0u8; 32];
     }
-    let read_len = len.min(8192) as usize;
-    if file.seek(SeekFrom::End(-(read_len as i64))).is_err() {
-        return [0u8; 32];
-    }
-    let mut tail = vec![0u8; read_len];
-    if file.read_exact(&mut tail).is_err() {
-        return [0u8; 32];
-    }
-    let text = String::from_utf8_lossy(&tail);
-    let Some(line) = text.lines().rev().find(|line| !line.is_empty()) else {
-        return [0u8; 32];
-    };
-    let Some(pos) = line.rfind(" hash=") else {
-        return [0u8; 32];
-    };
-    let hex = line[pos + 6..].trim();
-    if hex.len() != 64 {
-        return [0u8; 32];
-    }
-    let mut out = [0u8; 32];
-    for (index, chunk) in hex.as_bytes().chunks_exact(2).enumerate() {
-        let Ok(byte) = u8::from_str_radix(std::str::from_utf8(chunk).unwrap_or("00"), 16) else {
+    const CHUNK: u64 = 8192;
+    const MAX_SCAN_BYTES: u64 = 16 * 1024 * 1024;
+    let mut position = len;
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut scanned = 0u64;
+    while position > 0 && scanned < MAX_SCAN_BYTES {
+        let read_len = position.min(CHUNK).min(MAX_SCAN_BYTES - scanned);
+        position -= read_len;
+        scanned += read_len;
+        if file.seek(SeekFrom::Start(position)).is_err() {
             return [0u8; 32];
-        };
-        out[index] = byte;
+        }
+        let mut chunk = vec![0u8; read_len as usize];
+        if file.read_exact(&mut chunk).is_err() {
+            return [0u8; 32];
+        }
+        chunk.extend_from_slice(&buffer);
+        buffer = chunk;
+        let text = String::from_utf8_lossy(&buffer);
+        let trimmed = text.trim_end_matches(['\r', '\n', ' ', '\t']);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let line = trimmed.rsplit('\n').next().unwrap_or(trimmed);
+        if let Some(hash) = parse_audit_hash_line(line) {
+            return hash;
+        }
+        // If the final non-empty line has no valid hash, do not scan older
+        // lines and silently accept a broken chain; fail closed to zero.
+        if position == 0 || line.len() < buffer.len() || scanned >= MAX_SCAN_BYTES {
+            return [0u8; 32];
+        }
     }
-    out
+    [0u8; 32]
 }
 
 fn write_audit_line(path: &Path, base: &str) -> (String, String, String) {
@@ -5009,7 +5034,13 @@ fn write_audit_line(path: &Path, base: &str) -> (String, String, String) {
     let hash_hex = hex_bytes(&audit_line_hash(input.as_bytes()));
     let line_text = format!("{input} hash={hash_hex}");
     let _ = file.seek(SeekFrom::End(0));
-    let _ = writeln!(file, "{line_text}");
+    if let Err(error) = writeln!(file, "{line_text}").and_then(|_| file.sync_data()) {
+        tracing::error!(
+            target: "qaxon_audit",
+            event = "audit_log_write_failed",
+            detail = %format!("{}: {error}", path.display())
+        );
+    }
     unsafe {
         libc::flock(file.as_raw_fd(), libc::LOCK_UN);
     }
@@ -5045,7 +5076,10 @@ struct RemoteAuditConfig {
     spool_max_events: usize,
     retry_max_ms: u64,
     ca_file: Option<PathBuf>,
-    client_identity_pem: Option<Vec<u8>>,
+    client_cert_file: Option<PathBuf>,
+    client_key_file: Option<PathBuf>,
+    batch_size: usize,
+    require_ack: bool,
 }
 
 fn remote_audit_config() -> Result<Option<RemoteAuditConfig>, String> {
@@ -5121,30 +5155,37 @@ fn remote_audit_config() -> Result<Option<RemoteAuditConfig>, String> {
     }
     let client_cert_file = env_nonempty("QAXON_AUDIT_REMOTE_CLIENT_CERT_FILE").map(PathBuf::from);
     let client_key_file = env_nonempty("QAXON_AUDIT_REMOTE_CLIENT_KEY_FILE").map(PathBuf::from);
-    let client_identity_pem = match (client_cert_file, client_key_file) {
+    match (&client_cert_file, &client_key_file) {
         (Some(cert_path), Some(key_path)) => {
-            let cert = std::fs::read(&cert_path).map_err(|error| {
+            let cert = std::fs::read(cert_path).map_err(|error| {
                 format!(
                     "read audit remote client certificate {}: {error}",
                     cert_path.display()
                 )
             })?;
-            let key = read_private_key_bytes(&key_path, "audit remote client key")?;
+            let key = read_private_key_bytes(key_path, "audit remote client key")?;
             let mut pem = cert;
             if !pem.ends_with(b"\n") {
                 pem.push(b'\n');
             }
             pem.extend_from_slice(&key);
-            Some(pem)
+            reqwest::Identity::from_pem(&pem)
+                .map_err(|error| format!("invalid audit remote client identity: {error}"))?;
         }
-        (None, None) => None,
+        (None, None) => {}
         _ => {
             return Err(
                 "QAXON_AUDIT_REMOTE_CLIENT_CERT_FILE and QAXON_AUDIT_REMOTE_CLIENT_KEY_FILE must be set together"
                     .into(),
             )
         }
-    };
+    }
+    let batch_size = std::env::var("QAXON_AUDIT_REMOTE_BATCH_SIZE")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, 256);
+    let require_ack = env_flag("QAXON_AUDIT_REMOTE_REQUIRE_ACK");
     Ok(Some(RemoteAuditConfig {
         url: parsed.to_string(),
         token,
@@ -5153,18 +5194,16 @@ fn remote_audit_config() -> Result<Option<RemoteAuditConfig>, String> {
         spool_max_events,
         retry_max_ms,
         ca_file,
-        client_identity_pem,
+        client_cert_file,
+        client_key_file,
+        batch_size,
+        require_ack,
     }))
 }
 
-fn audit_spool_lock() -> &'static Mutex<()> {
-    static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-
-/// Append one audit event durably to the bounded spool before it is handed to
-/// the asynchronous delivery worker. The caller holds `audit_spool_lock()` so
-/// worker compaction/removal cannot race the append.
+/// Append one audit event durably to the bounded spool. Callers hold the
+/// shared remote-audit queue lock so queue compaction/removal cannot race the
+/// append and rewrite away events that are still pending.
 fn append_remote_audit_spool_event(path: &Path, event: &RemoteAuditEvent) -> Result<(), String> {
     use std::io::Write;
     use std::os::fd::AsRawFd;
@@ -5293,27 +5332,149 @@ fn save_remote_audit_spool(
     Ok(())
 }
 
-async fn send_remote_audit_event(
+fn remote_audit_tls_fingerprint(config: &RemoteAuditConfig) -> [u8; 32] {
+    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    for path in [
+        config.ca_file.as_deref(),
+        config.client_cert_file.as_deref(),
+        config.client_key_file.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        context.update(path.to_string_lossy().as_bytes());
+        context.update(&[0]);
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                context.update(b"present:");
+                context.update(&(bytes.len() as u64).to_le_bytes());
+                context.update(&sha256_fingerprint(&bytes));
+            }
+            Err(_) => context.update(b"missing:"),
+        }
+    }
+    let digest = context.finish();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    out
+}
+
+fn build_remote_audit_client(config: &RemoteAuditConfig) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(config.timeout)
+        .connect_timeout(config.timeout.min(Duration::from_secs(2)))
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(ca_path) = config.ca_file.as_deref() {
+        let pem = std::fs::read(ca_path)
+            .map_err(|error| format!("read audit remote CA {}: {error}", ca_path.display()))?;
+        let certs = reqwest::Certificate::from_pem_bundle(&pem)
+            .map_err(|error| format!("parse audit remote CA bundle: {error}"))?;
+        for cert in certs {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+    match (
+        config.client_cert_file.as_deref(),
+        config.client_key_file.as_deref(),
+    ) {
+        (Some(cert_path), Some(key_path)) => {
+            let cert = std::fs::read(cert_path).map_err(|error| {
+                format!(
+                    "read audit remote client certificate {}: {error}",
+                    cert_path.display()
+                )
+            })?;
+            let key = read_private_key_bytes(key_path, "audit remote client key")?;
+            let mut pem = cert;
+            if !pem.ends_with(b"\n") {
+                pem.push(b'\n');
+            }
+            pem.extend_from_slice(&key);
+            let identity = reqwest::Identity::from_pem(&pem)
+                .map_err(|error| format!("invalid audit remote client identity: {error}"))?;
+            builder = builder.identity(identity);
+        }
+        (None, None) => {}
+        _ => return Err("audit remote client cert/key must be configured together".into()),
+    }
+    builder
+        .build()
+        .map_err(|error| format!("create audit remote HTTP client: {error}"))
+}
+
+struct RemoteAuditClientState {
+    fingerprint: Option<[u8; 32]>,
+    client: Option<reqwest::Client>,
+}
+
+fn current_remote_audit_client(
+    config: &RemoteAuditConfig,
+    state: &mut RemoteAuditClientState,
+) -> Result<reqwest::Client, String> {
+    let fingerprint = remote_audit_tls_fingerprint(config);
+    if state.fingerprint == Some(fingerprint) {
+        if let Some(client) = state.client.as_ref() {
+            return Ok(client.clone());
+        }
+        return Err("audit remote client is unavailable after rejected configuration".into());
+    }
+    state.fingerprint = Some(fingerprint);
+    match build_remote_audit_client(config) {
+        Ok(client) => {
+            state.client = Some(client.clone());
+            Ok(client)
+        }
+        Err(error) => {
+            state.client = None;
+            Err(error)
+        }
+    }
+}
+
+async fn send_remote_audit_batch(
     client: &reqwest::Client,
     config: &RemoteAuditConfig,
-    event: &RemoteAuditEvent,
+    batch: &[RemoteAuditEvent],
 ) -> Result<(), String> {
-    let payload = serde_json::json!({
-        "timestamp": event.timestamp,
-        "kind": event.kind,
-        "detail": event.detail,
-        "prev": event.prev,
-        "hash": event.hash,
-        "line": event.line,
-    });
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let events: Vec<serde_json::Value> = batch
+        .iter()
+        .map(|event| {
+            serde_json::json!({
+                "timestamp": event.timestamp,
+                "kind": event.kind,
+                "detail": event.detail,
+                "prev": event.prev,
+                "hash": event.hash,
+                "line": event.line,
+            })
+        })
+        .collect();
+    let payload = if events.len() == 1 {
+        events[0].clone()
+    } else {
+        serde_json::json!({ "events": events })
+    };
     let body = serde_json::to_vec(&payload)
-        .map_err(|error| format!("serialize remote audit event: {error}"))?;
+        .map_err(|error| format!("serialize remote audit event batch: {error}"))?;
+    let batch_hash = sha256_fingerprint(&body);
+    let batch_id = hex_bytes(&batch_hash);
+    let first = &batch[0];
+    let audit_id = if batch.len() == 1 {
+        first.hash.clone()
+    } else {
+        batch_id.clone()
+    };
     let mut request = client
         .post(&config.url)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .header("X-QAXON-Audit-Id", &event.hash)
-        .header("X-QAXON-Audit-Hash", &event.hash)
-        .header("X-QAXON-Audit-Prev", &event.prev)
+        .header("X-QAXON-Audit-Id", audit_id)
+        .header("X-QAXON-Audit-Batch-Id", &batch_id)
+        .header("X-QAXON-Audit-Batch-Count", batch.len().to_string())
+        .header("X-QAXON-Audit-Hash", &first.hash)
+        .header("X-QAXON-Audit-Prev", &first.prev)
         .body(body.clone());
     if let Some(token) = config.token.as_deref() {
         request = request.bearer_auth(token);
@@ -5332,20 +5493,136 @@ async fn send_remote_audit_event(
         .await
         .map_err(|error| format!("remote audit request failed: {error}"))?;
     let status = response.status();
-    if status.is_success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "remote audit endpoint rejected event: HTTP {status}"
-        ))
+    if !status.is_success() {
+        return Err(format!(
+            "remote audit endpoint rejected event batch: HTTP {status}"
+        ));
+    }
+    if config.require_ack {
+        let ack = response
+            .headers()
+            .get("x-qaxon-audit-ack")
+            .and_then(|value| value.to_str().ok());
+        if ack != Some(batch_id.as_str()) {
+            return Err(format!(
+                "remote audit endpoint did not acknowledge batch {batch_id}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+struct RemoteAuditState {
+    config: RemoteAuditConfig,
+    queue: Mutex<std::collections::VecDeque<RemoteAuditEvent>>,
+    notify: std::sync::Condvar,
+}
+
+fn persist_remote_audit_queue(
+    config: &RemoteAuditConfig,
+    queue: &std::collections::VecDeque<RemoteAuditEvent>,
+) {
+    if let Some(path) = config.spool_file.as_deref() {
+        if let Err(error) = save_remote_audit_spool(path, queue) {
+            tracing::warn!(
+                target: "qaxon_audit",
+                event = "audit_remote_spool_failed",
+                detail = %error
+            );
+        }
     }
 }
 
-fn remote_audit_sender() -> Option<&'static std::sync::mpsc::SyncSender<RemoteAuditEvent>> {
-    static SENDER: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<RemoteAuditEvent>>> =
-        std::sync::OnceLock::new();
+fn run_remote_audit_worker(state: Arc<RemoteAuditState>) {
+    crate::quic_transport::install_quic_crypto();
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return;
+    };
+    let mut client_state = RemoteAuditClientState {
+        fingerprint: None,
+        client: None,
+    };
+    let mut backoff_ms = 100u64;
+    loop {
+        let batch: Vec<RemoteAuditEvent> = {
+            let mut queue = state.queue.lock().unwrap();
+            while queue.is_empty() {
+                queue = state.notify.wait(queue).unwrap();
+            }
+            queue
+                .iter()
+                .take(state.config.batch_size)
+                .cloned()
+                .collect()
+        };
+        let client = match current_remote_audit_client(&state.config, &mut client_state) {
+            Ok(client) => client,
+            Err(error) => {
+                let queued = state.queue.lock().unwrap().len();
+                tracing::warn!(
+                    target: "qaxon_audit",
+                    event = "audit_remote_config_rejected",
+                    detail = %format!(
+                        "{error} ({queued} event(s) queued; retrying in {backoff_ms} ms)"
+                    )
+                );
+                std::thread::sleep(Duration::from_millis(backoff_ms));
+                backoff_ms = (backoff_ms.saturating_mul(2)).min(state.config.retry_max_ms);
+                continue;
+            }
+        };
+        match runtime.block_on(send_remote_audit_batch(&client, &state.config, &batch)) {
+            Ok(()) => {
+                let mut queue = state.queue.lock().unwrap();
+                let delivered: std::collections::HashSet<String> =
+                    batch.iter().map(|event| event.hash.clone()).collect();
+                queue.retain(|event| !delivered.contains(&event.hash));
+                persist_remote_audit_queue(&state.config, &queue);
+                drop(queue);
+                backoff_ms = 100;
+            }
+            Err(error) => {
+                let queued = state.queue.lock().unwrap().len();
+                tracing::warn!(
+                    target: "qaxon_audit",
+                    event = "audit_remote_failed",
+                    detail = %format!(
+                        "{} ({} event(s) queued; retrying in {} ms)",
+                        error,
+                        queued,
+                        backoff_ms
+                    )
+                );
+                std::thread::sleep(Duration::from_millis(backoff_ms));
+                backoff_ms = (backoff_ms.saturating_mul(2)).min(state.config.retry_max_ms);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static REMOTE_AUDIT_INITIALIZING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn remote_audit_sender() -> Option<Arc<RemoteAuditState>> {
+    static SENDER: std::sync::OnceLock<Option<Arc<RemoteAuditState>>> = std::sync::OnceLock::new();
     SENDER
         .get_or_init(|| {
+            // Config validation can emit audit events (for example a warning
+            // about a wide spool directory). Re-entering the OnceLock from the
+            // same thread would deadlock, and those pre-startup diagnostics
+            // are only logged locally because no remote queue exists yet.
+            struct InitGuard;
+            impl Drop for InitGuard {
+                fn drop(&mut self) {
+                    REMOTE_AUDIT_INITIALIZING.with(|flag| flag.set(false));
+                }
+            }
+            REMOTE_AUDIT_INITIALIZING.with(|flag| flag.set(true));
+            let _init_guard = InitGuard;
             let config = match remote_audit_config() {
                 Ok(Some(config)) => config,
                 Ok(None) => return None,
@@ -5354,178 +5631,27 @@ fn remote_audit_sender() -> Option<&'static std::sync::mpsc::SyncSender<RemoteAu
                     return None;
                 }
             };
-            let (tx, rx) = std::sync::mpsc::sync_channel::<RemoteAuditEvent>(4096);
-            // Load any durable spool synchronously before the worker can race
-            // with new audit_event appends.
             let initial_queue: std::collections::VecDeque<RemoteAuditEvent> = config
                 .spool_file
                 .as_deref()
                 .map(|path| load_remote_audit_spool(path, config.spool_max_events))
                 .unwrap_or_default();
+            let state = Arc::new(RemoteAuditState {
+                config,
+                queue: Mutex::new(initial_queue),
+                notify: std::sync::Condvar::new(),
+            });
+            let worker_state = Arc::clone(&state);
             let spawn = std::thread::Builder::new()
                 .name("qaxon-audit-remote".into())
-                .spawn(move || {
-                    crate::quic_transport::install_quic_crypto();
-                    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                    else {
-                        return;
-                    };
-                    let mut client_builder = reqwest::Client::builder()
-                        .timeout(config.timeout)
-                        .connect_timeout(config.timeout.min(Duration::from_secs(2)))
-                        .redirect(reqwest::redirect::Policy::none());
-                    if let Some(ca_path) = config.ca_file.as_deref() {
-                        match std::fs::read(ca_path)
-                            .map_err(|error| format!("read {}: {error}", ca_path.display()))
-                            .and_then(|pem| {
-                                reqwest::Certificate::from_pem_bundle(&pem)
-                                    .map_err(|error| format!("parse CA bundle: {error}"))
-                            }) {
-                            Ok(certs) => {
-                                for cert in certs {
-                                    client_builder = client_builder.add_root_certificate(cert);
-                                }
-                            }
-                            Err(error) => {
-                                tracing::warn!(target: "qaxon_audit", event = "audit_remote_config_rejected", detail = %error);
-                                return;
-                            }
-                        }
-                    }
-                    if let Some(identity_pem) = config.client_identity_pem.as_deref() {
-                        match reqwest::Identity::from_pem(identity_pem) {
-                            Ok(identity) => {
-                                client_builder = client_builder.identity(identity);
-                            }
-                            Err(error) => {
-                                tracing::warn!(target: "qaxon_audit", event = "audit_remote_config_rejected", detail = %format!("invalid client identity: {error}"));
-                                return;
-                            }
-                        }
-                    }
-                    let Ok(client) = client_builder.build() else {
-                        return;
-                    };
-                    let mut queue = initial_queue;
-                    let persist = |queue: &std::collections::VecDeque<RemoteAuditEvent>| {
-                        if let Some(path) = config.spool_file.as_deref() {
-                            let _guard = audit_spool_lock().lock().unwrap();
-                            if let Err(error) = save_remote_audit_spool(path, queue) {
-                                tracing::warn!(
-                                    target: "qaxon_audit",
-                                    event = "audit_remote_spool_failed",
-                                    detail = %error
-                                );
-                            }
-                        }
-                    };
-                    let mut backoff_ms = 100u64;
-                    loop {
-                        let mut overflowed = false;
-                        while let Ok(event) = rx.try_recv() {
-                            queue.push_back(event);
-                            if queue.len() > config.spool_max_events {
-                                while queue.len() > config.spool_max_events {
-                                    queue.pop_front();
-                                    tracing::warn!(
-                                        target: "qaxon_audit",
-                                        event = "audit_remote_spool_overflow",
-                                        detail = "dropped oldest remote audit event from bounded spool"
-                                    );
-                                }
-                                overflowed = true;
-                            }
-                        }
-                        if overflowed {
-                            persist(&queue);
-                        }
-                        if queue.is_empty() {
-                            match rx.recv() {
-                                Ok(event) => {
-                                    queue.push_back(event);
-                                    if queue.len() > config.spool_max_events {
-                                        while queue.len() > config.spool_max_events {
-                                            queue.pop_front();
-                                            tracing::warn!(
-                                                target: "qaxon_audit",
-                                                event = "audit_remote_spool_overflow",
-                                                detail = "dropped oldest remote audit event from bounded spool"
-                                            );
-                                        }
-                                        persist(&queue);
-                                    }
-                                    continue;
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                        let event = queue.front().cloned().expect("queue is non-empty");
-                        match runtime.block_on(send_remote_audit_event(&client, &config, &event)) {
-                            Ok(()) => {
-                                queue.pop_front();
-                                backoff_ms = 100;
-                                persist(&queue);
-                            }
-                            Err(error) => {
-                                tracing::warn!(
-                                    target: "qaxon_audit",
-                                    event = "audit_remote_failed",
-                                    detail = %format!(
-                                        "{} ({} event(s) queued; retrying in {} ms)",
-                                        error,
-                                        queue.len(),
-                                        backoff_ms
-                                    )
-                                );
-                                let deadline = Instant::now() + Duration::from_millis(backoff_ms);
-                                let mut overflowed = false;
-                                loop {
-                                    let now = Instant::now();
-                                    if now >= deadline {
-                                        break;
-                                    }
-                                    match rx.recv_timeout(deadline.saturating_duration_since(now)) {
-                                        Ok(event) => {
-                                            queue.push_back(event);
-                                            if queue.len() > config.spool_max_events {
-                                                while queue.len() > config.spool_max_events {
-                                                    queue.pop_front();
-                                                    tracing::warn!(
-                                                        target: "qaxon_audit",
-                                                        event = "audit_remote_spool_overflow",
-                                                        detail = "dropped oldest remote audit event from bounded spool"
-                                                    );
-                                                }
-                                                overflowed = true;
-                                            }
-                                        }
-                                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
-                                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                                            if overflowed {
-                                                persist(&queue);
-                                            }
-                                            return;
-                                        }
-                                    }
-                                }
-                                if overflowed {
-                                    persist(&queue);
-                                }
-                                backoff_ms = (backoff_ms.saturating_mul(2))
-                                    .min(config.retry_max_ms);
-                            }
-                        }
-                    }
-                });
+                .spawn(move || run_remote_audit_worker(worker_state));
             if spawn.is_err() {
                 tracing::warn!(target: "qaxon_audit", event = "audit_remote_thread_failed");
                 return None;
             }
-            Some(tx)
+            Some(state)
         })
-        .as_ref()
+        .clone()
 }
 
 pub fn audit_event(kind: &str, detail: &str) {
@@ -5543,30 +5669,50 @@ pub fn audit_event(kind: &str, detail: &str) {
         let (prev, hash, line) = next_in_memory_audit_line(&base);
         (hash, prev, line)
     };
-    if let Some(sender) = remote_audit_sender() {
-        let event = RemoteAuditEvent {
-            line,
-            hash,
-            prev,
-            timestamp: timestamp as u64,
-            kind: clean_kind,
-            detail: clean_detail,
-        };
-        let spool_path = env_nonempty("QAXON_AUDIT_REMOTE_SPOOL_FILE").map(PathBuf::from);
-        let _guard = spool_path
-            .as_ref()
-            .map(|_| audit_spool_lock().lock().unwrap());
-        if let Some(path) = spool_path.as_deref() {
-            if let Err(error) = append_remote_audit_spool_event(path, &event) {
-                tracing::error!(
+    let initializing_remote_audit = REMOTE_AUDIT_INITIALIZING.with(|flag| flag.get());
+    if !initializing_remote_audit {
+        if let Some(state) = remote_audit_sender() {
+            let event = RemoteAuditEvent {
+                line,
+                hash,
+                prev,
+                timestamp: timestamp as u64,
+                kind: clean_kind,
+                detail: clean_detail,
+            };
+            let mut queue = state.queue.lock().unwrap();
+            let mut overflowed = false;
+            while queue.len() >= state.config.spool_max_events {
+                queue.pop_front();
+                overflowed = true;
+            }
+            if overflowed {
+                tracing::warn!(
                     target: "qaxon_audit",
-                    event = "audit_remote_spool_failed",
-                    detail = %error
+                    event = "audit_remote_spool_overflow",
+                    detail = "dropped oldest remote audit event from bounded spool"
                 );
             }
-        }
-        if sender.try_send(event).is_err() {
-            tracing::warn!(target: "qaxon_audit", event = "audit_remote_queue_full");
+            queue.push_back(event.clone());
+            if let Some(path) = state.config.spool_file.as_deref() {
+                if overflowed {
+                    if let Err(error) = save_remote_audit_spool(path, &queue) {
+                        tracing::error!(
+                            target: "qaxon_audit",
+                            event = "audit_remote_spool_failed",
+                            detail = %error
+                        );
+                    }
+                } else if let Err(error) = append_remote_audit_spool_event(path, &event) {
+                    tracing::error!(
+                        target: "qaxon_audit",
+                        event = "audit_remote_spool_failed",
+                        detail = %error
+                    );
+                }
+            }
+            drop(queue);
+            state.notify.notify_all();
         }
     }
 }
@@ -10278,6 +10424,82 @@ mod tests {
             "per-endpoint data-tag mismatch must deny the broker relay"
         );
         let _ = ShmDiscovery::destroy(&shm_name);
+    }
+
+    #[test]
+    fn remote_audit_client_reloads_rotated_ca_and_mtls_material_fail_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("audit_tls_reload");
+        let (ca_key1, ca_cert1) = make_cert("audit-ca-1", true, -1, 30);
+        let (client_key1, client_cert1) = make_cert("audit-client-1", false, -1, 30);
+        let ca_path = dir.0.join("ca.pem");
+        let cert_path = dir.0.join("client.pem");
+        let key_path = dir.0.join("client.key");
+        std::fs::write(&ca_path, ca_cert1.to_pem().unwrap()).unwrap();
+        std::fs::write(&cert_path, client_cert1.to_pem().unwrap()).unwrap();
+        std::fs::write(&key_path, client_key1.private_key_to_pem_pkcs8().unwrap()).unwrap();
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let config = RemoteAuditConfig {
+            url: "https://audit.example.invalid/events".into(),
+            token: None,
+            timeout: Duration::from_secs(1),
+            spool_file: None,
+            spool_max_events: 16,
+            retry_max_ms: 100,
+            ca_file: Some(ca_path.clone()),
+            client_cert_file: Some(cert_path.clone()),
+            client_key_file: Some(key_path.clone()),
+            batch_size: 1,
+            require_ack: false,
+        };
+        let mut state = RemoteAuditClientState {
+            fingerprint: None,
+            client: None,
+        };
+        current_remote_audit_client(&config, &mut state).unwrap();
+        let first_fingerprint = state.fingerprint;
+
+        // Malformed replacement key fails closed and drops the cached client.
+        std::fs::write(&key_path, b"not-a-private-key").unwrap();
+        assert!(current_remote_audit_client(&config, &mut state).is_err());
+        assert!(state.client.is_none());
+        assert_ne!(state.fingerprint, first_fingerprint);
+
+        // Valid rotated CA/client pair reloads without restarting the process.
+        let (_ca_key2, ca_cert2) = make_cert("audit-ca-2", true, -1, 30);
+        let (client_key2, client_cert2) = make_cert("audit-client-2", false, -1, 30);
+        let _ = ca_key1;
+        std::fs::write(&ca_path, ca_cert2.to_pem().unwrap()).unwrap();
+        std::fs::write(&cert_path, client_cert2.to_pem().unwrap()).unwrap();
+        std::fs::write(&key_path, client_key2.private_key_to_pem_pkcs8().unwrap()).unwrap();
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        current_remote_audit_client(&config, &mut state).unwrap();
+        assert!(state.client.is_some());
+    }
+
+    #[test]
+    fn local_audit_tail_parser_handles_long_lines_and_trailing_padding() {
+        use std::io::Write;
+        let dir = temp_dir("audit_tail");
+        let path = dir.0.join("audit.log");
+        let long_detail = "x".repeat(20_000);
+        let (first_hash, _, _) =
+            write_audit_line(&path, &format!("1700000000000 audit_long {long_detail}"));
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            for _ in 0..10_000 {
+                writeln!(file).unwrap();
+            }
+        }
+        let (_, previous, _) = write_audit_line(&path, "1700000000001 audit_next value");
+        assert_eq!(
+            previous, first_hash,
+            "tail parsing must skip whitespace and continue from long-line hash"
+        );
+        assert_eq!(verify_audit_log(&path).unwrap(), 2);
     }
 
     #[test]
