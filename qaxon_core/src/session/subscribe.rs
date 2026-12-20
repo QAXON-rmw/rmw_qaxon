@@ -80,6 +80,7 @@ impl Session {
         qos: &QosProfile,
         register_reader: bool,
     ) -> Result<(SubscriptionHandle, u64), String> {
+        crate::security_config::validate_endpoint_dds_metadata()?;
         if !self.acl_allows_topic_name(AclDirection::Subscribe, topic_name, topic_hash) {
             return Err("access denied".into());
         }

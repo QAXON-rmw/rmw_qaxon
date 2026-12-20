@@ -393,6 +393,41 @@ fn shm_encryption_opt_out_key_hardening_and_audit_log() {
     assert!(qaxon_core::qkd::decode_qkd_control(b"raw-unsigned")
         .unwrap_err()
         .contains("unauthenticated"));
+    // Per-sender HMAC keys cryptographically bind the sender id, and a
+    // configured replay file persists nonces across daemon restarts.
+    let peer_keys = root.join("qkd_peer_keys");
+    let peer_hex: String = (0..32).map(|_| "6b").collect();
+    std::fs::write(&peer_keys, format!("7 {peer_hex}\n")).unwrap();
+    std::fs::set_permissions(&peer_keys, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let replay_file = root.join("qkd_replay");
+    std::env::set_var("QAXON_QKD_CONTROL_PEER_KEYS_FILE", &peer_keys);
+    std::env::set_var("QAXON_QKD_CONTROL_REPLAY_FILE", &replay_file);
+    qaxon_core::qkd::clear_qkd_control_replay_cache();
+    let peer_control = qaxon_core::qkd::encode_qkd_control(7, b"\x51payload").unwrap();
+    assert_eq!(
+        qaxon_core::qkd::decode_qkd_control(&peer_control).unwrap(),
+        (b"\x51payload".to_vec(), 7)
+    );
+    // Simulate daemon restart: memory cache cleared, replay file persists.
+    qaxon_core::qkd::clear_qkd_control_replay_cache();
+    assert!(
+        qaxon_core::qkd::decode_qkd_control(&peer_control)
+            .unwrap_err()
+            .contains("replay"),
+        "persistent QKD replay cache must reject nonces across restarts"
+    );
+    let mut spoofed_sender = peer_control.clone();
+    spoofed_sender[8..16].copy_from_slice(&8u64.to_le_bytes());
+    assert!(
+        qaxon_core::qkd::decode_qkd_control(&spoofed_sender).is_err(),
+        "per-peer key pinning must reject a spoofed sender id"
+    );
+    assert!(
+        qaxon_core::qkd::encode_qkd_control(8, b"\x51payload").is_err(),
+        "encoding with an unpinned local sender id must fail closed"
+    );
+    std::env::remove_var("QAXON_QKD_CONTROL_PEER_KEYS_FILE");
+    std::env::remove_var("QAXON_QKD_CONTROL_REPLAY_FILE");
     std::env::remove_var("QAXON_QKD_CONTROL_ALLOWED_SENDERS");
     std::env::remove_var("QAXON_QKD_CONTROL_KEY_FILE");
     std::env::set_var("QAXON_QKD_ALLOW_UNAUTHENTICATED_CONTROL", "1");

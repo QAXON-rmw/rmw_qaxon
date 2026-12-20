@@ -632,6 +632,7 @@ pub fn start_daemon_multicast_listener_authenticated(
                             | Some(&crate::qkd::MSG_QKD_KEY_ERROR)
                             | Some(&crate::security_config::MSG_REVOCATION_PUSH)
                             | Some(&crate::security_config::MSG_REVOCATION_PUSH_ACK)
+                            | Some(&crate::security_config::MSG_REVOCATION_PUSH_CHUNK)
                     ) || buf[..n].starts_with(crate::qkd::QKD_CONTROL_MAGIC)
                     {
                         let _ = qkd_tx.try_send(QkdControlMessage {

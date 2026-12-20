@@ -1085,10 +1085,17 @@ fn strict_key_permissions_for(label: &str) -> bool {
             "private key"
                 | "key passphrase file"
                 | "audit remote token file"
+                | "audit remote client key"
+                | "PKI password file"
+                | "PKI client key"
                 | "audit HMAC key file"
                 | "revocation push key file"
                 | "OCSP responder key"
+                | "OCSP responder TLS key"
+                | "OCSP responder auth token file"
+                | "OCSP client auth token file"
                 | "QKD control key file"
+                | "QKD control peer keys file"
                 | "PKCS#11 PIN file"
         ),
     }
@@ -1988,6 +1995,26 @@ fn fetch_revocation_url(
     let validated = validate_revocation_url_resolved(url, allow_private)?;
     let url = validated.parsed.to_string();
     let request_body = request_body.map(|body| body.to_vec());
+    let ocsp_auth_token = if request_body.is_some() {
+        if let Some(path) = env_nonempty("QAXON_TLS_OCSP_AUTH_TOKEN_FILE") {
+            if !url.starts_with("https://") {
+                return Err(
+                    "QAXON_TLS_OCSP_AUTH_TOKEN_FILE requires an https OCSP responder URL".into(),
+                );
+            }
+            let token = read_private_key_bytes(Path::new(&path), "OCSP client auth token file")?;
+            let token = token.strip_suffix(b"\n").unwrap_or(&token);
+            let token = token.strip_suffix(b"\r").unwrap_or(token);
+            if token.len() < 8 {
+                return Err("OCSP client auth token file must contain at least 8 bytes".into());
+            }
+            Some(token.to_vec())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let timeout = revocation_fetch_timeout();
     let resolver = Arc::new(PinnedRevocationResolver {
         host: validated.host,
@@ -2007,13 +2034,18 @@ fn fetch_revocation_url(
             .build()
             .map_err(|error| format!("create revocation HTTP client: {error}"))?;
         let response = if let Some(body) = request_body {
-            client
+            let mut request = client
                 .post(&url)
                 .header(reqwest::header::CONTENT_TYPE, "application/ocsp-request")
                 .header(reqwest::header::ACCEPT, "application/ocsp-response")
-                .body(body)
-                .send()
-                .await
+                .body(body);
+            if let Some(token) = ocsp_auth_token.as_deref() {
+                request = request.bearer_auth(
+                    std::str::from_utf8(token)
+                        .map_err(|_| "OCSP auth token is not UTF-8".to_string())?,
+                );
+            }
+            request.send().await
         } else {
             client
                 .get(&url)
@@ -2368,19 +2400,26 @@ fn online_ocsp_for_cert(
 pub const MSG_REVOCATION_PUSH: u8 = 0x54;
 /// UDP control datagram kind acknowledging a received revocation push.
 pub const MSG_REVOCATION_PUSH_ACK: u8 = 0x55;
+/// UDP control datagram kind carrying one authenticated chunk of a large push.
+pub const MSG_REVOCATION_PUSH_CHUNK: u8 = 0x56;
 
 const REVOCATION_PUSH_HEADER_LEN: usize = 1 + 8 + 1 + 8 + 4;
 const REVOCATION_PUSH_ACK_LEN: usize = 1 + 8 + 1 + 8 + 32;
+const REVOCATION_PUSH_CHUNK_HEADER_LEN: usize = 1 + 8 + 16 + 4 + 4 + 2;
+const REVOCATION_PUSH_CHUNK_SIZE: usize = 16_000;
 /// Maximum encoded push packet size that fits safely in one IPv4 UDP
 /// datagram without IP fragmentation (65507-byte maximum minus headroom).
 pub const MAX_REVOCATION_PUSH_DATAGRAM: usize = 60_000;
+/// Maximum full revocation push message (including auth trailers) accepted for
+/// chunked UDP transfer.
+pub const MAX_REVOCATION_PUSH_MESSAGE: usize = 4 * 1024 * 1024;
 const REVOCATION_PUSH_FILE_MAGIC: &[u8; 8] = b"QXRPF001";
 const REVOCATION_PUSH_CRL: u8 = 1;
 const REVOCATION_PUSH_OCSP: u8 = 2;
 const REVOCATION_PUSH_AUTH_TLS: u8 = 1;
 const REVOCATION_PUSH_AUTH_HMAC: u8 = 2;
 const REVOCATION_PUSH_AUTH_COMPOSITE_TLS: u8 = 3;
-const MAX_REVOCATION_PUSH_PAYLOAD: usize = 1024 * 1024;
+pub const MAX_REVOCATION_PUSH_PAYLOAD: usize = 1024 * 1024;
 const MAX_REVOCATION_PUSH_AUTH: usize = 32 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2571,9 +2610,9 @@ pub fn encode_revocation_push(
     packet.extend_from_slice(payload);
     let base_len = packet.len();
     let enforce_datagram_limit = |packet: Vec<u8>| -> Result<Vec<u8>, String> {
-        if packet.len() > MAX_REVOCATION_PUSH_DATAGRAM {
+        if packet.len() > MAX_REVOCATION_PUSH_MESSAGE {
             return Err(format!(
-                "revocation push packet is {} bytes, exceeding the {MAX_REVOCATION_PUSH_DATAGRAM}-byte UDP datagram limit; use QAXON_TLS_CRL_FILE/OCSP file reload or a smaller CRL",
+                "revocation push packet is {} bytes, exceeding the {MAX_REVOCATION_PUSH_MESSAGE}-byte message limit",
                 packet.len()
             ));
         }
@@ -2613,7 +2652,7 @@ fn decode_revocation_push_parts(packet: &[u8]) -> Result<VerifiedRevocationPush,
     if packet.len() < REVOCATION_PUSH_HEADER_LEN + 2 || packet[0] != MSG_REVOCATION_PUSH {
         return Err("invalid revocation push packet".into());
     }
-    if packet.len() > MAX_REVOCATION_PUSH_DATAGRAM + 1024 {
+    if packet.len() > MAX_REVOCATION_PUSH_MESSAGE {
         return Err("revocation push packet is too large".into());
     }
     let sender_daemon_id = u64::from_le_bytes(packet[1..9].try_into().unwrap());
@@ -2814,7 +2853,7 @@ pub fn verify_revocation_push_ack(
     let auth_kind = packet[REVOCATION_PUSH_ACK_LEN];
     let base_len = REVOCATION_PUSH_ACK_LEN;
     match auth_kind {
-        REVOCATION_PUSH_AUTH_TLS | REVOCATION_PUSH_AUTH_COMPOSITE_TLS => {
+        REVOCATION_PUSH_AUTH_TLS => {
             if packet.len() < base_len + 5 {
                 return Err("truncated revocation push ACK TLS auth".into());
             }
@@ -2865,25 +2904,223 @@ pub fn verify_revocation_push_ack(
     })
 }
 
-static REVOCATION_PUSH_ACKS: Mutex<Option<HashMap<[u8; 32], Instant>>> = Mutex::new(None);
+fn append_chunk_auth(packet: &mut Vec<u8>) -> Result<(), String> {
+    if let Some(auth) = tls_classical_auth_payload(packet)? {
+        if auth.len() > MAX_REVOCATION_PUSH_AUTH {
+            return Err("revocation push chunk TLS auth envelope is too large".into());
+        }
+        packet.push(REVOCATION_PUSH_AUTH_TLS);
+        packet.extend_from_slice(&(auth.len() as u32).to_le_bytes());
+        packet.extend_from_slice(&auth);
+    } else if let Some(key) = revocation_push_key()? {
+        let hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key);
+        let tag = ring::hmac::sign(&hmac_key, packet);
+        packet.push(REVOCATION_PUSH_AUTH_HMAC);
+        packet.extend_from_slice(tag.as_ref());
+    } else {
+        return Err(
+            "revocation push chunk requires TLS credentials or QAXON_REVOCATION_PUSH_KEY_FILE"
+                .into(),
+        );
+    }
+    if packet.len() > MAX_REVOCATION_PUSH_DATAGRAM {
+        return Err("revocation push chunk exceeds UDP datagram limit".into());
+    }
+    Ok(())
+}
 
-/// Remember a verified ACK so the sender's retry loop can stop retransmitting.
+/// Split a full revocation push packet into authenticated single-datagram
+/// packets. Packets that already fit in one datagram are returned unchanged.
+pub fn split_revocation_push_packets(packet: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    if packet.len() > MAX_REVOCATION_PUSH_MESSAGE {
+        return Err("revocation push packet exceeds maximum message size".into());
+    }
+    if packet.len() <= MAX_REVOCATION_PUSH_DATAGRAM {
+        return Ok(vec![packet.to_vec()]);
+    }
+    if packet.len() < REVOCATION_PUSH_HEADER_LEN || packet[0] != MSG_REVOCATION_PUSH {
+        return Err("invalid full revocation push packet".into());
+    }
+    let sender = u64::from_le_bytes(packet[1..9].try_into().unwrap());
+    let message_hash = sha256_fingerprint(packet);
+    let mut message_id = [0u8; 16];
+    message_id.copy_from_slice(&message_hash[..16]);
+    let total_len = packet.len() as u32;
+    let mut packets = Vec::new();
+    let mut offset = 0usize;
+    while offset < packet.len() {
+        let end = (offset + REVOCATION_PUSH_CHUNK_SIZE).min(packet.len());
+        let chunk = &packet[offset..end];
+        let mut chunk_packet =
+            Vec::with_capacity(REVOCATION_PUSH_CHUNK_HEADER_LEN + chunk.len() + 64);
+        chunk_packet.push(MSG_REVOCATION_PUSH_CHUNK);
+        chunk_packet.extend_from_slice(&sender.to_le_bytes());
+        chunk_packet.extend_from_slice(&message_id);
+        chunk_packet.extend_from_slice(&total_len.to_le_bytes());
+        chunk_packet.extend_from_slice(&(offset as u32).to_le_bytes());
+        chunk_packet.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+        chunk_packet.extend_from_slice(chunk);
+        append_chunk_auth(&mut chunk_packet)?;
+        packets.push(chunk_packet);
+        offset = end;
+    }
+    Ok(packets)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedRevocationPushChunk {
+    pub sender_daemon_id: u64,
+    pub message_id: [u8; 16],
+    pub total_len: u32,
+    pub offset: u32,
+    pub data: Vec<u8>,
+}
+
+/// Verify one authenticated chunk of a large revocation push packet.
+pub fn verify_revocation_push_chunk(
+    packet: &[u8],
+    expected_sender: Option<u64>,
+) -> Result<VerifiedRevocationPushChunk, String> {
+    if packet.len() < REVOCATION_PUSH_CHUNK_HEADER_LEN + 1
+        || packet.first().copied() != Some(MSG_REVOCATION_PUSH_CHUNK)
+    {
+        return Err("invalid revocation push chunk".into());
+    }
+    let sender_daemon_id = u64::from_le_bytes(packet[1..9].try_into().unwrap());
+    if let Some(expected) = expected_sender {
+        if sender_daemon_id != expected {
+            return Err("revocation push chunk sender daemon id mismatch".into());
+        }
+    }
+    let mut message_id = [0u8; 16];
+    message_id.copy_from_slice(&packet[9..25]);
+    let total_len = u32::from_le_bytes(packet[25..29].try_into().unwrap());
+    let offset = u32::from_le_bytes(packet[29..33].try_into().unwrap());
+    let chunk_len = u16::from_le_bytes([packet[33], packet[34]]) as usize;
+    if total_len == 0
+        || total_len as usize > MAX_REVOCATION_PUSH_MESSAGE
+        || chunk_len == 0
+        || chunk_len > REVOCATION_PUSH_CHUNK_SIZE
+    {
+        return Err("invalid revocation push chunk lengths".into());
+    }
+    let end = (offset as usize)
+        .checked_add(chunk_len)
+        .ok_or_else(|| "revocation push chunk offset overflow".to_string())?;
+    if end > total_len as usize {
+        return Err("revocation push chunk exceeds total length".into());
+    }
+    let base_len = REVOCATION_PUSH_CHUNK_HEADER_LEN + chunk_len;
+    if packet.len() < base_len + 1 {
+        return Err("truncated revocation push chunk".into());
+    }
+    let auth_kind = packet[base_len];
+    match auth_kind {
+        REVOCATION_PUSH_AUTH_TLS => {
+            if packet.len() < base_len + 5 {
+                return Err("truncated revocation push chunk TLS auth".into());
+            }
+            let auth_len =
+                u32::from_le_bytes(packet[base_len + 1..base_len + 5].try_into().unwrap()) as usize;
+            if auth_len == 0 || auth_len > MAX_REVOCATION_PUSH_AUTH {
+                return Err("invalid revocation push chunk TLS auth length".into());
+            }
+            let auth_end = base_len + 5 + auth_len;
+            if packet.len() != auth_end {
+                return Err("invalid revocation push chunk TLS auth payload".into());
+            }
+            let (chain, signature, ocsp) =
+                parse_tls_auth_envelope(&packet[base_len + 5..auth_end])?;
+            verify_tls_hello_auth(
+                &packet[..base_len],
+                &chain,
+                &signature,
+                &ocsp,
+                sender_daemon_id,
+            )?;
+        }
+        REVOCATION_PUSH_AUTH_HMAC => {
+            if packet.len() != base_len + 1 + 32 {
+                return Err("invalid revocation push chunk HMAC length".into());
+            }
+            let key = revocation_push_key()?
+                .ok_or_else(|| "no revocation push HMAC key configured".to_string())?;
+            let hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key);
+            ring::hmac::verify(&hmac_key, &packet[..base_len], &packet[base_len + 1..])
+                .map_err(|_| "invalid revocation push chunk HMAC".to_string())?;
+            verify_hmac_control_sender("revocation push chunk", sender_daemon_id, expected_sender)?;
+        }
+        _ => return Err("unknown revocation push chunk authentication kind".into()),
+    }
+    Ok(VerifiedRevocationPushChunk {
+        sender_daemon_id,
+        message_id,
+        total_len,
+        offset,
+        data: packet[REVOCATION_PUSH_CHUNK_HEADER_LEN..base_len].to_vec(),
+    })
+}
+
+#[derive(Clone)]
+struct RevocationPushAckRecord {
+    inserted: Instant,
+    receivers: HashSet<u64>,
+}
+
+static REVOCATION_PUSH_ACKS: Mutex<Option<HashMap<[u8; 32], RevocationPushAckRecord>>> =
+    Mutex::new(None);
+
+/// Remember a verified ACK so the sender's retry loop can track per-peer
+/// acknowledgement.
 pub fn record_revocation_push_ack(ack: &VerifiedRevocationPushAck) {
     let mut store = REVOCATION_PUSH_ACKS.lock().unwrap();
     let map = store.get_or_insert_with(HashMap::new);
     if map.len() > 1024 {
         map.clear();
     }
-    map.insert(ack.payload_hash, Instant::now());
+    let record = map
+        .entry(ack.payload_hash)
+        .or_insert_with(|| RevocationPushAckRecord {
+            inserted: Instant::now(),
+            receivers: HashSet::new(),
+        });
+    record.receivers.insert(ack.receiver_daemon_id);
 }
 
-/// Return true when an authenticated ACK for this payload was observed.
-pub fn revocation_push_was_acked(payload_hash: &[u8; 32]) -> bool {
+fn ack_receivers(payload_hash: &[u8; 32]) -> HashSet<u64> {
     let ttl = revocation_push_ttl();
     let mut store = REVOCATION_PUSH_ACKS.lock().unwrap();
     let map = store.get_or_insert_with(HashMap::new);
-    map.retain(|_, inserted| inserted.elapsed() < ttl);
-    map.contains_key(payload_hash)
+    map.retain(|_, record| record.inserted.elapsed() < ttl);
+    map.get(payload_hash)
+        .map(|record| record.receivers.clone())
+        .unwrap_or_default()
+}
+
+/// Return true when any authenticated ACK for this payload was observed.
+pub fn revocation_push_was_acked(payload_hash: &[u8; 32]) -> bool {
+    !ack_receivers(payload_hash).is_empty()
+}
+
+/// Return the set of daemon ids that have acknowledged this payload.
+pub fn revocation_push_acked_receivers(payload_hash: &[u8; 32]) -> HashSet<u64> {
+    ack_receivers(payload_hash)
+}
+
+/// Return true when every currently known peer acknowledged the payload. When
+/// no peers are known yet, any valid ACK is sufficient.
+pub fn revocation_push_was_acked_by_all(
+    payload_hash: &[u8; 32],
+    expected_receivers: &[u64],
+) -> bool {
+    let receivers = ack_receivers(payload_hash);
+    if receivers.is_empty() {
+        return false;
+    }
+    expected_receivers.is_empty()
+        || expected_receivers
+            .iter()
+            .all(|receiver| receivers.contains(receiver))
 }
 
 /// Clear remembered revocation push ACKs (test helper).
@@ -2955,9 +3192,39 @@ fn validate_push_revocation_material(push: &VerifiedRevocationPush) -> Result<()
             if response.status() != OcspResponseStatus::SUCCESSFUL {
                 return Err("pushed OCSP response status is not successful".into());
             }
-            response
+            let basic = response
                 .basic()
                 .map_err(|error| format!("read pushed OCSP response: {error}"))?;
+            let credentials = TlsCredentials::from_env(None)?.ok_or_else(|| {
+                "pushed OCSP response requires configured TLS trust material".to_string()
+            })?;
+            if credentials.root_certs_der.is_empty() {
+                return Err(
+                    "pushed OCSP response verification requires CA trust material (pinned-only mode cannot verify OCSP signers)"
+                        .into(),
+                );
+            }
+            let mut store_builder = X509StoreBuilder::new()
+                .map_err(|error| format!("create pushed OCSP verify store: {error}"))?;
+            let mut certs =
+                Stack::new().map_err(|error| format!("create pushed OCSP cert stack: {error}"))?;
+            for der in &credentials.root_certs_der {
+                let cert = X509::from_der(der)
+                    .map_err(|error| format!("parse pushed OCSP trust root: {error}"))?;
+                store_builder
+                    .add_cert(cert.clone())
+                    .map_err(|error| format!("add pushed OCSP trust root: {error}"))?;
+                let _ = certs.push(cert);
+            }
+            for cert in credentials.cert_chain.iter() {
+                if let Ok(cert) = X509::from_der(cert.as_ref()) {
+                    let _ = certs.push(cert);
+                }
+            }
+            let store = store_builder.build();
+            basic
+                .verify(&certs, &store, OcspFlag::empty())
+                .map_err(|error| format!("verify pushed OCSP response signer: {error}"))?;
         }
         _ => return Err("invalid revocation push kind".into()),
     }
@@ -3105,6 +3372,57 @@ fn all_pushed_revocations() -> Vec<(u8, Vec<u8>)> {
         }
     }
     entries
+}
+
+/// Check a certificate against online CRL distribution points / AIA OCSP
+/// responders (used by PKI enrollment/renewal validation). Returns an error
+/// when revocation material indicates revocation or cannot be obtained.
+pub(crate) fn check_certificate_online_revocation(
+    leaf_der: &[u8],
+    intermediates: &[Vec<u8>],
+    roots_der: &[Vec<u8>],
+    allow_private: bool,
+) -> Result<(), String> {
+    let deadline = Instant::now() + revocation_handshake_wait();
+    let mut online_errors = Vec::new();
+    let mut crls = match online_crls_for_chain(leaf_der, intermediates, allow_private, deadline) {
+        Ok(fetched) => fetched,
+        Err(error) => {
+            online_errors.push(format!("CRL fetch: {error}"));
+            Vec::new()
+        }
+    };
+    let mut crl_ok = false;
+    if !crls.is_empty() {
+        let intermediate_ders: Vec<CertificateDer<'static>> = intermediates
+            .iter()
+            .map(|der| CertificateDer::from(der.clone()))
+            .collect();
+        check_crls_for_chain(leaf_der, &intermediate_ders, roots_der, &crls)?;
+        crl_ok = true;
+    }
+    let mut ocsp_ok = false;
+    if !crl_ok {
+        match online_ocsp_for_cert(leaf_der, intermediates, roots_der, allow_private, deadline) {
+            Ok(Some(response)) => {
+                validate_ocsp_response(&response, leaf_der, intermediates, roots_der)?;
+                ocsp_ok = true;
+            }
+            Ok(None) => {}
+            Err(error) => online_errors.push(format!("OCSP fetch: {error}")),
+        }
+    }
+    crls.clear();
+    if !crl_ok && !ocsp_ok {
+        let detail = if online_errors.is_empty() {
+            "no CRL distribution point or OCSP responder produced usable revocation material"
+                .to_string()
+        } else {
+            online_errors.join("; ")
+        };
+        return Err(format!("online revocation failed: {detail}"));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4246,30 +4564,59 @@ fn last_audit_hash(file: &mut std::fs::File) -> [u8; 32] {
 fn write_audit_line(path: &Path, base: &str) -> (String, String, String) {
     use std::io::{Seek, SeekFrom, Write};
     use std::os::fd::AsRawFd;
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .append(true)
-        .open(path)
-    {
-        unsafe {
-            libc::flock(file.as_raw_fd(), libc::LOCK_EX);
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let opened = (|| -> Result<std::fs::File, std::io::Error> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
         }
-        let prev = last_audit_hash(&mut file);
-        let prev_hex = hex_bytes(&prev);
-        let input = format!("{base} prev={prev_hex}");
-        let hash_hex = hex_bytes(&audit_line_hash(input.as_bytes()));
-        let line_text = format!("{input} hash={hash_hex}");
-        let _ = file.seek(SeekFrom::End(0));
-        let _ = writeln!(file, "{line_text}");
-        unsafe {
-            libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.file_type().is_file() {
+            return Err(std::io::Error::other("audit log is not a regular file"));
         }
-        (hash_hex, prev_hex, line_text)
-    } else {
-        let (prev_hex, hash_hex, line_text) = next_in_memory_audit_line(base);
-        (hash_hex, prev_hex, line_text)
+        let euid = unsafe { libc::geteuid() };
+        if metadata.uid() != euid && euid != 0 {
+            return Err(std::io::Error::other(
+                "audit log is not owned by the current user",
+            ));
+        }
+        if metadata.permissions().mode() & 0o002 != 0 {
+            return Err(std::io::Error::other("audit log is world-writable"));
+        }
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        Ok(file)
+    })();
+    let mut file = match opened {
+        Ok(file) => file,
+        Err(error) => {
+            tracing::error!(
+                target: "qaxon_audit",
+                event = "audit_log_unavailable",
+                detail = %format!("{}: {error}", path.display())
+            );
+            return next_in_memory_audit_line(base);
+        }
+    };
+    unsafe {
+        libc::flock(file.as_raw_fd(), libc::LOCK_EX);
     }
+    let prev = last_audit_hash(&mut file);
+    let prev_hex = hex_bytes(&prev);
+    let input = format!("{base} prev={prev_hex}");
+    let hash_hex = hex_bytes(&audit_line_hash(input.as_bytes()));
+    let line_text = format!("{input} hash={hash_hex}");
+    let _ = file.seek(SeekFrom::End(0));
+    let _ = writeln!(file, "{line_text}");
+    unsafe {
+        libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+    }
+    (hash_hex, prev_hex, line_text)
 }
 
 fn next_in_memory_audit_line(base: &str) -> (String, String, String) {
@@ -4300,6 +4647,8 @@ struct RemoteAuditConfig {
     spool_file: Option<PathBuf>,
     spool_max_events: usize,
     retry_max_ms: u64,
+    ca_file: Option<PathBuf>,
+    client_identity_pem: Option<Vec<u8>>,
 }
 
 fn remote_audit_config() -> Result<Option<RemoteAuditConfig>, String> {
@@ -4363,6 +4712,41 @@ fn remote_audit_config() -> Result<Option<RemoteAuditConfig>, String> {
         .and_then(|value| value.trim().parse::<u64>().ok())
         .unwrap_or(30_000)
         .clamp(100, 300_000);
+    let ca_file = env_nonempty("QAXON_AUDIT_REMOTE_CA_FILE").map(PathBuf::from);
+    if let Some(path) = &ca_file {
+        if !path.is_file() {
+            return Err(format!(
+                "audit remote CA file is missing: {}",
+                path.display()
+            ));
+        }
+    }
+    let client_cert_file = env_nonempty("QAXON_AUDIT_REMOTE_CLIENT_CERT_FILE").map(PathBuf::from);
+    let client_key_file = env_nonempty("QAXON_AUDIT_REMOTE_CLIENT_KEY_FILE").map(PathBuf::from);
+    let client_identity_pem = match (client_cert_file, client_key_file) {
+        (Some(cert_path), Some(key_path)) => {
+            let cert = std::fs::read(&cert_path).map_err(|error| {
+                format!(
+                    "read audit remote client certificate {}: {error}",
+                    cert_path.display()
+                )
+            })?;
+            let key = read_private_key_bytes(&key_path, "audit remote client key")?;
+            let mut pem = cert;
+            if !pem.ends_with(b"\n") {
+                pem.push(b'\n');
+            }
+            pem.extend_from_slice(&key);
+            Some(pem)
+        }
+        (None, None) => None,
+        _ => {
+            return Err(
+                "QAXON_AUDIT_REMOTE_CLIENT_CERT_FILE and QAXON_AUDIT_REMOTE_CLIENT_KEY_FILE must be set together"
+                    .into(),
+            )
+        }
+    };
     Ok(Some(RemoteAuditConfig {
         url: parsed.to_string(),
         token,
@@ -4370,7 +4754,57 @@ fn remote_audit_config() -> Result<Option<RemoteAuditConfig>, String> {
         spool_file,
         spool_max_events,
         retry_max_ms,
+        ca_file,
+        client_identity_pem,
     }))
+}
+
+fn audit_spool_lock() -> &'static Mutex<()> {
+    static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// Append one audit event durably to the bounded spool before it is handed to
+/// the asynchronous delivery worker. The caller holds `audit_spool_lock()` so
+/// worker compaction/removal cannot race the append.
+fn append_remote_audit_spool_event(path: &Path, event: &RemoteAuditEvent) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|error| format!("create audit spool directory {}: {error}", parent.display()))?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|error| format!("open audit spool {}: {error}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("stat audit spool {}: {error}", path.display()))?;
+    if !metadata.file_type().is_file() {
+        return Err(format!(
+            "audit spool {} is not a regular file",
+            path.display()
+        ));
+    }
+    if metadata.permissions().mode() & 0o077 != 0 {
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    unsafe {
+        libc::flock(file.as_raw_fd(), libc::LOCK_EX);
+    }
+    let line = serde_json::to_string(event)
+        .map_err(|error| format!("serialize spooled audit event: {error}"))?;
+    let result = writeln!(file, "{line}")
+        .and_then(|_| file.sync_data())
+        .map_err(|error| format!("append audit spool {}: {error}", path.display()));
+    unsafe {
+        libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+    }
+    result
 }
 
 fn load_remote_audit_spool(
@@ -4477,6 +4911,7 @@ async fn send_remote_audit_event(
     let mut request = client
         .post(&config.url)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header("X-QAXON-Audit-Id", &event.hash)
         .header("X-QAXON-Audit-Hash", &event.hash)
         .header("X-QAXON-Audit-Prev", &event.prev)
         .body(body.clone());
@@ -4520,6 +4955,13 @@ fn remote_audit_sender() -> Option<&'static std::sync::mpsc::SyncSender<RemoteAu
                 }
             };
             let (tx, rx) = std::sync::mpsc::sync_channel::<RemoteAuditEvent>(4096);
+            // Load any durable spool synchronously before the worker can race
+            // with new audit_event appends.
+            let initial_queue: std::collections::VecDeque<RemoteAuditEvent> = config
+                .spool_file
+                .as_deref()
+                .map(|path| load_remote_audit_spool(path, config.spool_max_events))
+                .unwrap_or_default();
             let spawn = std::thread::Builder::new()
                 .name("qaxon-audit-remote".into())
                 .spawn(move || {
@@ -4530,22 +4972,46 @@ fn remote_audit_sender() -> Option<&'static std::sync::mpsc::SyncSender<RemoteAu
                     else {
                         return;
                     };
-                    let Ok(client) = reqwest::Client::builder()
+                    let mut client_builder = reqwest::Client::builder()
                         .timeout(config.timeout)
                         .connect_timeout(config.timeout.min(Duration::from_secs(2)))
-                        .redirect(reqwest::redirect::Policy::none())
-                        .build()
-                    else {
+                        .redirect(reqwest::redirect::Policy::none());
+                    if let Some(ca_path) = config.ca_file.as_deref() {
+                        match std::fs::read(ca_path)
+                            .map_err(|error| format!("read {}: {error}", ca_path.display()))
+                            .and_then(|pem| {
+                                reqwest::Certificate::from_pem_bundle(&pem)
+                                    .map_err(|error| format!("parse CA bundle: {error}"))
+                            }) {
+                            Ok(certs) => {
+                                for cert in certs {
+                                    client_builder = client_builder.add_root_certificate(cert);
+                                }
+                            }
+                            Err(error) => {
+                                tracing::warn!(target: "qaxon_audit", event = "audit_remote_config_rejected", detail = %error);
+                                return;
+                            }
+                        }
+                    }
+                    if let Some(identity_pem) = config.client_identity_pem.as_deref() {
+                        match reqwest::Identity::from_pem(identity_pem) {
+                            Ok(identity) => {
+                                client_builder = client_builder.identity(identity);
+                            }
+                            Err(error) => {
+                                tracing::warn!(target: "qaxon_audit", event = "audit_remote_config_rejected", detail = %format!("invalid client identity: {error}"));
+                                return;
+                            }
+                        }
+                    }
+                    let Ok(client) = client_builder.build() else {
                         return;
                     };
-                    let mut queue: std::collections::VecDeque<RemoteAuditEvent> =
-                        config
-                            .spool_file
-                            .as_deref()
-                            .map(|path| load_remote_audit_spool(path, config.spool_max_events))
-                            .unwrap_or_default();
+                    let mut queue = initial_queue;
                     let persist = |queue: &std::collections::VecDeque<RemoteAuditEvent>| {
                         if let Some(path) = config.spool_file.as_deref() {
+                            let _guard = audit_spool_lock().lock().unwrap();
                             if let Err(error) = save_remote_audit_spool(path, queue) {
                                 tracing::warn!(
                                     target: "qaxon_audit",
@@ -4556,31 +5022,40 @@ fn remote_audit_sender() -> Option<&'static std::sync::mpsc::SyncSender<RemoteAu
                         }
                     };
                     let mut backoff_ms = 100u64;
-                    let mut ack_pending = false;
                     loop {
-                        // Drain newly produced events without blocking the retry loop.
-                        let mut changed = ack_pending;
-                        ack_pending = false;
+                        let mut overflowed = false;
                         while let Ok(event) = rx.try_recv() {
                             queue.push_back(event);
-                            changed = true;
+                            if queue.len() > config.spool_max_events {
+                                while queue.len() > config.spool_max_events {
+                                    queue.pop_front();
+                                    tracing::warn!(
+                                        target: "qaxon_audit",
+                                        event = "audit_remote_spool_overflow",
+                                        detail = "dropped oldest remote audit event from bounded spool"
+                                    );
+                                }
+                                overflowed = true;
+                            }
                         }
-                        while queue.len() > config.spool_max_events {
-                            queue.pop_front();
-                            tracing::warn!(
-                                target: "qaxon_audit",
-                                event = "audit_remote_spool_overflow",
-                                detail = "dropped oldest remote audit event from bounded spool"
-                            );
-                        }
-                        if changed {
+                        if overflowed {
                             persist(&queue);
                         }
                         if queue.is_empty() {
                             match rx.recv() {
                                 Ok(event) => {
                                     queue.push_back(event);
-                                    persist(&queue);
+                                    if queue.len() > config.spool_max_events {
+                                        while queue.len() > config.spool_max_events {
+                                            queue.pop_front();
+                                            tracing::warn!(
+                                                target: "qaxon_audit",
+                                                event = "audit_remote_spool_overflow",
+                                                detail = "dropped oldest remote audit event from bounded spool"
+                                            );
+                                        }
+                                        persist(&queue);
+                                    }
                                     continue;
                                 }
                                 Err(_) => break,
@@ -4604,9 +5079,8 @@ fn remote_audit_sender() -> Option<&'static std::sync::mpsc::SyncSender<RemoteAu
                                         backoff_ms
                                     )
                                 );
-                                // Wait with bounded backoff, continuing to spool
-                                // newly generated events while the endpoint recovers.
                                 let deadline = Instant::now() + Duration::from_millis(backoff_ms);
+                                let mut overflowed = false;
                                 loop {
                                     let now = Instant::now();
                                     if now >= deadline {
@@ -4615,26 +5089,29 @@ fn remote_audit_sender() -> Option<&'static std::sync::mpsc::SyncSender<RemoteAu
                                     match rx.recv_timeout(deadline.saturating_duration_since(now)) {
                                         Ok(event) => {
                                             queue.push_back(event);
-                                            while queue.len() > config.spool_max_events {
-                                                queue.pop_front();
-                                                tracing::warn!(
-                                                    target: "qaxon_audit",
-                                                    event = "audit_remote_spool_overflow",
-                                                    detail = "dropped oldest remote audit event from bounded spool"
-                                                );
+                                            if queue.len() > config.spool_max_events {
+                                                while queue.len() > config.spool_max_events {
+                                                    queue.pop_front();
+                                                    tracing::warn!(
+                                                        target: "qaxon_audit",
+                                                        event = "audit_remote_spool_overflow",
+                                                        detail = "dropped oldest remote audit event from bounded spool"
+                                                    );
+                                                }
+                                                overflowed = true;
                                             }
-                                            ack_pending = true;
                                         }
                                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
                                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                                            persist(&queue);
+                                            if overflowed {
+                                                persist(&queue);
+                                            }
                                             return;
                                         }
                                     }
                                 }
-                                if ack_pending {
+                                if overflowed {
                                     persist(&queue);
-                                    ack_pending = false;
                                 }
                                 backoff_ms = (backoff_ms.saturating_mul(2))
                                     .min(config.retry_max_ms);
@@ -4650,6 +5127,7 @@ fn remote_audit_sender() -> Option<&'static std::sync::mpsc::SyncSender<RemoteAu
         })
         .as_ref()
 }
+
 pub fn audit_event(kind: &str, detail: &str) {
     tracing::warn!(target: "qaxon_audit", event = kind, detail = detail);
     let timestamp = SystemTime::now()
@@ -4666,17 +5144,28 @@ pub fn audit_event(kind: &str, detail: &str) {
         (hash, prev, line)
     };
     if let Some(sender) = remote_audit_sender() {
-        if sender
-            .try_send(RemoteAuditEvent {
-                line,
-                hash,
-                prev,
-                timestamp: timestamp as u64,
-                kind: clean_kind,
-                detail: clean_detail,
-            })
-            .is_err()
-        {
+        let event = RemoteAuditEvent {
+            line,
+            hash,
+            prev,
+            timestamp: timestamp as u64,
+            kind: clean_kind,
+            detail: clean_detail,
+        };
+        let spool_path = env_nonempty("QAXON_AUDIT_REMOTE_SPOOL_FILE").map(PathBuf::from);
+        let _guard = spool_path
+            .as_ref()
+            .map(|_| audit_spool_lock().lock().unwrap());
+        if let Some(path) = spool_path.as_deref() {
+            if let Err(error) = append_remote_audit_spool_event(path, &event) {
+                tracing::error!(
+                    target: "qaxon_audit",
+                    event = "audit_remote_spool_failed",
+                    detail = %error
+                );
+            }
+        }
+        if sender.try_send(event).is_err() {
             tracing::warn!(target: "qaxon_audit", event = "audit_remote_queue_full");
         }
     }
@@ -5318,9 +5807,9 @@ pub const QAXON_DDS_PARTITION: &str = "";
 /// partition `""`. Named partitions are matched against SROS2 `<partitions>`
 /// patterns and are mixed into topic/service hashes so different partition
 /// namespaces cannot share rings, graph entries, or broker frames.
-pub fn dds_partitions() -> Vec<String> {
+pub fn dds_partitions_checked() -> Result<Vec<String>, String> {
     let Some(raw) = env_nonempty("QAXON_DDS_PARTITION") else {
-        return vec![QAXON_DDS_PARTITION.to_string()];
+        return Ok(vec![QAXON_DDS_PARTITION.to_string()]);
     };
     let mut parts: Vec<String> = raw
         .split([',', ';'])
@@ -5331,9 +5820,18 @@ pub fn dds_partitions() -> Vec<String> {
     if parts.is_empty() {
         parts.push(QAXON_DDS_PARTITION.to_string());
     }
+    for part in &parts {
+        if part.chars().any(|c| c.is_control()) {
+            return Err("QAXON_DDS_PARTITION contains a control character".into());
+        }
+    }
     parts.sort();
     parts.dedup();
-    parts
+    Ok(parts)
+}
+
+pub fn dds_partitions() -> Vec<String> {
+    dds_partitions_checked().unwrap_or_else(|_| vec![QAXON_DDS_PARTITION.to_string()])
 }
 
 /// Primary configured DDS partition (first in canonical sorted order). Kept for
@@ -5346,22 +5844,52 @@ pub fn dds_partition() -> String {
 /// `QAXON_DDS_DATA_TAGS=name=pattern;other=value`. ROS 2 does not expose
 /// per-sample DDS data tags, so QAXON authorizes endpoints against these
 /// statically configured tags.
-pub fn dds_data_tags() -> HashMap<String, String> {
+pub fn dds_data_tags_checked() -> Result<HashMap<String, String>, String> {
     let mut tags = HashMap::new();
     let Some(raw) = env_nonempty("QAXON_DDS_DATA_TAGS") else {
-        return tags;
+        return Ok(tags);
     };
     for item in raw.split(';') {
-        let Some((name, value)) = item.split_once('=') else {
+        let item = item.trim();
+        if item.is_empty() {
             continue;
+        }
+        let Some((name, value)) = item.split_once('=') else {
+            return Err(format!(
+                "invalid QAXON_DDS_DATA_TAGS entry '{item}': expected name=value"
+            ));
         };
         let name = name.trim();
         let value = value.trim();
-        if !name.is_empty() && !value.is_empty() {
-            tags.insert(name.to_string(), value.to_string());
+        if name.is_empty() || value.is_empty() {
+            return Err(format!(
+                "invalid QAXON_DDS_DATA_TAGS entry '{item}': empty name or value"
+            ));
+        }
+        if name.chars().any(|c| c.is_control()) || value.chars().any(|c| c.is_control()) {
+            return Err("QAXON_DDS_DATA_TAGS contains a control character".into());
+        }
+        if tags.insert(name.to_string(), value.to_string()).is_some() {
+            return Err(format!("duplicate QAXON_DDS_DATA_TAGS name '{name}'"));
         }
     }
-    tags
+    Ok(tags)
+}
+
+pub fn dds_data_tags() -> HashMap<String, String> {
+    dds_data_tags_checked().unwrap_or_default()
+}
+
+/// Validate configured endpoint DDS metadata before creating an endpoint so
+/// oversized/ambiguous metadata produces an explicit endpoint error rather
+/// than silently losing partition/tag identity later.
+pub fn validate_endpoint_dds_metadata() -> Result<(), String> {
+    let partitions = dds_partitions_checked()?;
+    let tags = dds_data_tags_checked()?;
+    let mut entry = crate::daemon::discovery_shm::TopicEntry::default();
+    entry.set_dds_partitions(&partitions)?;
+    entry.set_dds_data_tags(&tags)?;
+    Ok(())
 }
 
 /// Hash a ROS topic/service name with the configured DDS partition so

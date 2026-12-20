@@ -217,6 +217,7 @@ impl Session {
         qos: &QosProfile,
         requested_token: Option<u64>,
     ) -> Result<(u64, u64), String> {
+        crate::security_config::validate_endpoint_dds_metadata()?;
         let depth = service_ring_depth(qos, service_type);
         let req_topic = service_request_topic(service_id);
         let res_topic = service_response_topic(service_id);
@@ -470,6 +471,7 @@ impl Session {
         service_type: &str,
         qos: &QosProfile,
     ) -> Result<(), String> {
+        crate::security_config::validate_endpoint_dds_metadata()?;
         let depth = service_ring_depth(qos, service_type);
         let req_topic = service_request_topic(service_id);
         let res_topic = service_response_topic(service_id);

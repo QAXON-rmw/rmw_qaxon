@@ -250,6 +250,7 @@ impl Session {
         topic_hash: TopicHash,
         qos: &QosProfile,
     ) -> Result<[u8; 16], String> {
+        crate::security_config::validate_endpoint_dds_metadata()?;
         if !self.acl_allows_topic_name(AclDirection::Publish, topic_name, topic_hash) {
             return Err("access denied".into());
         }

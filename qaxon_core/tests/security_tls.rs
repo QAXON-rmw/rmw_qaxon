@@ -40,7 +40,7 @@ use qaxon_core::security_mode::{QuicCipher, SecurityMode};
 use rustls_pki_types::ServerName;
 use std::net::UdpSocket;
 use std::sync::Arc;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 static NEXT_PKI_SERIAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x4000);
 
@@ -327,6 +327,10 @@ const TLS_ENV: &[&str] = &[
     "QAXON_PKI_PROTOCOL",
     "QAXON_PKI_CRL_FILE",
     "QAXON_OCSP_RESPONDER_DISABLE",
+    "QAXON_OCSP_RESPONDER_TLS_CERT",
+    "QAXON_OCSP_RESPONDER_TLS_KEY",
+    "QAXON_OCSP_RESPONDER_AUTH_TOKEN_FILE",
+    "QAXON_TLS_OCSP_AUTH_TOKEN_FILE",
     "QAXON_TLS_HELLO_LEGACY_COMPAT",
     "QAXON_TLS_KEY_PASSPHRASE",
     "QAXON_TLS_KEY_PASSPHRASE_FILE",
@@ -350,6 +354,16 @@ const TLS_ENV: &[&str] = &[
     "QAXON_PKI_REQUEST_TIMEOUT_MS",
     "QAXON_PKI_CHECK_INTERVAL_SECS",
     "QAXON_PKI_ALLOW_INSECURE_HTTP",
+    "QAXON_PKI_PROTOCOL",
+    "QAXON_PKI_CRL_FILE",
+    "QAXON_PKI_SAN_IPS",
+    "QAXON_PKI_USERNAME",
+    "QAXON_PKI_PASSWORD_FILE",
+    "QAXON_PKI_CLIENT_CERT_FILE",
+    "QAXON_PKI_CLIENT_KEY_FILE",
+    "QAXON_PKI_MAX_RETRIES",
+    "QAXON_PKI_RETRY_BACKOFF_MS",
+    "QAXON_PKI_ONLINE_REVOCATION",
     "ROS_SECURITY_KEYSTORE",
     "QAXON_TLS_ENCLAVE",
 ];
@@ -836,6 +850,7 @@ fn spawn_pki_server(
                     .unwrap();
                 let san = SubjectAlternativeName::new()
                     .dns("qaxon")
+                    .ip("127.0.0.1")
                     .build(&builder.x509v3_context(Some(ca_cert), None))
                     .unwrap();
                 builder.append_extension(san).unwrap();
@@ -1787,6 +1802,9 @@ fn mtls_quic_and_tcp_positive_and_negative_cases() {
         chain_cert: None,
         openssl_bin: PathBuf::from("openssl"),
         cache_secs: 0,
+        tls_cert: None,
+        tls_key: None,
+        auth_token_file: None,
     };
     let (responder_addr, _responder_handle) = spawn_ocsp_responder(responder_config).unwrap();
     let responder_url = format!("http://{responder_addr}/");
@@ -1836,6 +1854,108 @@ fn mtls_quic_and_tcp_positive_and_negative_cases() {
         )),
         "hosted OCSP responder must report REVOKED and fail the handshake"
     );
+    // HTTPS + bearer-token auth on the hosted responder, with the server TLS
+    // certificate validated by the QAXON TLS client configuration.
+    let (ocsp_tls_key, ocsp_tls_cert) =
+        make_leaf(&ca1_key, &ca1_cert, "qaxon-ocsp-tls", "qaxon", -1, 30);
+    let ocsp_tls_files = write_cert_pair(root, "ocsp_tls", &ocsp_tls_key, &ocsp_tls_cert);
+    let ocsp_tls_index = responder_dir.join("index_tls.txt");
+    std::fs::write(&ocsp_tls_index, b"").unwrap();
+    write_ocsp_index_file(&ocsp_tls_index, &ocsp_tls_cert, false);
+    let ocsp_token = root.join("ocsp_token");
+    std::fs::write(&ocsp_token, b"supersecret-token\n").unwrap();
+    std::fs::set_permissions(&ocsp_token, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let tls_responder_config = OcspResponderConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        ca_cert: ca1_cert_path.clone(),
+        responder_cert: ca1_cert_path.clone(),
+        responder_key: ca1_key_path.clone(),
+        index_file: ocsp_tls_index.clone(),
+        chain_cert: None,
+        openssl_bin: PathBuf::from("openssl"),
+        cache_secs: 0,
+        tls_cert: Some(ocsp_tls_files.cert.clone()),
+        tls_key: Some(ocsp_tls_files.key.clone()),
+        auth_token_file: Some(ocsp_token.clone()),
+    };
+    let (tls_responder_addr, tls_responder_handle) =
+        spawn_ocsp_responder(tls_responder_config).unwrap();
+    let ocsp_req_path = responder_dir.join("tls_req.der");
+    let ocsp_req_status = Command::new("openssl")
+        .args([
+            "ocsp",
+            "-issuer",
+            ca1_cert_path.to_str().unwrap(),
+            "-cert",
+            ocsp_tls_files.cert.to_str().unwrap(),
+            "-reqout",
+            ocsp_req_path.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(ocsp_req_status.success());
+    let ocsp_request = std::fs::read(&ocsp_req_path).unwrap();
+    apply_env(&client_valid);
+    let ocsp_client_cfg =
+        qaxon_core::quic_transport::configure_tcp_client_for_daemon(None).unwrap();
+    clear_tls_env();
+    let send_https_ocsp = |authorized: bool| {
+        let request = ocsp_request.clone();
+        let client_cfg = ocsp_client_cfg.clone();
+        async move {
+            let tcp = tokio::net::TcpStream::connect(tls_responder_addr)
+                .await
+                .unwrap();
+            let connector = tokio_rustls::TlsConnector::from(client_cfg);
+            let mut stream = connector
+                .connect(ServerName::try_from("qaxon").unwrap(), tcp)
+                .await
+                .unwrap();
+            let auth = if authorized {
+                "Authorization: Bearer supersecret-token\r\n"
+            } else {
+                ""
+            };
+            let header = format!(
+                "POST / HTTP/1.1\r\nHost: qaxon\r\nContent-Type: application/ocsp-request\r\nContent-Length: {}\r\n{auth}Connection: close\r\n\r\n",
+                request.len()
+            );
+            stream.write_all(header.as_bytes()).await.unwrap();
+            stream.write_all(&request).await.unwrap();
+            stream.flush().await.unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).await.unwrap();
+            String::from_utf8_lossy(&response).to_string()
+        }
+    };
+    let authorized_response = runtime.block_on(send_https_ocsp(true));
+    assert!(
+        authorized_response.starts_with("HTTP/1.1 200 OK")
+            && authorized_response.contains("application/ocsp-response"),
+        "authenticated HTTPS OCSP request failed: {authorized_response}"
+    );
+    let unauthorized_response = runtime.block_on(send_https_ocsp(false));
+    assert!(
+        unauthorized_response.starts_with("HTTP/1.1 401 Unauthorized"),
+        "unauthenticated HTTPS OCSP request must fail closed: {unauthorized_response}"
+    );
+    // Reload the HTTPS responder certificate/key in place; new handshakes use
+    // the replacement certificate.
+    let (ocsp_tls_key2, ocsp_tls_cert2) =
+        make_leaf(&ca1_key, &ca1_cert, "qaxon-ocsp-tls2", "qaxon", -1, 30);
+    std::fs::write(&ocsp_tls_files.cert, ocsp_tls_cert2.to_pem().unwrap()).unwrap();
+    std::fs::write(
+        &ocsp_tls_files.key,
+        ocsp_tls_key2.private_key_to_pem_pkcs8().unwrap(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ocsp_tls_files.key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let reloaded_response = runtime.block_on(send_https_ocsp(true));
+    assert!(
+        reloaded_response.starts_with("HTTP/1.1 200 OK"),
+        "reloaded HTTPS OCSP responder certificate failed: {reloaded_response}"
+    );
+    drop(tls_responder_handle);
 
     // Push revocation updates: a signed CRL push is accepted only from a
     // trusted TLS identity, applies to unconfigured CRL handshakes, and is
@@ -2255,6 +2375,28 @@ fn mtls_quic_and_tcp_positive_and_negative_cases() {
         "issued certificate missing a requested SAN must be rejected"
     );
     assert!(!san_cert.exists() && !san_key.exists());
+    // Requested SAN IPs are carried in the CSR and verified in the issued cert.
+    let ip_cert = pki_dir.join("ip_ok.crt");
+    let ip_key = pki_dir.join("ip_ok.key");
+    std::env::set_var("QAXON_PKI_CERT_FILE", &ip_cert);
+    std::env::set_var("QAXON_PKI_KEY_FILE", &ip_key);
+    std::env::set_var("QAXON_PKI_SAN_DNS", "qaxon");
+    std::env::set_var("QAXON_PKI_SAN_IPS", "127.0.0.1");
+    assert!(
+        qaxon_core::pki::maybe_enroll_or_renew_from_env().unwrap(),
+        "SAN IP request should enroll when the issued certificate contains it"
+    );
+    let ip_bad_cert = pki_dir.join("ip_bad.crt");
+    let ip_bad_key = pki_dir.join("ip_bad.key");
+    std::env::set_var("QAXON_PKI_CERT_FILE", &ip_bad_cert);
+    std::env::set_var("QAXON_PKI_KEY_FILE", &ip_bad_key);
+    std::env::set_var("QAXON_PKI_SAN_IPS", "10.99.0.1");
+    assert!(
+        qaxon_core::pki::maybe_enroll_or_renew_from_env().is_err(),
+        "issued certificate missing a requested SAN IP must be rejected"
+    );
+    assert!(!ip_bad_cert.exists() && !ip_bad_key.exists());
+    std::env::remove_var("QAXON_PKI_SAN_IPS");
     // Keystore enclave auto-enrollment derives cert/key targets and the CN
     // from ROS_SECURITY_KEYSTORE + enclave selection.
     let auto_ks = pki_dir.join("auto_keystore");
@@ -2517,14 +2659,56 @@ fn mtls_quic_and_tcp_positive_and_negative_cases() {
     assert!(qaxon_core::security_config::revocation_push_was_acked(
         &push_hash
     ));
+    // Per-peer ACK tracking requires all known peers to acknowledge.
+    let ack7 =
+        qaxon_core::security_config::encode_revocation_push_ack(7, 1, push_ts, push_hash).unwrap();
+    let verified_ack7 =
+        qaxon_core::security_config::verify_revocation_push_ack(&ack7, Some(7)).unwrap();
+    qaxon_core::security_config::record_revocation_push_ack(&verified_ack7);
+    assert!(qaxon_core::security_config::revocation_push_was_acked_by_all(&push_hash, &[7, 9]));
+    assert!(
+        !qaxon_core::security_config::revocation_push_was_acked_by_all(&push_hash, &[7, 9, 11])
+    );
+    assert_eq!(
+        qaxon_core::security_config::revocation_push_acked_receivers(&push_hash)
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        [7u64, 9].into_iter().collect()
+    );
+    // Large revocation pushes are split into individually authenticated
+    // chunks that reassemble to the original signed packet.
+    let large_payload: Vec<u8> = (0..70_000).map(|i| (i % 251) as u8).collect();
+    let large_push = encode_revocation_push(7, 1, &large_payload).unwrap();
+    let chunks = qaxon_core::security_config::split_revocation_push_packets(&large_push).unwrap();
+    assert!(chunks.len() > 1);
+    let mut reassembled = Vec::new();
+    for chunk_packet in &chunks {
+        assert!(
+            chunk_packet.len() <= qaxon_core::security_config::MAX_REVOCATION_PUSH_DATAGRAM,
+            "each chunk must fit in a single UDP datagram"
+        );
+        let chunk =
+            qaxon_core::security_config::verify_revocation_push_chunk(chunk_packet, Some(7))
+                .unwrap();
+        assert_eq!(chunk.offset as usize, reassembled.len());
+        reassembled.extend_from_slice(&chunk.data);
+    }
+    assert_eq!(reassembled, large_push);
+    assert!(verify_revocation_push(&reassembled, Some(7)).is_ok());
+    let mut bad_chunk = chunks[0].clone();
+    let last = bad_chunk.len() - 1;
+    bad_chunk[last] ^= 0x01;
+    assert!(
+        qaxon_core::security_config::verify_revocation_push_chunk(&bad_chunk, Some(7)).is_err()
+    );
     assert!(
         encode_revocation_push(
             7,
             1,
-            &vec![0u8; qaxon_core::security_config::MAX_REVOCATION_PUSH_DATAGRAM + 1024]
+            &vec![0u8; qaxon_core::security_config::MAX_REVOCATION_PUSH_PAYLOAD + 1]
         )
         .is_err(),
-        "oversized revocation push must fail instead of truncating a UDP datagram"
+        "payloads above the maximum message size must fail closed"
     );
     clear_tls_env();
 

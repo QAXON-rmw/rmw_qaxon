@@ -44,6 +44,7 @@ const CKA_LABEL: CkUl = 0x003;
 const CKA_ID: CkUl = 0x102;
 const CKO_PRIVATE_KEY: CkUl = 0x3;
 const CKM_RSA_PKCS_PSS: CkMechanismType = 0x0000_000d;
+const CKM_SHA256_RSA_PKCS_PSS: CkMechanismType = 0x0000_0043;
 const CKM_ECDSA: CkMechanismType = 0x0000_1041;
 const CKM_EDDSA: CkMechanismType = 0x0000_1057;
 const CKM_SHA256: CkUl = 0x250;
@@ -85,6 +86,7 @@ struct CkRsaPkcsPssParams {
 type InitializeFn = unsafe extern "C" fn(*mut c_void) -> CkRv;
 type GetSlotListFn = unsafe extern "C" fn(CkBool, *mut CkSlotId, *mut CkUl) -> CkRv;
 type GetTokenInfoFn = unsafe extern "C" fn(CkSlotId, *mut c_void) -> CkRv;
+type GetMechanismListFn = unsafe extern "C" fn(CkSlotId, *mut CkMechanismType, *mut CkUl) -> CkRv;
 type OpenSessionFn =
     unsafe extern "C" fn(CkSlotId, CkUl, *mut c_void, *mut c_void, *mut CkSessionHandle) -> CkRv;
 type CloseSessionFn = unsafe extern "C" fn(CkSessionHandle) -> CkRv;
@@ -260,6 +262,7 @@ struct TokenSession {
     curve_bytes: Option<usize>,
     mechanism: CkMechanismType,
     digest: Option<MessageDigest>,
+    prehash: bool,
     _module: Arc<LoadedModule>,
 }
 
@@ -291,9 +294,6 @@ fn read_pin() -> Result<Option<Vec<u8>>, String> {
         }
         return Ok(Some(bytes.to_vec()));
     }
-    // Inline PINs are supported for test/dev wrappers but not recommended;
-    // the file form is permission/ownership checked and keeps the PIN out of
-    // process environment dumps.
     if let Ok(pin) = std::env::var("QAXON_PKCS11_PIN") {
         if !pin.is_empty() {
             return Ok(Some(pin.into_bytes()));
@@ -307,6 +307,30 @@ fn token_label(raw: &[u8; 32]) -> String {
         .trim_end_matches(' ')
         .trim_end_matches('\0')
         .to_string()
+}
+
+fn mechanism_supported(
+    raw: &CkFunctionListRaw,
+    slot: CkSlotId,
+    mechanism: CkMechanismType,
+) -> Result<bool, String> {
+    let get_list: GetMechanismListFn =
+        function_ptr(raw.c_get_mechanism_list, "C_GetMechanismList")?;
+    let mut count: CkUl = 0;
+    let rv = unsafe { get_list(slot, std::ptr::null_mut(), &mut count) };
+    if rv != CKR_OK {
+        return Err(ck_error("C_GetMechanismList", rv));
+    }
+    if count == 0 || count > 4096 {
+        return Ok(false);
+    }
+    let mut list = vec![0 as CkMechanismType; count as usize];
+    let rv = unsafe { get_list(slot, list.as_mut_ptr(), &mut count) };
+    if rv != CKR_OK {
+        return Err(ck_error("C_GetMechanismList", rv));
+    }
+    list.truncate(count as usize);
+    Ok(list.contains(&mechanism))
 }
 
 fn find_slot(
@@ -339,8 +363,6 @@ fn find_slot(
     }
     let get_token_info: GetTokenInfoFn = function_ptr(raw.c_get_token_info, "C_GetTokenInfo")?;
     for slot in slots {
-        // CK_TOKEN_INFO is smaller than this aligned buffer; its label is the
-        // first 32 bytes.
         #[repr(C, align(8))]
         struct TokenInfoBuf {
             label: [u8; 32],
@@ -435,8 +457,107 @@ fn select_key(
     Ok(handles[0])
 }
 
+struct Pkcs11SessionSpec {
+    module: Arc<LoadedModule>,
+    slot: CkSlotId,
+    pin: Option<Vec<u8>>,
+    key_label: Option<String>,
+    key_id: Option<Vec<u8>>,
+    curve_bytes: Option<usize>,
+    mechanism: CkMechanismType,
+    digest: Option<MessageDigest>,
+    prehash: bool,
+}
+
+impl Drop for Pkcs11SessionSpec {
+    fn drop(&mut self) {
+        if let Some(pin) = self.pin.as_mut() {
+            zeroize::Zeroize::zeroize(pin);
+        }
+    }
+}
+
+impl Pkcs11SessionSpec {
+    fn open_session(&self) -> Result<TokenSession, String> {
+        let raw = unsafe { &*self.module.functions };
+        let open_session: OpenSessionFn = function_ptr(raw.c_open_session, "C_OpenSession")?;
+        let mut session_handle: CkSessionHandle = 0;
+        let rv = unsafe {
+            open_session(
+                self.slot,
+                CKF_SERIAL_SESSION | CKF_RW_SESSION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut session_handle,
+            )
+        };
+        if rv != CKR_OK {
+            return Err(ck_error("C_OpenSession", rv));
+        }
+        let mut logged_in = false;
+        if let Some(pin) = self.pin.as_ref() {
+            let mut pin = pin.clone();
+            let login: LoginFn = function_ptr(raw.c_login, "C_Login")?;
+            let rv = unsafe {
+                login(
+                    session_handle,
+                    CKU_USER,
+                    pin.as_mut_ptr() as *mut c_void,
+                    pin.len() as CkUl,
+                )
+            };
+            zeroize::Zeroize::zeroize(&mut pin);
+            if rv == CKR_OK {
+                logged_in = true;
+            } else if rv == CKR_USER_ALREADY_LOGGED_IN {
+                logged_in = false;
+            } else {
+                if let Ok(close) =
+                    function_ptr::<CloseSessionFn>(raw.c_close_session, "C_CloseSession")
+                {
+                    let _ = unsafe { close(session_handle) };
+                }
+                return Err(ck_error("C_Login", rv));
+            }
+        }
+        let key_handle = match select_key(
+            raw,
+            session_handle,
+            self.key_label.as_deref(),
+            self.key_id.as_deref(),
+        ) {
+            Ok(handle) => handle,
+            Err(error) => {
+                if logged_in {
+                    if let Ok(logout) = function_ptr::<LogoutFn>(raw.c_logout, "C_Logout") {
+                        let _ = unsafe { logout(session_handle) };
+                    }
+                }
+                if let Ok(close) =
+                    function_ptr::<CloseSessionFn>(raw.c_close_session, "C_CloseSession")
+                {
+                    let _ = unsafe { close(session_handle) };
+                }
+                return Err(error);
+            }
+        };
+        Ok(TokenSession {
+            handles: self.module.functions,
+            session: session_handle,
+            logged_in,
+            key_handle,
+            curve_bytes: self.curve_bytes,
+            mechanism: self.mechanism,
+            digest: self.digest,
+            prehash: self.prehash,
+            _module: self.module.clone(),
+        })
+    }
+}
+
 struct Pkcs11Signer {
-    session: Mutex<TokenSession>,
+    session: Mutex<Option<TokenSession>>,
+    spec: Pkcs11SessionSpec,
     scheme: SignatureScheme,
     algorithm: rustls::SignatureAlgorithm,
     spki: SubjectPublicKeyInfoDer<'static>,
@@ -455,13 +576,17 @@ impl Pkcs11Signer {
         let raw = unsafe { &*session.handles };
         let sign_init: SignInitFn = function_ptr(raw.c_sign_init, "C_SignInit")?;
         let sign: SignFn = function_ptr(raw.c_sign, "C_Sign")?;
-        let digest_bytes = match session.digest {
-            Some(digest) => {
-                let digest = hash(digest, message)
-                    .map_err(|error| format!("hash PKCS#11 signing input: {error}"))?;
-                Some(digest.to_vec())
+        let digest_bytes = if session.prehash {
+            match session.digest {
+                Some(digest) => {
+                    let digest = hash(digest, message)
+                        .map_err(|error| format!("hash PKCS#11 signing input: {error}"))?;
+                    Some(digest.to_vec())
+                }
+                None => None,
             }
-            None => None,
+        } else {
+            None
         };
         let md = session.digest.unwrap_or_else(MessageDigest::sha256);
         let (hash_alg, mgf, s_len) = if md == MessageDigest::sha256() {
@@ -575,8 +700,27 @@ impl Pkcs11Signer {
 
 impl Pkcs11Signer {
     fn sign_message(&self, message: &[u8]) -> Result<Vec<u8>, String> {
-        let mut session = self.session.lock().unwrap();
-        Self::sign_with_session(&mut session, message)
+        let mut guard = self.session.lock().unwrap();
+        let first = match guard.as_mut() {
+            Some(session) => Self::sign_with_session(session, message),
+            None => Err("PKCS#11 session is not open".to_string()),
+        };
+        match first {
+            Ok(signature) => Ok(signature),
+            Err(first_error) => {
+                // Token reset/session timeout/PIN re-login: close the dead
+                // session, open and authenticate a fresh one, then retry once.
+                *guard = None;
+                let mut reopened = self.spec.open_session().map_err(|reopen_error| {
+                    format!("{first_error}; PKCS#11 session reopen failed: {reopen_error}")
+                })?;
+                let result = Self::sign_with_session(&mut reopened, message);
+                *guard = Some(reopened);
+                result.map_err(|retry_error| {
+                    format!("{first_error}; PKCS#11 retry after reopen failed: {retry_error}")
+                })
+            }
+        }
     }
 }
 
@@ -685,62 +829,6 @@ pub(crate) fn load_pkcs11_signer(
     let module = load_module(Path::new(&module_path))?;
     let raw = unsafe { &*module.functions };
     let slot = find_slot(raw, slot_id, token_label.as_deref())?;
-    let open_session: OpenSessionFn = function_ptr(raw.c_open_session, "C_OpenSession")?;
-    let mut session_handle: CkSessionHandle = 0;
-    let rv = unsafe {
-        open_session(
-            slot,
-            CKF_SERIAL_SESSION | CKF_RW_SESSION,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut session_handle,
-        )
-    };
-    if rv != CKR_OK {
-        return Err(ck_error("C_OpenSession", rv));
-    }
-    let login: LoginFn = function_ptr(raw.c_login, "C_Login")?;
-    let mut logged_in = false;
-    if let Some(pin) = read_pin()? {
-        let mut pin = pin;
-        let rv = unsafe {
-            login(
-                session_handle,
-                CKU_USER,
-                pin.as_mut_ptr() as *mut c_void,
-                pin.len() as CkUl,
-            )
-        };
-        zeroize::Zeroize::zeroize(&mut pin);
-        if rv == CKR_OK {
-            logged_in = true;
-        } else if rv == CKR_USER_ALREADY_LOGGED_IN {
-            logged_in = false;
-        } else {
-            let close: Option<CloseSessionFn> =
-                function_ptr(raw.c_close_session, "C_CloseSession").ok();
-            if let Some(close) = close {
-                let _ = unsafe { close(session_handle) };
-            }
-            return Err(ck_error("C_Login", rv));
-        }
-    }
-    let key_handle = match select_key(raw, session_handle, key_label.as_deref(), key_id.as_deref())
-    {
-        Ok(handle) => handle,
-        Err(error) => {
-            if logged_in {
-                if let Ok(logout) = function_ptr::<LogoutFn>(raw.c_logout, "C_Logout") {
-                    let _ = unsafe { logout(session_handle) };
-                }
-            }
-            if let Ok(close) = function_ptr::<CloseSessionFn>(raw.c_close_session, "C_CloseSession")
-            {
-                let _ = unsafe { close(session_handle) };
-            }
-            return Err(error);
-        }
-    };
     let certificate = X509::from_der(leaf_der)
         .map_err(|error| format!("parse certificate {certificate_path}: {error}"))?;
     let public = certificate
@@ -757,53 +845,96 @@ pub(crate) fn load_pkcs11_signer(
         SignatureScheme::ED25519 => rustls::SignatureAlgorithm::ED25519,
         _ => return Err("unsupported PKCS#11 signature scheme".into()),
     };
-    let (mechanism, digest, curve_bytes) = match scheme {
+    let (mechanism, digest, curve_bytes, prehash) = match scheme {
         SignatureScheme::ECDSA_NISTP256_SHA256 => {
-            (CKM_ECDSA, Some(MessageDigest::sha256()), Some(32usize))
+            if !mechanism_supported(raw, slot, CKM_ECDSA)? {
+                return Err("PKCS#11 token does not support CKM_ECDSA".into());
+            }
+            (
+                CKM_ECDSA,
+                Some(MessageDigest::sha256()),
+                Some(32usize),
+                true,
+            )
         }
         SignatureScheme::ECDSA_NISTP384_SHA384 => {
-            (CKM_ECDSA, Some(MessageDigest::sha384()), Some(48usize))
+            if !mechanism_supported(raw, slot, CKM_ECDSA)? {
+                return Err("PKCS#11 token does not support CKM_ECDSA".into());
+            }
+            (
+                CKM_ECDSA,
+                Some(MessageDigest::sha384()),
+                Some(48usize),
+                true,
+            )
         }
         SignatureScheme::ECDSA_NISTP521_SHA512 => {
-            (CKM_ECDSA, Some(MessageDigest::sha512()), Some(66usize))
+            if !mechanism_supported(raw, slot, CKM_ECDSA)? {
+                return Err("PKCS#11 token does not support CKM_ECDSA".into());
+            }
+            (
+                CKM_ECDSA,
+                Some(MessageDigest::sha512()),
+                Some(66usize),
+                true,
+            )
         }
-        SignatureScheme::RSA_PSS_SHA256 => (CKM_RSA_PKCS_PSS, Some(MessageDigest::sha256()), None),
-        SignatureScheme::RSA_PSS_SHA384 => {
-            // load_pkcs11_signer never selects SHA-384 for RSA certificates;
-            // scheme_for_control_key returns RSA_PSS_SHA256.
+        SignatureScheme::RSA_PSS_SHA256 => {
+            if mechanism_supported(raw, slot, CKM_RSA_PKCS_PSS)? {
+                (CKM_RSA_PKCS_PSS, Some(MessageDigest::sha256()), None, true)
+            } else if mechanism_supported(raw, slot, CKM_SHA256_RSA_PKCS_PSS)? {
+                // Combined hash-and-PSS mechanism: pass the raw message.
+                (
+                    CKM_SHA256_RSA_PKCS_PSS,
+                    Some(MessageDigest::sha256()),
+                    None,
+                    false,
+                )
+            } else {
+                return Err(
+                    "PKCS#11 token supports neither CKM_RSA_PKCS_PSS nor CKM_SHA256_RSA_PKCS_PSS"
+                        .into(),
+                );
+            }
+        }
+        SignatureScheme::RSA_PSS_SHA384 | SignatureScheme::RSA_PSS_SHA512 => {
             return Err("unsupported PKCS#11 RSA scheme".into());
         }
-        SignatureScheme::RSA_PSS_SHA512 => {
-            return Err("unsupported PKCS#11 RSA scheme".into());
+        SignatureScheme::ED25519 => {
+            if !mechanism_supported(raw, slot, CKM_EDDSA)? {
+                return Err("PKCS#11 token does not support CKM_EDDSA".into());
+            }
+            (CKM_EDDSA, None, None, false)
         }
-        SignatureScheme::ED25519 => (CKM_EDDSA, None, None),
         _ => return Err("unsupported PKCS#11 signature scheme".into()),
     };
+    let spec = Pkcs11SessionSpec {
+        module,
+        slot,
+        pin: read_pin()?,
+        key_label,
+        key_id,
+        curve_bytes,
+        mechanism,
+        digest,
+        prehash,
+    };
+    let initial_session = spec.open_session()?;
+    let spki = SubjectPublicKeyInfoDer::from(
+        public
+            .public_key_to_der()
+            .map_err(|error| format!("encode PKCS#11 certificate SPKI: {error}"))?,
+    )
+    .into_owned();
     let signer = Arc::new(Pkcs11Signer {
-        session: Mutex::new(TokenSession {
-            handles: module.functions,
-            session: session_handle,
-            logged_in,
-            key_handle,
-            curve_bytes,
-            mechanism,
-            digest,
-            _module: module,
-        }),
+        session: Mutex::new(Some(initial_session)),
+        spec,
         scheme,
         algorithm,
-        spki: SubjectPublicKeyInfoDer::from(
-            public
-                .public_key_to_der()
-                .map_err(|error| format!("encode PKCS#11 certificate SPKI: {error}"))?,
-        )
-        .into_owned(),
+        spki,
     });
     let test_message = b"QAXON-PKCS11-SIGNER-SELFTEST-v1";
-    let signature = {
-        let mut session = signer.session.lock().unwrap();
-        Pkcs11Signer::sign_with_session(&mut session, test_message)?
-    };
+    let signature = signer.sign_message(test_message)?;
     crate::security_config::verify_control_signature_for_key(&public, test_message, &signature)
         .map_err(|error| format!("PKCS#11 signer self-test failed: {error}"))?;
     let key: Arc<dyn rustls::sign::SigningKey> = Arc::new(Pkcs11SigningKey { signer, scheme });
@@ -848,6 +979,9 @@ mod tests {
         let source = r#"
 #include <openssl/evp.h>
 #include <openssl/pem.h>
+#include <openssl/rsa.h>
+#include <openssl/ecdsa.h>
+#include <openssl/bn.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
@@ -913,6 +1047,7 @@ typedef struct CK_FUNCTION_LIST {
 
 static int initialized = 0;
 static CK_MECHANISM_TYPE last_mechanism = 0;
+static int fail_first_sign_consumed = 0;
 
 static CK_RV mock_initialize(void *p) { (void)p; if (initialized) return 0x191; initialized = 1; return 0; }
 static CK_RV mock_finalize(void *p) { (void)p; initialized = 0; return 0; }
@@ -933,7 +1068,15 @@ static CK_RV mock_get_token_info(CK_SLOT_ID slot, void *p) {
     memcpy(buf, label, strlen(label));
     return 0;
 }
-static CK_RV mock_get_mechanism_list(CK_SLOT_ID s, void *l, CK_ULONG *c) { (void)s; (void)l; *c = 0; return 0; }
+static CK_RV mock_get_mechanism_list(CK_SLOT_ID s, void *l, CK_ULONG *c) {
+    (void)s;
+    const CK_ULONG supported[3] = { 0x1041, 0x0D, 0x1057 };
+    if (!l) { *c = 3; return 0; }
+    CK_ULONG n = *c < 3 ? *c : 3;
+    memcpy(l, supported, n * sizeof(CK_ULONG));
+    *c = n;
+    return 0;
+}
 static CK_RV mock_get_mechanism_info(CK_SLOT_ID s, CK_MECHANISM_TYPE m, void *i) { (void)s; (void)m; (void)i; return 0; }
 static CK_RV mock_init_token(CK_SLOT_ID s, CK_BYTE *p, CK_ULONG l, CK_BYTE *label) { (void)s;(void)p;(void)l;(void)label; return 0; }
 static CK_RV mock_init_pin(CK_SESSION_HANDLE h, CK_BYTE *p, CK_ULONG l) { (void)h;(void)p;(void)l; return 0; }
@@ -1011,12 +1154,84 @@ static int sign_once(const unsigned char *data, unsigned long data_len, unsigned
     EVP_PKEY_free(pkey);
     return ok;
 }
+static int rsa_pss_sign_once(const unsigned char *data, unsigned long data_len, unsigned char *sig, unsigned long *sig_len) {
+    const char *path = getenv("MOCK_PKCS11_KEY_FILE");
+    if (!path) return 0;
+    BIO *bio = BIO_new_file(path, "r");
+    if (!bio) return 0;
+    EVP_PKEY *pkey = PEM_read_bio_PrivateKey(bio, NULL, NULL, NULL);
+    BIO_free(bio);
+    if (!pkey) return 0;
+    EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new(pkey, NULL);
+    int ok = 0;
+    if (ctx && EVP_PKEY_sign_init(ctx) == 1
+        && EVP_PKEY_CTX_set_rsa_padding(ctx, RSA_PKCS1_PSS_PADDING) == 1
+        && EVP_PKEY_CTX_set_signature_md(ctx, EVP_sha256()) == 1
+        && EVP_PKEY_CTX_set_rsa_pss_saltlen(ctx, RSA_PSS_SALTLEN_DIGEST) == 1) {
+        size_t len = 0;
+        if (EVP_PKEY_sign(ctx, NULL, &len, data, data_len) == 1) {
+            if (sig == NULL) { *sig_len = (unsigned long)len; ok = 1; }
+            else if (*sig_len >= len && EVP_PKEY_sign(ctx, sig, &len, data, data_len) == 1) {
+                *sig_len = (unsigned long)len; ok = 1;
+            }
+        }
+    }
+    if (ctx) EVP_PKEY_CTX_free(ctx);
+    EVP_PKEY_free(pkey);
+    return ok;
+}
+static int ecdsa_p256_sign_once(const unsigned char *data, unsigned long data_len, unsigned char *sig, unsigned long *sig_len) {
+    if (sig == NULL) { *sig_len = 64; return 1; }
+    if (*sig_len < 64) return 0;
+    const char *path = getenv("MOCK_PKCS11_KEY_FILE");
+    if (!path) return 0;
+    BIO *bio = BIO_new_file(path, "r");
+    if (!bio) return 0;
+    EVP_PKEY *pkey = PEM_read_bio_PrivateKey(bio, NULL, NULL, NULL);
+    BIO_free(bio);
+    if (!pkey) return 0;
+    EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new(pkey, NULL);
+    unsigned char der[128];
+    size_t der_len = sizeof(der);
+    int ok = 0;
+    if (ctx && EVP_PKEY_sign_init(ctx) == 1
+        && EVP_PKEY_CTX_set_signature_md(ctx, EVP_sha256()) == 1
+        && EVP_PKEY_sign(ctx, der, &der_len, data, data_len) == 1) {
+        const unsigned char *p = der;
+        ECDSA_SIG *esig = d2i_ECDSA_SIG(NULL, &p, (long)der_len);
+        if (esig) {
+            const BIGNUM *r = NULL, *s = NULL;
+            ECDSA_SIG_get0(esig, &r, &s);
+            if (BN_bn2binpad(r, sig, 32) == 32 && BN_bn2binpad(s, sig + 32, 32) == 32) {
+                *sig_len = 64; ok = 1;
+            }
+            ECDSA_SIG_free(esig);
+        }
+    }
+    if (ctx) EVP_PKEY_CTX_free(ctx);
+    EVP_PKEY_free(pkey);
+    return ok;
+}
 static CK_RV mock_sign(CK_SESSION_HANDLE h, CK_BYTE *data, CK_ULONG data_len, CK_BYTE *sig, CK_ULONG *sig_len) {
     (void)h;
-    if (last_mechanism != 0x1057) return 0x70;
-    if (sig == NULL) return sign_once(data, data_len, NULL, sig_len) ? 0 : 1;
-    if (*sig_len < 64) return 0x150;
-    return sign_once(data, data_len, sig, sig_len) ? 0 : 1;
+    const char *fail = getenv("MOCK_PKCS11_FAIL_FIRST_SIGN");
+    if (fail && fail[0] == '1' && !fail_first_sign_consumed) {
+        fail_first_sign_consumed = 1;
+        return 0x101;
+    }
+    if (last_mechanism == 0x1057) {
+        if (sig == NULL) return sign_once(data, data_len, NULL, sig_len) ? 0 : 1;
+        if (*sig_len < 64) return 0x150;
+        return sign_once(data, data_len, sig, sig_len) ? 0 : 1;
+    }
+    if (last_mechanism == 0x0D) {
+        if (sig == NULL) return rsa_pss_sign_once(data, data_len, NULL, sig_len) ? 0 : 1;
+        return rsa_pss_sign_once(data, data_len, sig, sig_len) ? 0 : 1;
+    }
+    if (last_mechanism == 0x1041) {
+        return ecdsa_p256_sign_once(data, data_len, sig, sig_len) ? 0 : 1;
+    }
+    return 0x70;
 }
 
 static CK_FUNCTION_LIST functions;
@@ -1174,5 +1389,95 @@ CK_RV C_GetFunctionList(CK_FUNCTION_LIST **out) {
         std::env::set_var("QAXON_PKCS11_MODULE", "/nonexistent/qaxon-pkcs11.so");
         assert!(load_pkcs11_signer(&der, "test").is_err());
         std::env::remove_var("QAXON_PKCS11_MODULE");
+    }
+
+    fn make_cert_and_key(key: &PKey<openssl::pkey::Private>) -> (String, String) {
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", "qaxon").unwrap();
+        let name = name.build();
+        let mut builder = X509Builder::new().unwrap();
+        builder.set_version(2).unwrap();
+        builder.set_subject_name(&name).unwrap();
+        builder.set_issuer_name(&name).unwrap();
+        builder.set_pubkey(key).unwrap();
+        let now = openssl::asn1::Asn1Time::days_from_now(0).unwrap();
+        let after = openssl::asn1::Asn1Time::days_from_now(1).unwrap();
+        builder.set_not_before(&now).unwrap();
+        builder.set_not_after(&after).unwrap();
+        let digest = if key.id() == openssl::pkey::Id::ED25519 {
+            MessageDigest::null()
+        } else {
+            MessageDigest::sha256()
+        };
+        builder.sign(key, digest).unwrap();
+        let cert_pem = builder.build().to_pem().unwrap();
+        let key_pem = key.private_key_to_pem_pkcs8().unwrap();
+        (
+            String::from_utf8(cert_pem).unwrap(),
+            String::from_utf8(key_pem).unwrap(),
+        )
+    }
+
+    #[test]
+    fn native_pkcs11_supports_ecdsa_rsa_pss_and_session_reopen() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let root = std::env::temp_dir().join(format!(
+            "qaxon_pkcs11_algos_{}_{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let Some(module_path) = compile_mock_pkcs11(&root) else {
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        };
+        let pin_path = root.join("pin");
+        std::fs::write(&pin_path, b"123456\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&pin_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        std::env::set_var("MOCK_PKCS11_PIN", "123456");
+        std::env::set_var("QAXON_PKCS11_MODULE", &module_path);
+        std::env::set_var("QAXON_PKCS11_TOKEN_LABEL", "qaxon-test");
+        std::env::set_var("QAXON_PKCS11_KEY_LABEL", "host-key");
+        std::env::set_var("QAXON_PKCS11_PIN_FILE", &pin_path);
+        std::env::set_var("MOCK_PKCS11_FAIL_FIRST_SIGN", "1");
+        let ec_group =
+            openssl::ec::EcGroup::from_curve_name(openssl::nid::Nid::X9_62_PRIME256V1).unwrap();
+        let ec_key = PKey::from_ec_key(openssl::ec::EcKey::generate(&ec_group).unwrap()).unwrap();
+        let rsa_key = PKey::from_rsa(openssl::rsa::Rsa::generate(2048).unwrap()).unwrap();
+        let ed_key = PKey::generate_ed25519().unwrap();
+        for (key, expected_scheme) in [
+            (&ec_key, SignatureScheme::ECDSA_NISTP256_SHA256),
+            (&rsa_key, SignatureScheme::RSA_PSS_SHA256),
+            (&ed_key, SignatureScheme::ED25519),
+        ] {
+            let (cert_pem, key_pem) = make_cert_and_key(key);
+            let key_path = root.join("key.pem");
+            std::fs::write(&key_path, key_pem.as_bytes()).unwrap();
+            std::env::set_var("MOCK_PKCS11_KEY_FILE", &key_path);
+            let cert = X509::from_pem(cert_pem.as_bytes()).unwrap();
+            let cert_der = cert.to_der().unwrap();
+            let (signer, scheme) = load_pkcs11_signer(&cert_der, "test-cert").unwrap();
+            assert_eq!(scheme, expected_scheme);
+            let signer_obj = signer.choose_scheme(&[scheme]).unwrap();
+            let signature = signer_obj.sign(b"pkcs11 algorithm message").unwrap();
+            crate::security_config::verify_control_signature_for_key(
+                &cert.public_key().unwrap(),
+                b"pkcs11 algorithm message",
+                &signature,
+            )
+            .unwrap();
+        }
+        std::env::remove_var("MOCK_PKCS11_FAIL_FIRST_SIGN");
+        std::env::remove_var("MOCK_PKCS11_KEY_FILE");
+        std::env::remove_var("MOCK_PKCS11_PIN");
+        std::env::remove_var("QAXON_PKCS11_MODULE");
+        std::env::remove_var("QAXON_PKCS11_TOKEN_LABEL");
+        std::env::remove_var("QAXON_PKCS11_KEY_LABEL");
+        std::env::remove_var("QAXON_PKCS11_PIN_FILE");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

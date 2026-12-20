@@ -17,12 +17,15 @@ out of this repository.
   composite ML-DSA-65 control signatures and multi-pin key rollover, SROS2
   ML-DSA CMS sidecars, external HSM signer handshakes/self-tests (ECDSA,
   RSA-PSS, Ed25519) with credential-cache checks, native PKCS#11 signer tests
-  (mock module/PIN/session lifecycle), PKI enrollment/renewal with SAN/EKU/CRL
-  checks and keystore auto-enrollment, EST response parsing, authenticated
-  discovery HELLOs with OCSP enforcement, per-endpoint SROS2 partition/data-tag/
-  governance protection-kind enforcement on QXSYNC03, authenticated QKD control
-  datagrams with replay/freshness/sender pinning, durable bounded remote-audit
-  spooling,
+  (mock module/PIN/session lifecycle/reopen and ECDSA/RSA-PSS/Ed25519), PKI
+  enrollment/renewal with DNS/IP SAN/EKU/CRL checks and keystore
+  auto-enrollment, EST response parsing, HTTPS+bearer-token OCSP responder
+  reload, authenticated discovery HELLOs with OCSP enforcement, per-endpoint
+  SROS2 partition/data-tag/governance protection-kind enforcement on QXSYNC03,
+  authenticated QKD control datagrams with replay/freshness/sender pinning and
+  persistent/per-sender replay/key files, revocation-push chunking/per-peer ACK
+  tracking, durable bounded remote-audit retry/spooling and symlink-safe local
+  audit logs,
   daemon discovery, daemon-restart registration recovery, session APIs,
   external-PSK `psk_dhe_ke` QKD, QUIC transport, stall recovery, and the broker
   link/bridge/gateway/integration/lifecycle/registry paths.

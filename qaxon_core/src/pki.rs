@@ -9,6 +9,7 @@
 //! are left alone until they enter `QAXON_PKI_RENEW_BEFORE_SECS` of expiry.
 
 use std::io::Read;
+use std::net::IpAddr;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -73,6 +74,15 @@ struct PkiConfig {
     check_interval: Duration,
     crl_file: Option<PathBuf>,
     keystore_enclave: Option<String>,
+    san_ips: Vec<IpAddr>,
+    username: Option<String>,
+    password_file: Option<PathBuf>,
+    client_cert_file: Option<PathBuf>,
+    client_key_file: Option<PathBuf>,
+    max_retries: u32,
+    retry_backoff: Duration,
+    online_revocation: bool,
+    revocation_allow_private: bool,
 }
 
 impl PkiConfig {
@@ -178,6 +188,64 @@ impl PkiConfig {
                 return Err(format!("PKI CRL file is missing: {}", path.display()));
             }
         }
+        let san_ips: Vec<IpAddr> = match env_nonempty("QAXON_PKI_SAN_IPS") {
+            Some(raw) => raw
+                .split([',', ';'])
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|value| {
+                    value
+                        .parse::<IpAddr>()
+                        .map_err(|_| format!("invalid PKI SAN IP address '{value}'"))
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            None => Vec::new(),
+        };
+        let username = env_nonempty("QAXON_PKI_USERNAME");
+        let password_file = env_nonempty("QAXON_PKI_PASSWORD_FILE").map(PathBuf::from);
+        if let Some(path) = &password_file {
+            if !path.is_file() {
+                return Err(format!("PKI password file is missing: {}", path.display()));
+            }
+            if username.is_none() {
+                return Err("QAXON_PKI_PASSWORD_FILE requires QAXON_PKI_USERNAME".into());
+            }
+        }
+        let client_cert_file = env_nonempty("QAXON_PKI_CLIENT_CERT_FILE").map(PathBuf::from);
+        let client_key_file = env_nonempty("QAXON_PKI_CLIENT_KEY_FILE").map(PathBuf::from);
+        match (&client_cert_file, &client_key_file) {
+            (Some(cert), Some(key)) => {
+                if !cert.is_file() {
+                    return Err(format!(
+                        "PKI client certificate is missing: {}",
+                        cert.display()
+                    ));
+                }
+                if !key.is_file() {
+                    return Err(format!("PKI client key is missing: {}", key.display()));
+                }
+            }
+            (None, None) => {}
+            _ => {
+                return Err(
+                    "QAXON_PKI_CLIENT_CERT_FILE and QAXON_PKI_CLIENT_KEY_FILE must be set together"
+                        .into(),
+                )
+            }
+        }
+        let max_retries = std::env::var("QAXON_PKI_MAX_RETRIES")
+            .ok()
+            .and_then(|value| value.trim().parse::<u32>().ok())
+            .unwrap_or(3)
+            .clamp(0, 10);
+        let retry_backoff_ms = std::env::var("QAXON_PKI_RETRY_BACKOFF_MS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(500)
+            .clamp(50, 30_000);
+        let online_revocation =
+            env_flag("QAXON_PKI_ONLINE_REVOCATION") || env_flag("QAXON_TLS_ONLINE_REVOCATION");
+        let revocation_allow_private = env_flag("QAXON_TLS_REVOCATION_ALLOW_PRIVATE");
         let explicit_cn =
             env_nonempty("QAXON_PKI_SUBJECT_CN").or_else(|| env_nonempty("QAXON_TLS_SERVER_NAME"));
         let subject_cn = explicit_cn
@@ -243,6 +311,15 @@ impl PkiConfig {
             check_interval: Duration::from_secs(check_secs),
             crl_file,
             keystore_enclave,
+            san_ips,
+            username,
+            password_file,
+            client_cert_file,
+            client_key_file,
+            max_retries,
+            retry_backoff: Duration::from_millis(retry_backoff_ms),
+            online_revocation,
+            revocation_allow_private,
         }))
     }
 }
@@ -396,10 +473,13 @@ fn build_csr(key: &PKey<Private>, config: &PkiConfig) -> Result<Vec<u8>, String>
     builder
         .set_pubkey(key)
         .map_err(|error| format!("set CSR key: {error}"))?;
-    if !config.san_dns.is_empty() {
+    if !config.san_dns.is_empty() || !config.san_ips.is_empty() {
         let mut san = SubjectAlternativeName::new();
         for dns in &config.san_dns {
             san.dns(dns);
+        }
+        for ip in &config.san_ips {
+            san.ip(&ip.to_string());
         }
         let ext = san
             .build(&builder.x509v3_context(None))
@@ -484,10 +564,35 @@ fn request_certificate(config: &PkiConfig, csr_pem: &[u8]) -> Result<Vec<u8>, St
         Some(path) => Some(read_token(path)?),
         None => None,
     };
+    let password = match &config.password_file {
+        Some(path) => Some(read_token(path)?),
+        None => None,
+    };
+    let username = config.username.clone();
+    let identity_pem = match (&config.client_cert_file, &config.client_key_file) {
+        (Some(cert_path), Some(key_path)) => {
+            let cert = std::fs::read(cert_path).map_err(|error| {
+                format!(
+                    "read PKI client certificate {}: {error}",
+                    cert_path.display()
+                )
+            })?;
+            let key = crate::security_config::read_private_key_bytes(key_path, "PKI client key")?;
+            let mut pem = cert;
+            if !pem.ends_with(b"\n") {
+                pem.push(b'\n');
+            }
+            pem.extend_from_slice(&key);
+            Some(pem)
+        }
+        _ => None,
+    };
     let url = config.enroll_url.to_string();
     let timeout = config.timeout;
     let csr_pem = csr_pem.to_vec();
     let protocol = config.protocol;
+    let max_retries = config.max_retries;
+    let retry_backoff = config.retry_backoff;
     let worker = std::thread::Builder::new()
         .name("qaxon-pki-enroll".into())
         .spawn(move || -> Result<Vec<u8>, String> {
@@ -504,6 +609,11 @@ fn request_certificate(config: &PkiConfig, csr_pem: &[u8]) -> Result<Vec<u8>, St
                     .map_err(|error| format!("load PKI CA for HTTP client: {error}"))?
                 {
                     builder = builder.add_root_certificate(cert);
+                }
+                if let Some(identity_pem) = identity_pem {
+                    let identity = reqwest::Identity::from_pem(&identity_pem)
+                        .map_err(|error| format!("invalid PKI client identity: {error}"))?;
+                    builder = builder.identity(identity);
                 }
                 let client = builder
                     .build()
@@ -538,41 +648,83 @@ fn request_certificate(config: &PkiConfig, csr_pem: &[u8]) -> Result<Vec<u8>, St
                         )
                     }
                 };
-                let mut request = client
-                    .post(&request_url)
-                    .header(reqwest::header::CONTENT_TYPE, content_type)
-                    .header(reqwest::header::ACCEPT, accept)
-                    .body(body);
-                if let Some(token) = token.as_deref() {
-                    let token = std::str::from_utf8(token)
-                        .map_err(|_| "PKI token is not valid UTF-8".to_string())?;
-                    request = request.bearer_auth(token);
-                }
-                let response = request
-                    .send()
-                    .await
-                    .map_err(|error| format!("PKI enrollment request failed: {error}"))?;
-                let status = response.status();
-                if !status.is_success() {
-                    return Err(format!("PKI enrollment failed: HTTP {status}"));
-                }
-                let content_type = response
-                    .headers()
-                    .get(reqwest::header::CONTENT_TYPE)
-                    .and_then(|value| value.to_str().ok())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                let bytes = response
-                    .bytes()
-                    .await
-                    .map_err(|error| format!("read PKI enrollment response: {error}"))?;
-                if bytes.is_empty() || bytes.len() > MAX_ENROLL_RESPONSE_BYTES {
-                    return Err("PKI enrollment response is empty or too large".into());
-                }
-                if protocol == PkiProtocol::Est && content_type.contains("pkcs7") {
-                    decode_est_or_pem_response(&bytes, protocol)
-                } else {
-                    decode_enrollment_response(&bytes, protocol)
+                let token = match token {
+                    Some(token) => Some(
+                        String::from_utf8(token)
+                            .map_err(|_| "PKI token is not valid UTF-8".to_string())?,
+                    ),
+                    None => None,
+                };
+                let password = match password {
+                    Some(password) => Some(
+                        String::from_utf8(password)
+                            .map_err(|_| "PKI password is not valid UTF-8".to_string())?,
+                    ),
+                    None => None,
+                };
+                let mut attempt = 0u32;
+                loop {
+                    let mut request = client
+                        .post(&request_url)
+                        .header(reqwest::header::CONTENT_TYPE, content_type)
+                        .header(reqwest::header::ACCEPT, accept)
+                        .body(body.clone());
+                    if let (Some(username), Some(password)) =
+                        (username.as_deref(), password.as_deref())
+                    {
+                        request = request.basic_auth(username, Some(password));
+                    } else if let Some(token) = token.as_deref() {
+                        request = request.bearer_auth(token);
+                    }
+                    let retry_reason = match request.send().await {
+                        Ok(response) => {
+                            let status = response.status();
+                            if status.is_success() {
+                                let content_type = response
+                                    .headers()
+                                    .get(reqwest::header::CONTENT_TYPE)
+                                    .and_then(|value| value.to_str().ok())
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase();
+                                let bytes = response.bytes().await.map_err(|error| {
+                                    format!("read PKI enrollment response: {error}")
+                                })?;
+                                if bytes.is_empty() || bytes.len() > MAX_ENROLL_RESPONSE_BYTES {
+                                    return Err(
+                                        "PKI enrollment response is empty or too large".into()
+                                    );
+                                }
+                                return if protocol == PkiProtocol::Est
+                                    && content_type.contains("pkcs7")
+                                {
+                                    decode_est_or_pem_response(&bytes, protocol)
+                                } else {
+                                    decode_enrollment_response(&bytes, protocol)
+                                };
+                            }
+                            let retryable = status.is_server_error()
+                                || matches!(status.as_u16(), 408 | 425 | 429);
+                            let error = format!("PKI enrollment failed: HTTP {status}");
+                            if !retryable {
+                                return Err(error);
+                            }
+                            error
+                        }
+                        Err(error) => format!("PKI enrollment request failed: {error}"),
+                    };
+                    if attempt >= max_retries {
+                        return Err(retry_reason);
+                    }
+                    let delay_ms = (retry_backoff.as_millis() as u64)
+                        .saturating_mul(1u64 << attempt.min(10))
+                        .min(30_000);
+                    tracing::warn!(
+                        target: "qaxon_pki",
+                        event = "pki_enroll_retry",
+                        detail = %format!("attempt {} failed: {retry_reason}; retrying in {delay_ms} ms", attempt + 1)
+                    );
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    attempt += 1;
                 }
             })
         })
@@ -620,6 +772,37 @@ fn verify_issued_certificate(
             }
         }
     }
+    if !config.san_ips.is_empty() {
+        let names = leaf.subject_alt_names();
+        let present_ips: Vec<IpAddr> = names
+            .as_ref()
+            .map(|names| {
+                names
+                    .iter()
+                    .filter_map(|name| name.ipaddress())
+                    .filter_map(|bytes| {
+                        if bytes.len() == 4 {
+                            Some(IpAddr::from([bytes[0], bytes[1], bytes[2], bytes[3]]))
+                        } else if bytes.len() == 16 {
+                            let mut octets = [0u8; 16];
+                            octets.copy_from_slice(bytes);
+                            Some(IpAddr::from(octets))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for required in &config.san_ips {
+            if !present_ips.contains(required) {
+                return Err(format!(
+                    "issued certificate SAN IPs {:?} do not include requested '{}'",
+                    present_ips, required
+                ));
+            }
+        }
+    }
     if let Some(usage) = leaf.extended_key_usage() {
         use openssl::x509::X509ExtendedKeyUsage as Eku;
         if !usage.contains(Eku::SSL_SERVER) || !usage.contains(Eku::SSL_CLIENT) {
@@ -660,6 +843,27 @@ fn verify_issued_certificate(
     }
     if certificate_revoked_by_crl(config, leaf)? {
         return Err("issued certificate is revoked by configured PKI/TLS CRL".into());
+    }
+    if config.online_revocation {
+        let leaf_der = leaf
+            .to_der()
+            .map_err(|error| format!("encode issued certificate: {error}"))?;
+        let intermediates: Vec<Vec<u8>> = chain_rest
+            .iter()
+            .map(|cert| cert.to_der())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("encode issued chain certificate: {error}"))?;
+        let roots: Vec<Vec<u8>> = ca_certs
+            .iter()
+            .map(|cert| cert.to_der())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("encode PKI CA certificate: {error}"))?;
+        crate::security_config::check_certificate_online_revocation(
+            &leaf_der,
+            &intermediates,
+            &roots,
+            config.revocation_allow_private,
+        )?;
     }
     Ok(())
 }

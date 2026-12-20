@@ -100,51 +100,234 @@ fn revocation_push_max_attempts() -> u32 {
         .clamp(1, 100)
 }
 
-fn send_revocation_push_packet(
-    packet: &[u8],
+fn send_revocation_push_packets(
+    packets: &[Vec<u8>],
     hello_socket: &UdpSocket,
     hello_sockets: &[UdpSocket],
     peers: &[SocketAddr],
     port: u16,
 ) -> Result<usize, String> {
-    let mut sent = 0usize;
+    let mut sent_total = 0usize;
     let mut errors = Vec::new();
-    let result = if hello_sockets.is_empty() {
-        send_control_multicast_checked(hello_socket, packet, port)
-    } else {
-        send_control_all_interfaces_checked(hello_sockets, packet, port)
-    };
-    match result {
-        Ok(count) => sent += count,
-        Err(error) => errors.push(error),
-    }
-    for peer in peers {
-        let target = SocketAddr::new(peer.ip(), port);
-        match hello_socket.send_to(packet, target) {
-            Ok(written) if written == packet.len() => sent += 1,
-            Ok(written) => errors.push(format!(
-                "unicast to {target}: wrote {written}/{} bytes",
-                packet.len()
-            )),
-            Err(error) => errors.push(format!("unicast to {target}: {error}")),
+    for packet in packets {
+        let mut sent = 0usize;
+        let result = if hello_sockets.is_empty() {
+            send_control_multicast_checked(hello_socket, packet, port)
+        } else {
+            send_control_all_interfaces_checked(hello_sockets, packet, port)
+        };
+        match result {
+            Ok(count) => sent += count,
+            Err(error) => errors.push(error),
         }
+        for peer in peers {
+            let target = SocketAddr::new(peer.ip(), port);
+            match hello_socket.send_to(packet, target) {
+                Ok(written) if written == packet.len() => sent += 1,
+                Ok(written) => errors.push(format!(
+                    "unicast to {target}: wrote {written}/{} bytes",
+                    packet.len()
+                )),
+                Err(error) => errors.push(format!("unicast to {target}: {error}")),
+            }
+        }
+        if sent == 0 {
+            return Err(if errors.is_empty() {
+                "no revocation push destinations available".into()
+            } else {
+                errors.join("; ")
+            });
+        }
+        sent_total += sent;
     }
-    if sent > 0 {
-        Ok(sent)
-    } else if errors.is_empty() {
-        Err("no revocation push destinations available".into())
-    } else {
-        Err(errors.join("; "))
-    }
+    Ok(sent_total)
 }
 
 struct PendingRevocationPush {
-    packet: Vec<u8>,
+    chunks: Vec<Vec<u8>>,
+    payload: Vec<u8>,
     kind: u8,
     path: String,
     attempts: u32,
     next_send: Instant,
     expires: Instant,
+}
+
+const PUSH_RETRY_FILE_MAGIC: &[u8; 8] = b"QXRPQ001";
+
+fn push_retry_queue_path() -> Option<std::path::PathBuf> {
+    std::env::var("QAXON_REVOCATION_PUSH_RETRY_FILE")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+fn load_push_retry_queue(path: &std::path::Path) -> Vec<(u8, Vec<u8>)> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    if bytes.len() < 10 || &bytes[..8] != PUSH_RETRY_FILE_MAGIC {
+        return Vec::new();
+    }
+    let count = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
+    if count > 32 {
+        return Vec::new();
+    }
+    let mut off = 10usize;
+    let mut out = Vec::new();
+    for _ in 0..count {
+        if off + 5 > bytes.len() {
+            return Vec::new();
+        }
+        let kind = bytes[off];
+        let len = u32::from_le_bytes(bytes[off + 1..off + 5].try_into().unwrap()) as usize;
+        off += 5;
+        if len == 0 || len > 1024 * 1024 || off + len > bytes.len() {
+            return Vec::new();
+        }
+        if matches!(kind, 1 | 2) {
+            out.push((kind, bytes[off..off + len].to_vec()));
+        }
+        off += len;
+    }
+    if off != bytes.len() {
+        return Vec::new();
+    }
+    out
+}
+
+fn save_push_retry_queue(path: &std::path::Path, entries: &[(u8, Vec<u8>)]) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|error| {
+        format!(
+            "create revocation push retry dir {}: {error}",
+            parent.display()
+        )
+    })?;
+    let temp = parent.join(format!(
+        ".{}.tmp.{}",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("push"),
+        std::process::id()
+    ));
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(PUSH_RETRY_FILE_MAGIC);
+    let count = entries.len().min(32) as u16;
+    bytes.extend_from_slice(&count.to_le_bytes());
+    for (kind, payload) in entries.iter().take(32) {
+        bytes.push(*kind);
+        bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(payload);
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&temp)
+        .map_err(|error| {
+            format!(
+                "open revocation push retry temp {}: {error}",
+                temp.display()
+            )
+        })?;
+    let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    file.write_all(&bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|error| {
+            format!(
+                "write revocation push retry temp {}: {error}",
+                temp.display()
+            )
+        })?;
+    drop(file);
+    std::fs::rename(&temp, path).map_err(|error| {
+        format!(
+            "install revocation push retry file {}: {error}",
+            path.display()
+        )
+    })?;
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+struct PushReassembly {
+    sender: u64,
+    total_len: usize,
+    buffer: Vec<u8>,
+    ranges: Vec<(usize, usize)>,
+    created: Instant,
+}
+
+impl PushReassembly {
+    fn insert(&mut self, offset: usize, data: &[u8]) -> Result<bool, String> {
+        let end = offset + data.len();
+        if end > self.total_len {
+            return Err("revocation push chunk exceeds total length".into());
+        }
+        // Reject conflicting overlap; identical retransmits are harmless.
+        for (start, range_end) in &self.ranges {
+            if offset < *range_end && end > *start {
+                let overlap_start = offset.max(*start);
+                let overlap_end = end.min(*range_end);
+                if self.buffer[overlap_start..overlap_end]
+                    != data[overlap_start - offset..overlap_end - offset]
+                {
+                    return Err("conflicting overlapping revocation push chunk".into());
+                }
+            }
+        }
+        self.buffer[offset..end].copy_from_slice(data);
+        self.ranges.push((offset, end));
+        self.ranges.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for range in self.ranges.drain(..) {
+            if let Some(last) = merged.last_mut() {
+                if range.0 <= last.1 {
+                    last.1 = last.1.max(range.1);
+                    continue;
+                }
+            }
+            merged.push(range);
+        }
+        self.ranges = merged;
+        Ok(self.ranges.len() == 1 && self.ranges[0] == (0, self.total_len))
+    }
+}
+
+fn reassemble_push_chunk(
+    reassembly: &mut std::collections::HashMap<(u64, [u8; 16]), PushReassembly>,
+    chunk: qaxon_core::security_config::VerifiedRevocationPushChunk,
+    now: Instant,
+) -> Result<Option<(u64, Vec<u8>)>, String> {
+    reassembly.retain(|_, state| now.duration_since(state.created) < Duration::from_secs(30));
+    if reassembly.len() >= 16 {
+        return Err("too many concurrent revocation push reassemblies".into());
+    }
+    let key = (chunk.sender_daemon_id, chunk.message_id);
+    let state = reassembly.entry(key).or_insert_with(|| PushReassembly {
+        sender: chunk.sender_daemon_id,
+        total_len: chunk.total_len as usize,
+        buffer: vec![0u8; chunk.total_len as usize],
+        ranges: Vec::new(),
+        created: now,
+    });
+    if state.total_len != chunk.total_len as usize {
+        return Err("revocation push chunk total length mismatch".into());
+    }
+    if state.insert(chunk.offset as usize, &chunk.data)? {
+        let completed = reassembly.remove(&key).expect("entry exists");
+        Ok(Some((completed.sender, completed.buffer)))
+    } else {
+        Ok(None)
+    }
 }
 
 fn spawn_broker(
@@ -2250,16 +2433,17 @@ fn main() {
     }
     eprintln!("qaxon_daemon: security mode {}", security_mode.name());
     qaxon_core::security_config::warn_if_unauthenticated();
-    match qaxon_core::ocsp_responder::spawn_from_env() {
-        Ok(Some((addr, _handle))) => {
+    let _ocsp_responder = match qaxon_core::ocsp_responder::spawn_from_env() {
+        Ok(Some((addr, handle))) => {
             eprintln!("qaxon_daemon: OCSP responder listening on {addr}");
+            Some(handle)
         }
-        Ok(None) => {}
+        Ok(None) => None,
         Err(error) => {
             eprintln!("qaxon_daemon: invalid OCSP responder configuration: {error}");
             process::exit(1);
         }
-    }
+    };
     let local_gateway_version = if qaxon_core::session::gateway_enabled() {
         qaxon_core::broker::GATEWAY_VERSION
     } else {
@@ -2679,6 +2863,9 @@ fn main() {
     let r2 = running.clone();
     let shm_hello = shm.clone();
     let unicast_hello_peers = Arc::new(Mutex::new(static_daemon_peers.clone()));
+    let known_peer_ids: Arc<Mutex<std::collections::HashSet<u64>>> =
+        Arc::new(Mutex::new(std::collections::HashSet::new()));
+    let known_peer_ids_send = known_peer_ids.clone();
     start_mdns_discovery(
         daemon_id,
         daemon_multicast_port(),
@@ -2713,6 +2900,55 @@ fn main() {
             std::collections::HashMap::new();
         let push_retry_interval = revocation_push_retry_interval();
         let push_max_attempts = revocation_push_max_attempts();
+        let push_retry_path = push_retry_queue_path();
+        let persist_pending =
+            |pending: &std::collections::HashMap<[u8; 32], PendingRevocationPush>| {
+                if let Some(path) = push_retry_path.as_deref() {
+                    let entries: Vec<(u8, Vec<u8>)> = pending
+                        .values()
+                        .map(|entry| (entry.kind, entry.payload.clone()))
+                        .collect();
+                    if let Err(error) = save_push_retry_queue(path, &entries) {
+                        qaxon_core::security_config::audit_event(
+                            "revocation_push_retry_persist_failed",
+                            &error,
+                        );
+                    }
+                }
+            };
+        if let Some(path) = push_retry_path.as_deref() {
+            for (kind, payload) in load_push_retry_queue(path) {
+                let hash = qaxon_core::security_config::sha256_fingerprint(&payload);
+                match qaxon_core::security_config::encode_revocation_push(daemon_id, kind, &payload)
+                    .and_then(|packet| {
+                        qaxon_core::security_config::split_revocation_push_packets(&packet)
+                    }) {
+                    Ok(chunks) => {
+                        let now = Instant::now();
+                        pending_pushes.insert(
+                            hash,
+                            PendingRevocationPush {
+                                chunks,
+                                payload,
+                                kind,
+                                path: "<retry-file>".into(),
+                                attempts: 0,
+                                next_send: now,
+                                expires: now
+                                    + push_retry_interval.saturating_mul(push_max_attempts),
+                            },
+                        );
+                    }
+                    Err(error) => {
+                        qaxon_core::security_config::audit_event(
+                            "revocation_push_failed",
+                            &format!("kind={kind} retry-file: {error}"),
+                        );
+                    }
+                }
+            }
+        }
+        let mut retry_loaded = push_retry_path.is_some();
         while r2.load(Ordering::SeqCst) {
             let revocation_generation = qaxon_core::security_config::tls_file_change_generation();
             if revocation_generation != last_revocation_generation {
@@ -2741,13 +2977,17 @@ fn main() {
                     last_pushed_revocation_hash.insert(kind, hash);
                     match qaxon_core::security_config::encode_revocation_push(
                         daemon_id, kind, &bytes,
-                    ) {
-                        Ok(packet) => {
+                    )
+                    .and_then(|packet| {
+                        qaxon_core::security_config::split_revocation_push_packets(&packet)
+                    }) {
+                        Ok(chunks) => {
                             let now = Instant::now();
                             pending_pushes.insert(
                                 hash,
                                 PendingRevocationPush {
-                                    packet,
+                                    chunks,
+                                    payload: bytes,
                                     kind,
                                     path,
                                     attempts: 0,
@@ -2756,6 +2996,8 @@ fn main() {
                                         + push_retry_interval.saturating_mul(push_max_attempts),
                                 },
                             );
+                            retry_loaded = false;
+                            persist_pending(&pending_pushes);
                         }
                         Err(error) => {
                             qaxon_core::security_config::audit_event(
@@ -2766,11 +3008,25 @@ fn main() {
                     }
                 }
             }
+            if retry_loaded {
+                // Keep retry-file state until the first local file generation
+                // update or expiry; loaded entries are already persisted.
+                retry_loaded = false;
+            }
             {
                 let now = Instant::now();
+                let expected_receivers: Vec<u64> = known_peer_ids_send
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .copied()
+                    .collect();
                 let mut finished = Vec::new();
                 for (hash, pending) in pending_pushes.iter_mut() {
-                    if qaxon_core::security_config::revocation_push_was_acked(hash) {
+                    if qaxon_core::security_config::revocation_push_was_acked_by_all(
+                        hash,
+                        &expected_receivers,
+                    ) {
                         finished.push(*hash);
                         continue;
                     }
@@ -2778,8 +3034,13 @@ fn main() {
                         qaxon_core::security_config::audit_event(
                             "revocation_push_unacked",
                             &format!(
-                                "kind={} path={} attempts={}",
-                                pending.kind, pending.path, pending.attempts
+                                "kind={} path={} attempts={} acked={} expected={}",
+                                pending.kind,
+                                pending.path,
+                                pending.attempts,
+                                qaxon_core::security_config::revocation_push_acked_receivers(hash)
+                                    .len(),
+                                expected_receivers.len()
                             ),
                         );
                         finished.push(*hash);
@@ -2789,8 +3050,8 @@ fn main() {
                         let peers = unicast_hello_peers.lock().unwrap().clone();
                         pending.attempts = pending.attempts.saturating_add(1);
                         pending.next_send = now + push_retry_interval;
-                        match send_revocation_push_packet(
-                            &pending.packet,
+                        match send_revocation_push_packets(
+                            &pending.chunks,
                             &hello_socket,
                             &hello_sockets,
                             &peers,
@@ -2800,8 +3061,12 @@ fn main() {
                                 qaxon_core::security_config::audit_event(
                                     "revocation_push_sent",
                                     &format!(
-                                        "kind={} path={} attempt={} datagrams={}",
-                                        pending.kind, pending.path, pending.attempts, sent
+                                        "kind={} path={} attempt={} chunks={} datagrams={}",
+                                        pending.kind,
+                                        pending.path,
+                                        pending.attempts,
+                                        pending.chunks.len(),
+                                        sent
                                     ),
                                 );
                             }
@@ -2817,8 +3082,14 @@ fn main() {
                         }
                     }
                 }
+                let mut removed = false;
                 for hash in finished {
-                    pending_pushes.remove(&hash);
+                    if pending_pushes.remove(&hash).is_some() {
+                        removed = true;
+                    }
+                }
+                if removed {
+                    persist_pending(&pending_pushes);
                 }
             }
             let changed = topology_changed.swap(false, Ordering::Acquire);
@@ -2887,6 +3158,7 @@ fn main() {
     let r3 = running.clone();
     let shm_sync = shm.clone();
     let daemon_id_sync = daemon_id;
+    let known_peer_ids_sync = known_peer_ids.clone();
     let shm_sync2 = shm.clone();
     let qkd_sync = qkd_manager.clone();
     let fallback_peer_sae = configured_peer_sae.clone();
@@ -2930,6 +3202,8 @@ fn main() {
             Arc::new(UdpSocket::bind("0.0.0.0:0").expect("QKD control socket"));
 
         let mut known_peers = KnownPeers::new();
+        let mut push_reassembly: std::collections::HashMap<(u64, [u8; 16]), PushReassembly> =
+            std::collections::HashMap::new();
         let mut broker_sync_gen: std::collections::HashMap<u64, u64> =
             std::collections::HashMap::new();
         let mut peer_resync: std::collections::HashMap<u64, Instant> =
@@ -2973,15 +3247,52 @@ fn main() {
                     }
                     continue;
                 }
-                if control.data.first().copied()
+                let push_packet = if control.data.first().copied()
                     == Some(qaxon_core::security_config::MSG_REVOCATION_PUSH)
                 {
+                    Some((control.data.clone(), None))
+                } else if control.data.first().copied()
+                    == Some(qaxon_core::security_config::MSG_REVOCATION_PUSH_CHUNK)
+                {
+                    match qaxon_core::security_config::verify_revocation_push_chunk(
+                        &control.data,
+                        None,
+                    ) {
+                        Ok(chunk) => {
+                            match reassemble_push_chunk(&mut push_reassembly, chunk, Instant::now())
+                            {
+                                Ok(Some((sender, packet))) => Some((packet, Some(sender))),
+                                Ok(None) => continue,
+                                Err(error) => {
+                                    qaxon_core::security_config::audit_event(
+                                        "revocation_push_rejected",
+                                        &format!("chunk from {}: {error}", control.src_addr),
+                                    );
+                                    continue;
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            qaxon_core::security_config::audit_event(
+                                "revocation_push_rejected",
+                                &format!("chunk from {}: {error}", control.src_addr),
+                            );
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+                if let Some((packet, expected_sender)) = push_packet {
                     if control.src_addr.ip()
                         == std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
                     {
                         continue;
                     }
-                    match qaxon_core::security_config::apply_revocation_push(&control.data, None) {
+                    match qaxon_core::security_config::apply_revocation_push(
+                        &packet,
+                        expected_sender,
+                    ) {
                         Ok(push) => {
                             qaxon_core::security_config::audit_event(
                                 "revocation_push_applied",
@@ -3048,6 +3359,7 @@ fn main() {
                             );
                         }
                     }
+
                     continue;
                 }
                 let (control_payload, control_sender) =
@@ -3621,6 +3933,7 @@ fn main() {
                 futex_wake(&hdr.generation);
                 topo_changed_sync.store(true, Ordering::Release);
             }
+            *known_peer_ids_sync.lock().unwrap() = known_peers.keys().copied().collect();
             std::thread::sleep(Duration::from_millis(500));
         }
     });
@@ -4082,5 +4395,68 @@ mod tests {
 
         drop(shm);
         ShmDiscovery::destroy(&name).unwrap();
+    }
+
+    #[test]
+    fn revocation_push_retry_queue_roundtrips() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("qaxon_push_retry_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("retry.queue");
+        let entries = vec![
+            (1u8, b"crl-payload".to_vec()),
+            (2u8, b"ocsp-payload".to_vec()),
+        ];
+        save_push_retry_queue(&path, &entries).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(load_push_retry_queue(&path), entries);
+        std::fs::write(&path, b"corrupt").unwrap();
+        assert!(load_push_retry_queue(&path).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revocation_push_chunk_reassembly_detects_conflicts_and_completes() {
+        let mut map = std::collections::HashMap::new();
+        let now = Instant::now();
+        let full = b"0123456789abcdef";
+        let chunk1 = qaxon_core::security_config::VerifiedRevocationPushChunk {
+            sender_daemon_id: 7,
+            message_id: [9u8; 16],
+            total_len: full.len() as u32,
+            offset: 0,
+            data: full[..8].to_vec(),
+        };
+        assert_eq!(
+            reassemble_push_chunk(&mut map, chunk1.clone(), now).unwrap(),
+            None
+        );
+        let conflict = qaxon_core::security_config::VerifiedRevocationPushChunk {
+            sender_daemon_id: 7,
+            message_id: [9u8; 16],
+            total_len: full.len() as u32,
+            offset: 0,
+            data: b"XXXXXXXX".to_vec(),
+        };
+        assert!(reassemble_push_chunk(&mut map, conflict, now).is_err());
+        // Identical retransmission is harmless.
+        assert_eq!(reassemble_push_chunk(&mut map, chunk1, now).unwrap(), None);
+        let chunk2 = qaxon_core::security_config::VerifiedRevocationPushChunk {
+            sender_daemon_id: 7,
+            message_id: [9u8; 16],
+            total_len: full.len() as u32,
+            offset: 8,
+            data: full[8..].to_vec(),
+        };
+        let completed = reassemble_push_chunk(&mut map, chunk2, now)
+            .unwrap()
+            .expect("complete message");
+        assert_eq!(completed, (7, full.to_vec()));
+        assert!(map.is_empty());
     }
 }

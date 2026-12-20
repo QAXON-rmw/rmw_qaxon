@@ -11,6 +11,7 @@ use nix::sys::mman::{mmap, munmap, shm_open, shm_unlink, MapFlags, ProtFlags};
 use nix::unistd::{close, ftruncate};
 use reqwest::{Certificate, Client, Identity, Url};
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::ffi::CString;
 use std::mem::ManuallyDrop;
 use std::num::NonZeroUsize;
@@ -702,27 +703,75 @@ struct KeyRecord {
 }
 
 #[derive(Clone)]
-pub struct EtsiQkdClient {
-    client: Client,
+struct QkdClientSource {
     base_url: Url,
-    request_gate: Arc<tokio::sync::Semaphore>,
+    local_sae_id: String,
+    ca_certificate: Option<PathBuf>,
+    client_certificate: Option<PathBuf>,
+    client_private_key: Option<PathBuf>,
+    request_timeout: Duration,
+    allow_insecure_http: bool,
 }
 
-impl EtsiQkdClient {
-    pub fn new(config: &QkdConfig) -> Result<Self, String> {
-        match config.kme_base_url.scheme() {
+impl QkdClientSource {
+    fn fingerprint(&self) -> Result<[u8; 32], String> {
+        let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+        context.update(self.base_url.as_str().as_bytes());
+        context.update(&[0]);
+        context.update(self.local_sae_id.as_bytes());
+        context.update(&[0]);
+        context.update(&[u8::from(self.allow_insecure_http)]);
+        context.update(&self.request_timeout.as_millis().to_le_bytes());
+        for path in [
+            self.ca_certificate.as_deref(),
+            self.client_certificate.as_deref(),
+            self.client_private_key.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            context.update(path.to_string_lossy().as_bytes());
+            context.update(&[0]);
+            match std::fs::read(path) {
+                Ok(bytes) => {
+                    context.update(b"present:");
+                    context.update(&(bytes.len() as u64).to_le_bytes());
+                    context.update(&crate::security_config::sha256_fingerprint(&bytes));
+                }
+                Err(_) => context.update(b"missing:"),
+            }
+        }
+        let digest = context.finish();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(digest.as_ref());
+        Ok(out)
+    }
+
+    fn build_client(&self) -> Result<Client, String> {
+        match self.base_url.scheme() {
             "https" => {
-                if config.ca_certificate.is_none()
-                    || config.client_certificate.is_none()
-                    || config.client_private_key.is_none()
+                if self.ca_certificate.is_none()
+                    || self.client_certificate.is_none()
+                    || self.client_private_key.is_none()
                 {
                     return Err(
                         "QKD HTTPS requires a CA certificate and a client certificate/private key"
                             .into(),
                     );
                 }
+                validate_sae_credentials(
+                    self.ca_certificate.as_deref(),
+                    self.client_certificate
+                        .as_deref()
+                        .ok_or_else(|| "QKD client certificate is missing".to_string())?,
+                    self.client_private_key
+                        .as_deref()
+                        .ok_or_else(|| "QKD client private key is missing".to_string())?,
+                    &self.local_sae_id,
+                    true,
+                )?;
             }
-            "http" if config.allow_insecure_http => {}
+            "http" if self.allow_insecure_http => {}
             "http" => {
                 return Err(
                     "unencrypted QKD KME access is disabled; HTTP is only allowed for local tests"
@@ -733,16 +782,14 @@ impl EtsiQkdClient {
                 return Err(format!("unsupported QKD KME URL scheme: {scheme}"));
             }
         }
-        let mut builder = Client::builder().timeout(config.request_timeout);
-
-        if let Some(path) = &config.ca_certificate {
+        let mut builder = Client::builder().timeout(self.request_timeout);
+        if let Some(path) = &self.ca_certificate {
             let pem = read_secret_file(path, "QKD CA certificate")?;
             let certificate = Certificate::from_pem(&pem)
                 .map_err(|e| format!("invalid QKD CA certificate: {e}"))?;
             builder = builder.add_root_certificate(certificate);
         }
-
-        match (&config.client_certificate, &config.client_private_key) {
+        match (&self.client_certificate, &self.client_private_key) {
             (Some(cert_path), Some(key_path)) => {
                 let mut identity_pem = read_secret_file(cert_path, "QKD client certificate")?;
                 if !identity_pem.ends_with(b"\n") {
@@ -762,15 +809,63 @@ impl EtsiQkdClient {
                 return Err("both QKD client certificate and private key are required".into());
             }
         }
-
-        let client = builder
+        builder
             .build()
-            .map_err(|e| format!("create QKD HTTPS client: {e}"))?;
+            .map_err(|e| format!("create QKD HTTPS client: {e}"))
+    }
+}
+
+#[derive(Clone)]
+pub struct EtsiQkdClient {
+    client: Arc<std::sync::RwLock<Client>>,
+    source: Arc<QkdClientSource>,
+    fingerprint: Arc<Mutex<[u8; 32]>>,
+    last_check: Arc<Mutex<std::time::Instant>>,
+    base_url: Url,
+    request_gate: Arc<tokio::sync::Semaphore>,
+}
+
+impl EtsiQkdClient {
+    pub fn new(config: &QkdConfig) -> Result<Self, String> {
+        let source = Arc::new(QkdClientSource {
+            base_url: config.kme_base_url.clone(),
+            local_sae_id: config.local_sae_id.clone(),
+            ca_certificate: config.ca_certificate.clone(),
+            client_certificate: config.client_certificate.clone(),
+            client_private_key: config.client_private_key.clone(),
+            request_timeout: config.request_timeout,
+            allow_insecure_http: config.allow_insecure_http,
+        });
+        let fingerprint = source.fingerprint()?;
+        let client = source.build_client()?;
         Ok(Self {
-            client,
+            client: Arc::new(std::sync::RwLock::new(client)),
+            source,
+            fingerprint: Arc::new(Mutex::new(fingerprint)),
+            last_check: Arc::new(Mutex::new(std::time::Instant::now())),
             base_url: config.kme_base_url.clone(),
             request_gate: Arc::new(tokio::sync::Semaphore::new(qkd_max_in_flight())),
         })
+    }
+
+    /// Reload CA/SAE certificate/key material when it changes on disk. Invalid
+    /// replacements fail closed for KME operations until fixed.
+    fn current_client(&self) -> Result<Client, String> {
+        let should_check = {
+            let last = self.last_check.lock().unwrap();
+            last.elapsed() >= Duration::from_secs(1)
+        };
+        if should_check {
+            *self.last_check.lock().unwrap() = std::time::Instant::now();
+            let fingerprint = self.source.fingerprint()?;
+            let mut stored = self.fingerprint.lock().unwrap();
+            if fingerprint != *stored {
+                let client = self.source.build_client()?;
+                *self.client.write().unwrap() = client;
+                *stored = fingerprint;
+            }
+        }
+        Ok(self.client.read().unwrap().clone())
     }
 
     pub async fn get_encryption_key(&self, peer_sae_id: &str) -> Result<QkdKeyMaterial, String> {
@@ -783,8 +878,8 @@ impl EtsiQkdClient {
         url.query_pairs_mut()
             .append_pair("number", "1")
             .append_pair("size", "256");
-        let response = self
-            .client
+        let client = self.current_client()?;
+        let response = client
             .get(url)
             .header(reqwest::header::ACCEPT, "application/json")
             .send()
@@ -828,7 +923,8 @@ impl EtsiQkdClient {
         validate_identifier("QKD key_ID", key_id, MAX_KEY_ID_LEN)?;
         let mut url = self.operation_url(peer_sae_id, "dec_keys")?;
         url.query_pairs_mut().append_pair("key_ID", key_id);
-        let response = self.client
+        let client = self.current_client()?;
+        let response = client
             .get(url)
             .header(reqwest::header::ACCEPT, "application/json")
             .send().await
@@ -2021,6 +2117,77 @@ fn qkd_control_key() -> Result<Option<Vec<u8>>, String> {
     Ok(Some(bytes.to_vec()))
 }
 
+fn qkd_control_peer_keys() -> Result<Option<HashMap<u64, Vec<u8>>>, String> {
+    let Some(path) = optional_path("QAXON_QKD_CONTROL_PEER_KEYS_FILE") else {
+        return Ok(None);
+    };
+    let bytes =
+        crate::security_config::read_private_key_bytes(&path, "QKD control peer keys file")?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| "QAXON_QKD_CONTROL_PEER_KEYS_FILE is not UTF-8".to_string())?;
+    let mut keys = HashMap::new();
+    for (line_number, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (id_text, hex_key) = line
+            .split_once(|c: char| c.is_whitespace() || c == '=')
+            .ok_or_else(|| {
+                format!(
+                    "QAXON_QKD_CONTROL_PEER_KEYS_FILE line {}: expected '<daemon_id> <hex-key>'",
+                    line_number + 1
+                )
+            })?;
+        let id = id_text.parse::<u64>().map_err(|_| {
+            format!(
+                "QAXON_QKD_CONTROL_PEER_KEYS_FILE line {}: invalid daemon id",
+                line_number + 1
+            )
+        })?;
+        if id == 0 {
+            return Err("QKD control peer key daemon id must not be 0".into());
+        }
+        let hex_key = hex_key.trim();
+        if hex_key.len() < 32 || !hex_key.len().is_multiple_of(2) {
+            return Err(format!(
+                "QAXON_QKD_CONTROL_PEER_KEYS_FILE line {}: key must be at least 16 bytes of hex",
+                line_number + 1
+            ));
+        }
+        let mut key = Vec::with_capacity(hex_key.len() / 2);
+        for chunk in hex_key.as_bytes().chunks_exact(2) {
+            let text = std::str::from_utf8(chunk).map_err(|_| "invalid hex key".to_string())?;
+            key.push(u8::from_str_radix(text, 16).map_err(|_| {
+                format!(
+                    "QAXON_QKD_CONTROL_PEER_KEYS_FILE line {}: invalid hex key",
+                    line_number + 1
+                )
+            })?);
+        }
+        if keys.insert(id, key).is_some() {
+            return Err(format!(
+                "QAXON_QKD_CONTROL_PEER_KEYS_FILE has duplicate daemon id {id}"
+            ));
+        }
+    }
+    if keys.is_empty() {
+        return Err("QAXON_QKD_CONTROL_PEER_KEYS_FILE contains no peer keys".into());
+    }
+    Ok(Some(keys))
+}
+
+fn qkd_control_key_for_sender(sender: u64) -> Result<Option<Vec<u8>>, String> {
+    if let Some(keys) = qkd_control_peer_keys()? {
+        return keys
+            .get(&sender)
+            .cloned()
+            .map(Some)
+            .ok_or_else(|| format!("no QKD control peer key pinned for daemon {sender}"));
+    }
+    qkd_control_key()
+}
+
 fn qkd_control_allowed_senders() -> Result<Option<Vec<u64>>, String> {
     let raw = match std::env::var("QAXON_QKD_CONTROL_ALLOWED_SENDERS")
         .ok()
@@ -2078,13 +2245,137 @@ fn qkd_control_replay_cache(
     CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
-/// Clear the QKD control anti-replay cache (test helper).
+/// Clear the QKD control in-memory anti-replay cache (test helper).
 pub fn clear_qkd_control_replay_cache() {
     qkd_control_replay_cache().lock().unwrap().clear();
 }
 
+fn qkd_control_replay_file() -> Option<PathBuf> {
+    std::env::var("QAXON_QKD_CONTROL_REPLAY_FILE")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn hex_nonce(nonce: &[u8; QKD_CONTROL_NONCE_LEN]) -> String {
+    let mut out = String::with_capacity(QKD_CONTROL_NONCE_LEN * 2);
+    for byte in nonce {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn record_qkd_control_nonce_persistent(
+    path: &Path,
+    sender: u64,
+    nonce: [u8; QKD_CONTROL_NONCE_LEN],
+    ttl_secs: u64,
+) -> Result<(), String> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            format!(
+                "create QKD replay file directory {}: {error}",
+                parent.display()
+            )
+        })?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|error| format!("open QKD control replay file {}: {error}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("stat QKD control replay file {}: {error}", path.display()))?;
+    if !metadata.file_type().is_file() {
+        return Err("QKD control replay file is not a regular file".into());
+    }
+    let euid = unsafe { libc::geteuid() };
+    if metadata.uid() != euid && euid != 0 {
+        return Err("QKD control replay file is not owned by the current user".into());
+    }
+    if metadata.permissions().mode() & 0o002 != 0 {
+        return Err("QKD control replay file is world-writable".into());
+    }
+    if metadata.permissions().mode() & 0o077 != 0 {
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    if metadata.len() > 1024 * 1024 {
+        return Err("QKD control replay file is too large".into());
+    }
+    unsafe {
+        libc::flock(file.as_raw_fd(), libc::LOCK_EX);
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let mut contents = String::new();
+    file.seek(SeekFrom::Start(0))
+        .and_then(|_| file.read_to_string(&mut contents))
+        .map_err(|error| format!("read QKD control replay file: {error}"))?;
+    let mut retained = Vec::new();
+    let mut found = false;
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let (Some(id), Some(nonce_hex), Some(expires)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let Ok(id) = id.parse::<u64>() else { continue };
+        let Ok(expires) = expires.parse::<u64>() else {
+            continue;
+        };
+        if expires <= now {
+            continue;
+        }
+        if id == sender && nonce_hex == hex_nonce(&nonce) {
+            found = true;
+        }
+        retained.push(format!("{id} {nonce_hex} {expires}"));
+    }
+    if found {
+        unsafe {
+            libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+        }
+        return Err("QKD control datagram replay detected".into());
+    }
+    retained.push(format!(
+        "{sender} {} {}",
+        hex_nonce(&nonce),
+        now.saturating_add(ttl_secs)
+    ));
+    if retained.len() > 16384 {
+        let drain = retained.len() - 16384;
+        retained.drain(..drain);
+    }
+    let mut output = retained.join("\n");
+    output.push('\n');
+    file.set_len(0)
+        .and_then(|_| file.seek(SeekFrom::Start(0)))
+        .and_then(|_| file.write_all(output.as_bytes()))
+        .and_then(|_| file.sync_data())
+        .map_err(|error| format!("write QKD control replay file: {error}"))?;
+    unsafe {
+        libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+    }
+    Ok(())
+}
+
 fn record_qkd_control_nonce(sender: u64, nonce: [u8; QKD_CONTROL_NONCE_LEN]) -> Result<(), String> {
-    let ttl = Duration::from_secs(qkd_control_max_skew_secs().saturating_mul(2).max(120));
+    let ttl_secs = qkd_control_max_skew_secs().saturating_mul(2).max(120);
+    let ttl = Duration::from_secs(ttl_secs);
     let mut cache = qkd_control_replay_cache().lock().unwrap();
     cache.retain(|_, seen| seen.elapsed() < ttl);
     if cache.len() > 8192 {
@@ -2093,6 +2384,9 @@ fn record_qkd_control_nonce(sender: u64, nonce: [u8; QKD_CONTROL_NONCE_LEN]) -> 
     let key = QkdControlReplayKey { sender, nonce };
     if cache.contains_key(&key) {
         return Err("QKD control datagram replay detected".into());
+    }
+    if let Some(path) = qkd_control_replay_file() {
+        record_qkd_control_nonce_persistent(&path, sender, nonce, ttl_secs)?;
     }
     cache.insert(key, std::time::Instant::now());
     Ok(())
@@ -2105,10 +2399,13 @@ pub fn validate_control_auth_config() -> Result<(), String> {
     if crate::security_config::tls_hello_auth_payload(b"qaxon-qkd-control-probe")?.is_some() {
         return Ok(());
     }
+    if qkd_control_peer_keys()?.is_some() {
+        return Ok(());
+    }
     if qkd_control_key()?.is_some() {
         if qkd_control_allowed_senders()?.is_none() {
             return Err(
-                "QKD control HMAC authentication requires QAXON_QKD_CONTROL_ALLOWED_SENDERS so peer identities cannot be spoofed".into(),
+                "QKD control HMAC authentication requires QAXON_QKD_CONTROL_ALLOWED_SENDERS or QAXON_QKD_CONTROL_PEER_KEYS_FILE so peer identities cannot be spoofed".into(),
             );
         }
         return Ok(());
@@ -2161,7 +2458,7 @@ pub fn encode_qkd_control(sender_daemon_id: u64, payload: &[u8]) -> Result<Vec<u
         base.extend_from_slice(&auth);
         return Ok(base);
     }
-    if let Some(key) = qkd_control_key()? {
+    if let Some(key) = qkd_control_key_for_sender(sender_daemon_id)? {
         let hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key);
         let tag = ring::hmac::sign(&hmac_key, &base);
         base.push(QKD_CONTROL_AUTH_HMAC);
@@ -2231,18 +2528,17 @@ pub fn decode_qkd_control(data: &[u8]) -> Result<(Vec<u8>, u64), String> {
             if data.len() != base_len + 1 + 32 {
                 return Err("invalid QKD control HMAC length".into());
             }
-            let key = qkd_control_key()?
+            let key = qkd_control_key_for_sender(sender)?
                 .ok_or_else(|| "no QKD control HMAC key configured".to_string())?;
             let hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key);
             ring::hmac::verify(&hmac_key, &data[..base_len], &data[base_len + 1..])
                 .map_err(|_| "invalid QKD control HMAC".to_string())?;
-            let allowed = qkd_control_allowed_senders()?.ok_or_else(|| {
-                "QKD control HMAC requires QAXON_QKD_CONTROL_ALLOWED_SENDERS".to_string()
-            })?;
-            if !allowed.contains(&sender) {
-                return Err(format!(
-                    "QKD control HMAC sender {sender} is not in QAXON_QKD_CONTROL_ALLOWED_SENDERS"
-                ));
+            if let Some(allowed) = qkd_control_allowed_senders()? {
+                if !allowed.contains(&sender) {
+                    return Err(format!(
+                        "QKD control HMAC sender {sender} is not in QAXON_QKD_CONTROL_ALLOWED_SENDERS"
+                    ));
+                }
             }
         }
         _ => return Err("unknown QKD control authentication kind".into()),
@@ -3080,5 +3376,37 @@ mod tests {
 
         drop(manager);
         let _ = QkdKeyStore::destroy_named(&name);
+    }
+
+    #[test]
+    fn qkd_client_credential_fingerprint_tracks_file_changes() {
+        let root =
+            std::env::temp_dir().join(format!("qaxon_qkd_reload_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let ca = root.join("ca.pem");
+        let cert = root.join("sae.pem");
+        let key = root.join("sae.key");
+        std::fs::write(&ca, b"ca-one").unwrap();
+        std::fs::write(&cert, b"cert-one").unwrap();
+        std::fs::write(&key, b"key-one").unwrap();
+        let source = QkdClientSource {
+            base_url: Url::parse("https://kme.example/api/v1/keys").unwrap(),
+            local_sae_id: "sae-1".into(),
+            ca_certificate: Some(ca.clone()),
+            client_certificate: Some(cert.clone()),
+            client_private_key: Some(key.clone()),
+            request_timeout: Duration::from_secs(2),
+            allow_insecure_http: false,
+        };
+        let first = source.fingerprint().unwrap();
+        std::fs::write(&key, b"key-two").unwrap();
+        let second = source.fingerprint().unwrap();
+        assert_ne!(first, second);
+        assert!(
+            source.build_client().is_err(),
+            "invalid replacement SAE credentials must fail closed on reload"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

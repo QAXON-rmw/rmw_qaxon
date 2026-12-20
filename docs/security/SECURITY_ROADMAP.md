@@ -49,8 +49,9 @@ shared-memory protection. The exact claims and residual limits are documented in
   without valid material. `QAXON_OCSP_RESPONDER_LISTEN` hosts a bounded OCSP
   HTTP responder from a CA index with responder key/ownership, key-match,
   chain/EKU validation and single-binder daemon/broker coordination.
-  Authenticated UDP/file revocation pushes with bounded datagrams, sender
-  pinning, retry/ACK handling invalidate active links. `qaxon_daemon`, `qaxon_broker`, broker TCP/TLS links, and direct
+  Authenticated UDP/file revocation pushes with chunking for large messages,
+  sender pinning, per-peer ACK tracking, durable retry queue, and install-time
+  OCSP signer verification invalidate active links. `qaxon_daemon`, `qaxon_broker`, broker TCP/TLS links, and direct
   session/bulk TLS contexts reload trust material on inotify events (with poll
   fallback); changed/rejected reloads close tracked connections and force
   re-authentication, malformed/removed reloads fail closed, and
@@ -68,10 +69,11 @@ shared-memory protection. The exact claims and residual limits are documented in
   cached by configuration/file fingerprint so maintenance loops do not re-run
   external signer self-tests. Native PKCS#11 signing is available through
   `QAXON_TLS_KEY_PROVIDER=pkcs11`/`hsm` + `QAXON_PKCS11_MODULE` (PIN/session
-  lifecycle, EC/RSA-PSS/Ed25519); other HSM/TPM wrappers use
+  lifecycle with reopen/re-login, mechanism probing, EC/RSA-PSS/Ed25519); other HSM/TPM wrappers use
   `QAXON_EXTERNAL_SIGNER_CMD` with startup certificate-key self-tests.
   Private-PKI enrollment/renewal uses `QAXON_PKI_ENROLL_URL` with direct CSR
-  POST or RFC 7030 EST, SAN/EKU/chain/key-match/CRL validation, locked
+  POST or RFC 7030 EST, DNS/IP SAN/EKU/chain/key-match/CRL+online revocation
+  validation, bounded retry/backoff, optional Basic/mTLS auth, locked
   transactional installation with rollback, and keystore enclave
   auto-enrollment.
 - **SROS2 keystore and permissions.** Standard `ros2 security` keystores are
@@ -101,8 +103,9 @@ shared-memory protection. The exact claims and residual limits are documented in
   insecure key permissions, and permission denials are logged through tracing
   and optional `QAXON_AUDIT_LOG`. Local audit lines are hash/HMAC-chained and
   verifiable (strict `0600` HMAC key validation); `QAXON_AUDIT_REMOTE_URL`
-  anchors chained events asynchronously with bounded retry/backoff, HTTP 2xx
-  acknowledgement, and an optional durable bounded spool file.
+  anchors chained events asynchronously with optional custom CA/mTLS, bounded
+  retry/backoff, HTTP 2xx acknowledgement, and a synchronously appended durable
+  bounded spool file.
 - **Post-quantum signatures.** Optional composite ML-DSA-65 signatures
   (AWS-LC FIPS 204) protect discovery HELLOs and revocation pushes alongside the
   classical certificate signature; public keys are pinned per daemon id in

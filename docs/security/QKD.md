@@ -59,11 +59,14 @@ shared `QAXON_QKD_CONTROL_KEY_FILE` (mode `0600`, at least 16 bytes) **and**
 `QAXON_QKD_CONTROL_ALLOWED_SENDERS` listing the peer daemon IDs on both
 daemons. Control envelopes are version 2 and carry a timestamp plus 16-byte
 random nonce; receivers enforce a freshness window (`QAXON_QKD_CONTROL_MAX_SKEW_SECS`,
-default 300 seconds) and reject replayed nonces. SAE certificates must chain to
+default 300 seconds), reject replayed nonces, and can persist the replay
+journal with `QAXON_QKD_CONTROL_REPLAY_FILE`. Per-sender HMAC keys can be pinned
+with `QAXON_QKD_CONTROL_PEER_KEYS_FILE` instead of a shared key plus allow-list. SAE certificates must chain to
 the configured QKD CA and carry `id-kp-clientAuth` EKU; production profile
 provisioning enforces strict `0600` key permissions. TLS 1.3 external PSKs
 require `psk_dhe_ke` with the hybrid X25519+ML-KEM-768 group; there is no
-legacy `psk_ke` fallback.
+legacy `psk_ke` fallback. CA/SAE certificate/key changes are detected and
+reload the KME HTTPS client, failing closed on invalid replacements.
 For the bundled simulator demo only, `QAXON_QKD_ALLOW_UNAUTHENTICATED_CONTROL=1`
 is an explicit opt-out; `QAXON_QKD_REQUIRE_PRODUCTION=1` rejects the bundled
 profile entirely.

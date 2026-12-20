@@ -140,8 +140,11 @@ Behavior:
   Responder keys are ownership/mode checked and must match the certificate; a
   delegated responder certificate must chain to the configured CA and carry the
   `id-kp-OCSPSigning` EKU. Daemon-spawned brokers set
-  `QAXON_OCSP_RESPONDER_DISABLE=1` so only one process binds. The responder is
-  plain private HTTP and must be protected by network policy. The
+  `QAXON_OCSP_RESPONDER_DISABLE=1` so only one process binds. Optional TLS 1.3
+  (`QAXON_OCSP_RESPONDER_TLS_CERT/KEY`, hot-reloaded per connection) and bearer
+  token auth (`QAXON_OCSP_RESPONDER_AUTH_TOKEN_FILE`; matching
+  `QAXON_TLS_OCSP_AUTH_TOKEN_FILE` for online OCSP fetch over HTTPS) are
+  supported; the managed handle provides graceful shutdown. The
   `qaxon_core::pki` module provides private-PKI enrollment/renewal via a
   transactional CSR POST or RFC 7030 EST simpleenroll/simplereenroll adapter
   with chain/CN/SAN/EKU/key-match/CRL validation, install locking/rollback, and

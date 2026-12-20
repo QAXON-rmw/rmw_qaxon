@@ -278,13 +278,14 @@ fn main() -> Result<(), String> {
     }
     qaxon_core::quic_transport::install_quic_crypto();
     qaxon_core::security_config::warn_if_unauthenticated();
-    match qaxon_core::ocsp_responder::spawn_from_env() {
-        Ok(Some((addr, _handle))) => {
+    let _ocsp_responder = match qaxon_core::ocsp_responder::spawn_from_env() {
+        Ok(Some((addr, handle))) => {
             eprintln!("qaxon_broker: OCSP responder listening on {addr}");
+            Some(handle)
         }
-        Ok(None) => {}
+        Ok(None) => None,
         Err(error) => return Err(format!("invalid OCSP responder configuration: {error}")),
-    }
+    };
     if !qaxon_core::session::gateway_enabled() {
         eprintln!("qaxon_broker: QAXON_GATEWAY=0; broker disabled");
         return Ok(());

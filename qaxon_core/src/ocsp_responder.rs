@@ -10,10 +10,10 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -45,6 +45,11 @@ pub struct OcspResponderConfig {
     pub openssl_bin: PathBuf,
     /// Generated-response cache lifetime; 0 disables caching.
     pub cache_secs: u64,
+    /// Optional TLS certificate/key for an HTTPS OCSP listener.
+    pub tls_cert: Option<PathBuf>,
+    pub tls_key: Option<PathBuf>,
+    /// Optional bearer-token file required for incoming OCSP requests.
+    pub auth_token_file: Option<PathBuf>,
 }
 
 impl OcspResponderConfig {
@@ -91,6 +96,21 @@ impl OcspResponderConfig {
                 .and_then(|value| value.trim().parse::<u64>().ok())
                 .unwrap_or(30)
                 .clamp(0, 3600),
+            tls_cert: std::env::var("QAXON_OCSP_RESPONDER_TLS_CERT")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
+            tls_key: std::env::var("QAXON_OCSP_RESPONDER_TLS_KEY")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
+            auth_token_file: std::env::var("QAXON_OCSP_RESPONDER_AUTH_TOKEN_FILE")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
         };
         config.validate()?;
         Ok(Some(config))
@@ -117,6 +137,33 @@ impl OcspResponderConfig {
                     chain.display()
                 ));
             }
+        }
+        match (&self.tls_cert, &self.tls_key) {
+            (Some(cert), Some(key)) => {
+                if !cert.is_file() {
+                    return Err(format!(
+                        "OCSP responder TLS certificate is missing: {}",
+                        cert.display()
+                    ));
+                }
+                if !key.is_file() {
+                    return Err(format!(
+                        "OCSP responder TLS key is missing: {}",
+                        key.display()
+                    ));
+                }
+                build_tls_server_config(cert, key)?;
+            }
+            (None, None) => {}
+            _ => {
+                return Err(
+                    "QAXON_OCSP_RESPONDER_TLS_CERT and QAXON_OCSP_RESPONDER_TLS_KEY must be set together"
+                        .into(),
+                )
+            }
+        }
+        if let Some(token) = &self.auth_token_file {
+            read_ocsp_auth_token(token)?;
         }
         self.validate_key_material()
     }
@@ -268,6 +315,163 @@ impl OcspResponderConfig {
     }
 }
 
+fn read_ocsp_auth_token(path: &Path) -> Result<Vec<u8>, String> {
+    let bytes =
+        crate::security_config::read_private_key_bytes(path, "OCSP responder auth token file")?;
+    let bytes = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+    let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+    if bytes.len() < 8 {
+        return Err("OCSP responder auth token file must contain at least 8 bytes".into());
+    }
+    Ok(bytes.to_vec())
+}
+
+fn build_tls_server_config(
+    cert_path: &Path,
+    key_path: &Path,
+) -> Result<Arc<rustls::ServerConfig>, String> {
+    use openssl::asn1::Asn1Time;
+    use openssl::pkey::{PKey, Private};
+    use openssl::x509::X509;
+    crate::quic_transport::install_quic_crypto();
+    let cert_pem = std::fs::read(cert_path).map_err(|error| {
+        format!(
+            "read OCSP responder TLS certificate {}: {error}",
+            cert_path.display()
+        )
+    })?;
+    let certs = X509::stack_from_pem(&cert_pem).map_err(|error| {
+        format!(
+            "parse OCSP responder TLS certificate {}: {error}",
+            cert_path.display()
+        )
+    })?;
+    let leaf = certs.first().ok_or_else(|| {
+        format!(
+            "OCSP responder TLS certificate {} contains no certificate",
+            cert_path.display()
+        )
+    })?;
+    let now = Asn1Time::days_from_now(0)
+        .map_err(|error| format!("read current time for OCSP TLS certificate: {error}"))?;
+    if leaf
+        .not_before()
+        .compare(&now)
+        .map_err(|error| format!("compare OCSP TLS notBefore: {error}"))?
+        == std::cmp::Ordering::Greater
+    {
+        return Err("OCSP responder TLS certificate is not yet valid".into());
+    }
+    if leaf
+        .not_after()
+        .compare(&now)
+        .map_err(|error| format!("compare OCSP TLS notAfter: {error}"))?
+        == std::cmp::Ordering::Less
+    {
+        return Err("OCSP responder TLS certificate has expired".into());
+    }
+    let key_bytes =
+        crate::security_config::read_private_key_bytes(key_path, "OCSP responder TLS key")?;
+    let key = PKey::<Private>::private_key_from_pem(&key_bytes).map_err(|error| {
+        format!(
+            "parse OCSP responder TLS key {}: {error}",
+            key_path.display()
+        )
+    })?;
+    let public = leaf
+        .public_key()
+        .map_err(|error| format!("read OCSP TLS certificate key: {error}"))?;
+    if !key.public_eq(&public) {
+        return Err(format!(
+            "OCSP responder TLS key {} does not match certificate {}",
+            key_path.display(),
+            cert_path.display()
+        ));
+    }
+    let chain: Vec<rustls_pki_types::CertificateDer<'static>> = certs
+        .iter()
+        .map(|cert| {
+            cert.to_der()
+                .map(rustls_pki_types::CertificateDer::from)
+                .map_err(|error| format!("encode OCSP TLS certificate: {error}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let key_der = key
+        .private_key_to_pkcs8()
+        .map_err(|error| format!("encode OCSP responder TLS key: {error}"))?;
+    let key_der =
+        rustls_pki_types::PrivateKeyDer::Pkcs8(rustls_pki_types::PrivatePkcs8KeyDer::from(key_der));
+    let config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(chain, key_der)
+        .map_err(|error| format!("build OCSP responder TLS config: {error}"))?;
+    Ok(Arc::new(config))
+}
+
+type OcspTlsReloadState = (Option<[u8; 32]>, Option<Arc<rustls::ServerConfig>>);
+
+struct OcspTlsReload {
+    cert: PathBuf,
+    key: PathBuf,
+    state: Mutex<OcspTlsReloadState>,
+}
+
+impl OcspTlsReload {
+    fn new(cert: PathBuf, key: PathBuf) -> Result<Self, String> {
+        let state = Self {
+            cert,
+            key,
+            state: Mutex::new((None, None)),
+        };
+        let _ = state.current_config()?;
+        Ok(state)
+    }
+
+    fn fingerprint(&self) -> Result<[u8; 32], String> {
+        let cert = std::fs::read(&self.cert).map_err(|error| {
+            format!(
+                "read OCSP responder TLS certificate {}: {error}",
+                self.cert.display()
+            )
+        })?;
+        let key = std::fs::read(&self.key).map_err(|error| {
+            format!(
+                "read OCSP responder TLS key {}: {error}",
+                self.key.display()
+            )
+        })?;
+        let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+        context.update(&crate::security_config::sha256_fingerprint(&cert));
+        context.update(&crate::security_config::sha256_fingerprint(&key));
+        let digest = context.finish();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(digest.as_ref());
+        Ok(out)
+    }
+
+    fn current_config(&self) -> Result<Arc<rustls::ServerConfig>, String> {
+        let fingerprint = self.fingerprint()?;
+        let mut guard = self.state.lock().unwrap();
+        if guard.0 == Some(fingerprint) {
+            if let Some(config) = guard.1.as_ref() {
+                return Ok(config.clone());
+            }
+        }
+        match build_tls_server_config(&self.cert, &self.key) {
+            Ok(config) => {
+                guard.0 = Some(fingerprint);
+                guard.1 = Some(config.clone());
+                Ok(config)
+            }
+            Err(error) => {
+                guard.0 = None;
+                guard.1 = None;
+                Err(error)
+            }
+        }
+    }
+}
+
 /// Generate one DER OCSP response for a DER request using the OpenSSL CLI.
 ///
 /// The generated response is parsed before being returned, so malformed or
@@ -397,9 +601,9 @@ fn decode_get_request(path: &str) -> Result<Vec<u8>, String> {
     Ok(decoded)
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Result<(String, Vec<u8>), String> {
-    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+fn read_http_request<S: Read + Write>(
+    stream: &mut S,
+) -> Result<(String, Vec<u8>, Option<String>), String> {
     let mut buffer = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
     let header_end = loop {
@@ -426,6 +630,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<(String, Vec<u8>), String
     let method = parts.next().unwrap_or("").to_string();
     let target = parts.next().unwrap_or("/").to_string();
     let mut content_length = 0usize;
+    let mut authorization = None;
     for line in header_text.lines().skip(1) {
         if let Some((name, value)) = line.split_once(':') {
             if name.trim().eq_ignore_ascii_case("content-length") {
@@ -433,6 +638,8 @@ fn read_http_request(stream: &mut TcpStream) -> Result<(String, Vec<u8>), String
                     .trim()
                     .parse::<usize>()
                     .map_err(|_| "invalid Content-Length".to_string())?;
+            } else if name.trim().eq_ignore_ascii_case("authorization") {
+                authorization = Some(value.trim().to_string());
             }
         }
     }
@@ -455,136 +662,269 @@ fn read_http_request(stream: &mut TcpStream) -> Result<(String, Vec<u8>), String
         body.extend_from_slice(&chunk[..read]);
     }
     if method == "GET" {
-        return Ok((method, decode_get_request(&target)?));
+        return Ok((method, decode_get_request(&target)?, authorization));
     }
-    Ok((method, body))
+    Ok((method, body, authorization))
 }
 
-fn write_http_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
-    let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+fn write_http_response_with_headers<S: Write>(
+    stream: &mut S,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+    extra_headers: &[(&str, &str)],
+) {
+    let mut header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n",
         body.len()
     );
+    for (name, value) in extra_headers {
+        header.push_str(name);
+        header.push_str(": ");
+        header.push_str(value);
+        header.push_str("\r\n");
+    }
+    header.push_str("\r\n");
     let _ = stream.write_all(header.as_bytes());
     let _ = stream.write_all(body);
     let _ = stream.flush();
 }
 
-/// Bind and spawn an OCSP responder. Returns the bound socket address and the
-/// server thread handle.
+fn write_http_response<S: Write>(stream: &mut S, status: &str, content_type: &str, body: &[u8]) {
+    write_http_response_with_headers(stream, status, content_type, body, &[]);
+}
+
+fn handle_ocsp_connection<S: Read + Write>(
+    stream: &mut S,
+    config: OcspResponderConfig,
+    active: Arc<AtomicUsize>,
+    cache: Arc<Mutex<ResponseCache>>,
+    auth_token: Option<Arc<Vec<u8>>>,
+) {
+    if active.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_REQUESTS {
+        active.fetch_sub(1, Ordering::AcqRel);
+        write_http_response(
+            stream,
+            "503 Service Unavailable",
+            "text/plain",
+            b"too many concurrent OCSP requests",
+        );
+        return;
+    }
+    let _guard = ActiveGuard(&active);
+    let (method, request, authorization) = match read_http_request(stream) {
+        Ok(values) => values,
+        Err(error) => {
+            write_http_response(stream, "400 Bad Request", "text/plain", error.as_bytes());
+            return;
+        }
+    };
+    if let Some(token) = auth_token.as_deref() {
+        let expected = format!("Bearer {}", String::from_utf8_lossy(token));
+        let authorized = authorization.as_deref().is_some_and(|value| {
+            let left = value.as_bytes();
+            let right = expected.as_bytes();
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+                    == 0
+        });
+        if !authorized {
+            write_http_response_with_headers(
+                stream,
+                "401 Unauthorized",
+                "text/plain",
+                b"authentication required",
+                &[("WWW-Authenticate", "Bearer realm=\"qaxon-ocsp\"")],
+            );
+            return;
+        }
+    }
+    if method != "POST" && method != "GET" {
+        write_http_response(
+            stream,
+            "405 Method Not Allowed",
+            "text/plain",
+            b"method not allowed",
+        );
+        return;
+    }
+    let response = {
+        let cache_key = request.clone();
+        let mut cache = cache.lock().unwrap();
+        let mtime = index_mtime(&config.index_file);
+        if cache.index_mtime != mtime {
+            cache.responses.clear();
+            cache.index_mtime = mtime;
+        }
+        if config.cache_secs > 0 {
+            if let Some((fetched, response)) = cache.responses.get(&cache_key) {
+                if fetched.elapsed() < Duration::from_secs(config.cache_secs) {
+                    Some(response.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    let response = match response {
+        Some(response) => Ok(response),
+        None => {
+            let generated = generate_ocsp_response(&config, &request);
+            if let Ok(bytes) = &generated {
+                if config.cache_secs > 0 {
+                    let mut cache = cache.lock().unwrap();
+                    if cache.responses.len() > 1024 {
+                        cache.responses.clear();
+                    }
+                    cache
+                        .responses
+                        .insert(request.clone(), (Instant::now(), bytes.clone()));
+                }
+            }
+            generated
+        }
+    };
+    match response {
+        Ok(bytes) => write_http_response(stream, "200 OK", "application/ocsp-response", &bytes),
+        Err(error) => write_http_response(
+            stream,
+            "500 Internal Server Error",
+            "text/plain",
+            error.as_bytes(),
+        ),
+    }
+}
+
+/// Handle for a running OCSP responder. Dropping the handle requests shutdown
+/// and joins the accept loop so long-lived daemon/broker owners can stop it
+/// cleanly.
+pub struct OcspResponderHandle {
+    addr: SocketAddr,
+    shutdown: Arc<AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl OcspResponderHandle {
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for OcspResponderHandle {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+/// Bind and spawn an OCSP responder. Returns the bound socket address and a
+/// shutdown handle.
 pub fn spawn_ocsp_responder(
     config: OcspResponderConfig,
-) -> Result<(SocketAddr, std::thread::JoinHandle<()>), String> {
+) -> Result<(SocketAddr, OcspResponderHandle), String> {
     config.validate()?;
+    crate::quic_transport::install_quic_crypto();
     let listener = TcpListener::bind(config.listen)
         .map_err(|error| format!("bind OCSP responder {}: {error}", config.listen))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|error| format!("set OCSP listener nonblocking: {error}"))?;
     let addr = listener
         .local_addr()
         .map_err(|error| format!("read OCSP responder address: {error}"))?;
     let active = Arc::new(AtomicUsize::new(0));
-    let cache = Arc::new(std::sync::Mutex::new(ResponseCache::new()));
-    let handle = std::thread::Builder::new()
+    let cache = Arc::new(Mutex::new(ResponseCache::new()));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_thread = shutdown.clone();
+    let tls_reload = match (&config.tls_cert, &config.tls_key) {
+        (Some(cert), Some(key)) => Some(Arc::new(OcspTlsReload::new(cert.clone(), key.clone())?)),
+        _ => None,
+    };
+    let auth_token = match &config.auth_token_file {
+        Some(path) => Some(Arc::new(read_ocsp_auth_token(path)?)),
+        None => None,
+    };
+    let join = std::thread::Builder::new()
         .name("qaxon-ocsp-responder".into())
         .spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else {
-                    continue;
-                };
-                let active = active.clone();
-                let cache = cache.clone();
-                let config = config.clone();
-                std::thread::spawn(move || {
-                    if active.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_REQUESTS {
-                        active.fetch_sub(1, Ordering::AcqRel);
-                        write_http_response(
-                            &mut stream,
-                            "503 Service Unavailable",
-                            "text/plain",
-                            b"too many concurrent OCSP requests",
-                        );
-                        return;
-                    }
-                    let _guard = ActiveGuard(&active);
-                    let (method, request) = match read_http_request(&mut stream) {
-                        Ok(values) => values,
-                        Err(error) => {
-                            write_http_response(
-                                &mut stream,
-                                "400 Bad Request",
-                                "text/plain",
-                                error.as_bytes(),
-                            );
-                            return;
-                        }
-                    };
-                    if method != "POST" && method != "GET" {
-                        write_http_response(
-                            &mut stream,
-                            "405 Method Not Allowed",
-                            "text/plain",
-                            b"method not allowed",
-                        );
-                        return;
-                    }
-                    let response = {
-                        let cache_key = request.clone();
-                        let mut cache = cache.lock().unwrap();
-                        let mtime = index_mtime(&config.index_file);
-                        if cache.index_mtime != mtime {
-                            cache.responses.clear();
-                            cache.index_mtime = mtime;
-                        }
-                        if config.cache_secs > 0 {
-                            if let Some((fetched, response)) = cache.responses.get(&cache_key) {
-                                if fetched.elapsed() < Duration::from_secs(config.cache_secs) {
-                                    Some(response.clone())
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    };
-                    let response = match response {
-                        Some(response) => Ok(response),
-                        None => {
-                            let generated = generate_ocsp_response(&config, &request);
-                            if let Ok(bytes) = &generated {
-                                if config.cache_secs > 0 {
-                                    let mut cache = cache.lock().unwrap();
-                                    if cache.responses.len() > 1024 {
-                                        cache.responses.clear();
+            while !shutdown_thread.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _peer)) => {
+                        let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+                        let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+                        let active = active.clone();
+                        let cache = cache.clone();
+                        let config = config.clone();
+                        let auth_token = auth_token.clone();
+                        let tls_reload = tls_reload.clone();
+                        std::thread::spawn(move || {
+                            if let Some(reload) = tls_reload {
+                                let server_config = match reload.current_config() {
+                                    Ok(config) => config,
+                                    Err(error) => {
+                                        crate::security_config::audit_event(
+                                            "ocsp_tls_reload_rejected",
+                                            &error,
+                                        );
+                                        return;
                                     }
-                                    cache
-                                        .responses
-                                        .insert(request.clone(), (Instant::now(), bytes.clone()));
-                                }
+                                };
+                                let connection = match rustls::ServerConnection::new(server_config)
+                                {
+                                    Ok(connection) => connection,
+                                    Err(error) => {
+                                        crate::security_config::audit_event(
+                                            "ocsp_tls_handshake_failed",
+                                            &format!("{error}"),
+                                        );
+                                        return;
+                                    }
+                                };
+                                let mut tls = rustls::StreamOwned::new(connection, stream);
+                                handle_ocsp_connection(&mut tls, config, active, cache, auth_token);
+                                tls.conn.send_close_notify();
+                                let _ = tls.flush();
+                            } else {
+                                let mut stream = stream;
+                                handle_ocsp_connection(
+                                    &mut stream,
+                                    config,
+                                    active,
+                                    cache,
+                                    auth_token,
+                                );
                             }
-                            generated
-                        }
-                    };
-                    match response {
-                        Ok(bytes) => write_http_response(
-                            &mut stream,
-                            "200 OK",
-                            "application/ocsp-response",
-                            &bytes,
-                        ),
-                        Err(error) => write_http_response(
-                            &mut stream,
-                            "500 Internal Server Error",
-                            "text/plain",
-                            error.as_bytes(),
-                        ),
+                        });
                     }
-                });
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(_) => break,
+                }
             }
         })
         .map_err(|error| format!("spawn OCSP responder thread: {error}"))?;
-    Ok((addr, handle))
+    Ok((
+        addr,
+        OcspResponderHandle {
+            addr,
+            shutdown,
+            join: Some(join),
+        },
+    ))
 }
 
 struct ActiveGuard<'a>(&'a AtomicUsize);
@@ -596,7 +936,7 @@ impl<'a> Drop for ActiveGuard<'a> {
 
 /// Validate and spawn the responder when `QAXON_OCSP_RESPONDER_LISTEN` is set.
 /// Returns `Ok(None)` when hosting is not configured.
-pub fn spawn_from_env() -> Result<Option<(SocketAddr, std::thread::JoinHandle<()>)>, String> {
+pub fn spawn_from_env() -> Result<Option<(SocketAddr, OcspResponderHandle)>, String> {
     // A daemon that hosts the responder sets this in its spawned broker's
     // environment so the child does not race the parent for the same bind
     // address. Standalone broker deployments still host it themselves.
