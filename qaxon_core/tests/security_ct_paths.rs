@@ -534,7 +534,7 @@ async fn tcp_accepts(
         Ok(mut stream) => {
             let mut response = [0u8; 1];
             match stream.write_all(b"x").await {
-                Ok(()) => stream.read_exact(&mut response).await.is_ok() && response == [b'y'],
+                Ok(()) => stream.read_exact(&mut response).await.is_ok() && response == *b"y",
                 Err(error) => {
                     eprintln!("tcp client write error: {error}");
                     false

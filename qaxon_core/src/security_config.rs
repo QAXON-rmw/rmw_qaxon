@@ -5334,7 +5334,7 @@ fn parse_audit_hash_line(line: &str) -> Option<[u8; 32]> {
         return None;
     }
     let mut out = [0u8; 32];
-    for (index, chunk) in hex.as_bytes().chunks_exact(2).enumerate() {
+    for (index, chunk) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let byte = u8::from_str_radix(std::str::from_utf8(chunk).ok()?, 16).ok()?;
         out[index] = byte;
     }

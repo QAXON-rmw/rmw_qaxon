@@ -493,7 +493,7 @@ mod tests {
         monitor.register_deadline_monitor(handle, 1, 1, Duration::from_millis(1));
         {
             let mut monitors = monitor.deadline_monitors.write().unwrap();
-            for (_k, (_dl, last, _we)) in monitors.iter_mut() {
+            for (_dl, last, _we) in monitors.values_mut() {
                 *last = Instant::now() - Duration::from_secs(10);
             }
         }
@@ -509,7 +509,7 @@ mod tests {
         monitor.update_deadline_publish_time(1, 1);
         {
             let mut monitors = monitor.deadline_monitors.write().unwrap();
-            for (_k, (_dl, last, _we)) in monitors.iter_mut() {
+            for (_dl, last, _we) in monitors.values_mut() {
                 *last = Instant::now() - Duration::from_secs(10);
             }
         }
@@ -526,7 +526,7 @@ mod tests {
         monitor.register_liveliness_monitor(handle, 1, Duration::from_millis(1));
         {
             let mut monitors = monitor.liveliness_monitors.write().unwrap();
-            for (_k, (_dl, last, _we)) in monitors.iter_mut() {
+            for (_dl, last, _we) in monitors.values_mut() {
                 *last = Instant::now() - Duration::from_secs(10);
             }
         }
@@ -542,7 +542,7 @@ mod tests {
         monitor.assert_liveliness(1);
         {
             let mut monitors = monitor.liveliness_monitors.write().unwrap();
-            for (_k, (_dl, last, _we)) in monitors.iter_mut() {
+            for (_dl, last, _we) in monitors.values_mut() {
                 *last = Instant::now() - Duration::from_secs(10);
             }
         }
@@ -559,7 +559,7 @@ mod tests {
         monitor.register_deadline_monitor(handle, 77, 0, Duration::from_millis(1));
         {
             let mut monitors = monitor.deadline_monitors.write().unwrap();
-            for (_k, (_dl, last, _we)) in monitors.iter_mut() {
+            for (_dl, last, _we) in monitors.values_mut() {
                 *last = Instant::now() - Duration::from_secs(10);
             }
         }
@@ -581,13 +581,13 @@ mod tests {
         monitor.register_liveliness_monitor(handle, 1, Duration::from_millis(1));
         {
             let mut monitors = monitor.deadline_monitors.write().unwrap();
-            for (_k, (_dl, last, _we)) in monitors.iter_mut() {
+            for (_dl, last, _we) in monitors.values_mut() {
                 *last = Instant::now() - Duration::from_secs(10);
             }
         }
         {
             let mut liveliness = monitor.liveliness_monitors.write().unwrap();
-            for (_k, (_dl, last, _we)) in liveliness.iter_mut() {
+            for (_dl, last, _we) in liveliness.values_mut() {
                 *last = Instant::now() - Duration::from_secs(10);
             }
         }

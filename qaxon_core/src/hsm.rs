@@ -1347,7 +1347,7 @@ pub(crate) fn load_pkcs11_signer(
                 return Err("QAXON_PKCS11_KEY_ID must be nonempty hex bytes".to_string());
             }
             let mut out = Vec::with_capacity(hex.len() / 2);
-            for chunk in hex.as_bytes().chunks_exact(2) {
+            for chunk in hex.as_bytes().as_chunks::<2>().0 {
                 let text = std::str::from_utf8(chunk)
                     .map_err(|_| "QAXON_PKCS11_KEY_ID is not valid hex".to_string())?;
                 out.push(

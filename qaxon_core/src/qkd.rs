@@ -2309,7 +2309,7 @@ fn qkd_control_peer_keys() -> Result<Option<HashMap<u64, Vec<u8>>>, String> {
             ));
         }
         let mut key = Vec::with_capacity(hex_key.len() / 2);
-        for chunk in hex_key.as_bytes().chunks_exact(2) {
+        for chunk in hex_key.as_bytes().as_chunks::<2>().0 {
             let text = std::str::from_utf8(chunk).map_err(|_| "invalid hex key".to_string())?;
             key.push(u8::from_str_radix(text, 16).map_err(|_| {
                 format!(

@@ -606,7 +606,7 @@ fn decode_hex(value: &str) -> Result<Vec<u8>, String> {
         return Err("invalid hex public key length".into());
     }
     let mut out = Vec::with_capacity(value.len() / 2);
-    for chunk in value.as_bytes().chunks_exact(2) {
+    for chunk in value.as_bytes().as_chunks::<2>().0 {
         let text = std::str::from_utf8(chunk).map_err(|_| "invalid hex public key".to_string())?;
         let byte =
             u8::from_str_radix(text, 16).map_err(|_| "invalid hex public key".to_string())?;

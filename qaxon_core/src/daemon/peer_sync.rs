@@ -895,8 +895,8 @@ fn remove_matches_for_node(node_table: &mut [NodeTableEntry], dead_node_id: u64)
             }
         }
         if write_idx < count {
-            for idx in write_idx..count {
-                entry.remote_matches[idx] = MatchEntry {
+            for slot in entry.remote_matches.iter_mut().take(count).skip(write_idx) {
+                *slot = MatchEntry {
                     node_id: 0,
                     topic_hash: 0,
                     port: 0,

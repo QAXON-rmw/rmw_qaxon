@@ -966,10 +966,7 @@ pub fn topic_entry_qos_compatible(pub_entry: &TopicEntry, sub_entry: &TopicEntry
         (pub_entry.qos_lifespan_sec as u64) * 1_000_000_000 + (pub_entry.qos_lifespan_nsec as u64);
     let sub_ls_ns =
         (sub_entry.qos_lifespan_sec as u64) * 1_000_000_000 + (sub_entry.qos_lifespan_nsec as u64);
-    if sub_ls_ns > 0 && (pub_ls_ns == 0 || pub_ls_ns < sub_ls_ns) {
-        return false;
-    }
-    true
+    !(sub_ls_ns > 0 && (pub_ls_ns == 0 || pub_ls_ns < sub_ls_ns))
 }
 
 /// Read the process starttime from /proc/{pid}/stat (field 22, in clock ticks since boot).

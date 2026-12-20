@@ -1548,8 +1548,8 @@ fn process_topic_updates(shm: &ShmDiscovery, topology_changed: &std::sync::atomi
             }
         }
         if write_idx < count {
-            for i in write_idx..limit {
-                entry.remote_matches[i] = MatchEntry {
+            for slot in entry.remote_matches.iter_mut().take(limit).skip(write_idx) {
+                *slot = MatchEntry {
                     node_id: 0,
                     topic_hash: 0,
                     port: 0,
@@ -1623,8 +1623,13 @@ fn process_topic_updates(shm: &ShmDiscovery, topology_changed: &std::sync::atomi
             }
         }
         if write_idx < count {
-            for idx in write_idx..count {
-                node_table[i].remote_matches[idx] = MatchEntry {
+            for slot in node_table[i]
+                .remote_matches
+                .iter_mut()
+                .take(count)
+                .skip(write_idx)
+            {
+                *slot = MatchEntry {
                     node_id: 0,
                     topic_hash: 0,
                     port: 0,
@@ -1665,8 +1670,8 @@ fn remove_matches_for_node(
             }
         }
         if write_idx < count {
-            for i in write_idx..limit {
-                entry.remote_matches[i] = MatchEntry {
+            for slot in entry.remote_matches.iter_mut().take(limit).skip(write_idx) {
+                *slot = MatchEntry {
                     node_id: 0,
                     topic_hash: 0,
                     port: 0,
