@@ -43,7 +43,7 @@ impl Drop for GraphEventFd {
     }
 }
 
-fn is_service_topic_metadata(name: &str) -> bool {
+pub(crate) fn is_service_topic_metadata(name: &str) -> bool {
     name.starts_with(SERVICE_REQUEST_PREFIX) || name.starts_with(SERVICE_RESPONSE_PREFIX)
 }
 
@@ -997,6 +997,15 @@ pub struct Session {
     security_policy: RwLock<Option<Arc<crate::security_config::EnclavePolicy>>>,
     /// Fast path flag matching `security_policy.is_some()`.
     security_active: AtomicBool,
+    /// Per-session dynamic DDS partition override. `None` falls back to
+    /// `QAXON_DDS_PARTITION`; this never mutates process-global state.
+    dds_partition_override: RwLock<Option<Vec<String>>>,
+    /// Per-session dynamic DDS static data-tag override. `None` falls back to
+    /// `QAXON_DDS_DATA_TAGS`.
+    dds_data_tags_override: RwLock<Option<HashMap<String, String>>>,
+    /// Maps a subscription reader token to the endpoint GID that registered
+    /// it so take-time checks use that exact endpoint's DDS metadata.
+    subscription_reader_gids: Mutex<HashMap<(TopicHash, u64), [u8; 16]>>,
     /// Cached graph state.
     graph_cache: GraphCache,
     /// Shared node name readable by the discovery background thread.
@@ -1147,6 +1156,9 @@ impl Session {
             acl_active,
             security_policy: RwLock::new(None),
             security_active: AtomicBool::new(false),
+            dds_partition_override: RwLock::new(None),
+            dds_data_tags_override: RwLock::new(None),
+            subscription_reader_gids: Mutex::new(HashMap::new()),
             graph_cache: GraphCache::new(&node_name),
             node_name_shared,
             live_node_names: Mutex::new(Vec::new()),

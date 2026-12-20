@@ -389,6 +389,18 @@ Ring layout v8 also encrypts and authenticates metadata:
   `data_offset`, write/read/consumer indices, generation epoch, encryption key
   id, and reader table), payload nonce/tag fields, and shared-memory/topic names
   remain plaintext. File-backed fallback payloads are encrypted at rest.
+- HMAC sign-mode tags are 16-byte (128-bit) truncations of HMAC-SHA256, matching
+  NIST SP 800-107 guidance (>=112-bit tags) and the fixed slot tag fields; a
+  full 256-bit tag would require a ring layout change and is intentionally not
+  used.
+- Layout v8 `SlotMeta` is 432 bytes per slot on 64-bit targets: 176 bytes of
+  sealed metadata/nonces/tags plus the 256-byte per-sample tag cipher block
+  (about 59% of the metadata record). Typical depths 8-100 add about 3.4-43 KiB
+  per ring, while multi-kilobyte image/point-cloud slots keep overhead well
+  below 1%; ring capacity clamping and storage budgeting include the complete
+  `SlotMeta` size. A sidecar/compacted tag table is unnecessary at these sizes
+  but should be reconsidered if very deep rings with tiny payloads become a
+  target workload.
 
 Key derivation and discovery:
 
@@ -602,8 +614,8 @@ Connection setup rejects:
   network/direct-session peers still require deployment-level UID/namespace
   isolation. Secret loaders verify parent/directory ownership, symlink, and
   non-writability (strict `0700` directories with
-  `QAXON_STRICT_KEY_PERMISSIONS=1`).)
-  remain deployment components. OCSP response generation still
+  `QAXON_STRICT_KEY_PERMISSIONS=1`). These remain deployment components. OCSP
+  response generation still
   invokes the system `openssl` CLI. ML-DSA revocation is not supported by the
   custom ML-DSA verifier: revocation configuration with ML-DSA chains is
   rejected at startup and revocation material fails closed at runtime.
@@ -612,18 +624,29 @@ Connection setup rejects:
   (`QAXON_DDS_DATA_TAGS`), governance protection kinds, and SROS2 permission
   criteria are enforced. QAXON adds per-topic selective SHM cryptography
   (`QAXON_DDS_TOPIC_CRYPTO`: legacy encrypt, per-topic AES-256-GCM/ChaCha20,
-  HMAC-authenticated sign mode, or explicit plaintext with
-  `QAXON_DDS_ALLOW_PLAINTEXT=1`, using per-topic derived ring keys),
-  per-sample DDS data tags (`Session::publish_with_tags` /
-  `qaxon_session_publish_with_tags`, stored authenticated/encrypted in SHM and
-  rechecked on take; tags are explicitly local-SHM-only and work in gateway
-  sessions when no remote subscriber matches, while remote/broker tagged
-  publication fails closed and the broker refuses to forward tagged samples
-  to remote hosts rather than dropping tags), and dynamic partition/data-tag QoS
-  (`QAXON_DDS_DYNAMIC_PARTITIONS=1` + `set_dds_partition_qos`/
-  `set_dds_data_tags_qos`, stable topic hash with live partition matching).
-  Standard ROS 2 QoS has no partition field, so these are QAXON extension
-  APIs/C ABI and static environment defaults remain the ROS-facing fallback.
+  HMAC-SHA256 sign mode truncated to the fixed 128-bit tag per NIST SP 800-107,
+  or explicit plaintext with `QAXON_DDS_ALLOW_PLAINTEXT=1`, using per-topic
+  derived ring keys). Patterns match ROS names and DDS `rt*`/`rq*Request`/
+  `rr*Reply` names; service request and reply rings resolve separate policies
+  and distinct key domains, and governance requirements are checked for both.
+  Ring recreation after key/policy rotation requires destroying local endpoints
+  and calling `recreate_topic_ring_storage`/`recreate_service_ring_storage`
+  before recreating them; mismatched live rings fail closed. Dynamic
+  partition/data-tag QoS (`QAXON_DDS_DYNAMIC_PARTITIONS=1`) is stored per
+  session/endpoint (`Session::set_dds_*_qos`, per-endpoint publisher/
+  subscription setters and C ABI getters/setters), keeps the topic hash stable,
+  updates daemon SHM metadata/generation immediately, and rejects local
+  partition mismatches on take. Per-sample DDS data tags
+  (`Session::publish_with_tags` / `qaxon_session_publish_with_tags`) are stored
+  authenticated/encrypted in SHM and rechecked on take; they extend static
+  endpoint tags (same-name per-sample values override for that sample) and both
+  are enforced against signed permissions. Tags remain local-SHM-only: gateway
+  local-only publishes work when no remote subscriber matches, while
+  remote/broker transports and service request/reply topics fail closed with an
+  explicit API error rather than degrading tags. Standard ROS 2 QoS/rmw C++ has
+  no partition/per-sample-tag field, so these extensions are exposed only via
+  the Rust API and QAXON C ABI (`rmw_qaxon/include/rmw_qaxon/internal.hpp`);
+  static environment defaults remain the ROS-facing fallback.
 - **QKD external trust boundaries.** QKD uses KME-derived PSKs with TLS 1.3
   `psk_dhe_ke` forward secrecy and authenticated pre-session control datagrams.
   Physical QKD hardware, KME HTTPS security, SAE credential provisioning, and
@@ -678,8 +701,11 @@ Connection setup rejects:
   handshakes, discovery HELLO authentication, encrypted keys, chain hardening,
   revoked-config startup rejection, Go 1.27 interoperability vectors, and
   keystore p7s, ACME/EST/SCEP enrollment, per-topic crypto/per-sample
-  tags/dynamic partitions, remote audit durability/hardening, QKD persistent
-  replay/peer keys, and process/UID-isolation startup rejection. Optional
+  tags/per-endpoint dynamic partitions with signed keystore policies, C API
+  DDS getters/setters, daemon match re-sync, service request/reply crypto
+  domains and ring recreation after key rotation, remote audit
+  durability/hardening, QKD persistent replay/peer keys, and
+  process/UID-isolation startup rejection. Optional
   env-gated TPM2/PKCS#11 tests exercise `load_tpm2_tls_signer` against
   `swtpm` (`QAXON_TEST_SWTPM_BIN`) and native signing/attestation against
   `SoftHSM` (`QAXON_TEST_SOFTHSM2_MODULE`/`QAXON_TEST_SOFTHSM2_UTIL`).

@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use glob::Pattern;
@@ -6457,7 +6457,33 @@ impl TopicCryptoPolicy {
         }
     }
 
-    pub fn for_topic(topic_name: &str) -> Result<Self, String> {
+    fn parse_mode(mode_text: &str) -> Result<TopicCryptoMode, String> {
+        let mode = match mode_text.trim().to_ascii_lowercase().as_str() {
+            "encrypt" | "encrypt-legacy" | "default" => TopicCryptoMode::LegacyEncrypt,
+            "aes256-gcm" | "aes" => TopicCryptoMode::EncryptAes256Gcm,
+            "chacha20-poly1305" | "chacha" | "chacha20" => {
+                TopicCryptoMode::EncryptChaCha20Poly1305
+            }
+            "sign" | "hmac" | "hmac-sha256" => TopicCryptoMode::SignHmacSha256,
+            "none" | "plain" | "plaintext" => {
+                if !env_flag("QAXON_DDS_ALLOW_PLAINTEXT") {
+                    return Err(
+                        "QAXON_DDS_TOPIC_CRYPTO plaintext/none requires QAXON_DDS_ALLOW_PLAINTEXT=1"
+                            .into(),
+                    );
+                }
+                TopicCryptoMode::Plaintext
+            }
+            other => {
+                return Err(format!(
+                    "unsupported QAXON_DDS_TOPIC_CRYPTO mode '{other}' (supported: encrypt, aes256-gcm, chacha20-poly1305, sign, none)"
+                ))
+            }
+        };
+        Ok(mode)
+    }
+
+    fn for_candidates(candidates: &[String]) -> Result<Self, String> {
         let Some(raw) = env_nonempty("QAXON_DDS_TOPIC_CRYPTO") else {
             return Ok(Self::legacy());
         };
@@ -6485,37 +6511,52 @@ impl TopicCryptoPolicy {
             let pattern = glob::Pattern::new(pattern_text).map_err(|error| {
                 format!("invalid DDS topic crypto glob '{pattern_text}': {error}")
             })?;
-            let mode = match mode_text.as_str() {
-                "encrypt" | "encrypt-legacy" | "default" => TopicCryptoMode::LegacyEncrypt,
-                "aes256-gcm" | "aes" => TopicCryptoMode::EncryptAes256Gcm,
-                "chacha20-poly1305" | "chacha" | "chacha20" => {
-                    TopicCryptoMode::EncryptChaCha20Poly1305
-                }
-                "sign" | "hmac" | "hmac-sha256" => TopicCryptoMode::SignHmacSha256,
-                "none" | "plain" | "plaintext" => {
-                    if !env_flag("QAXON_DDS_ALLOW_PLAINTEXT") {
-                        return Err(
-                            "QAXON_DDS_TOPIC_CRYPTO plaintext/none requires QAXON_DDS_ALLOW_PLAINTEXT=1"
-                                .into(),
-                        );
-                    }
-                    TopicCryptoMode::Plaintext
-                }
-                other => {
-                    return Err(format!(
-                        "unsupported QAXON_DDS_TOPIC_CRYPTO mode '{other}' (supported: encrypt, aes256-gcm, chacha20-poly1305, sign, none)"
-                    ))
-                }
-            };
-            let matches = pattern.matches(topic_name)
-                || topic_name
-                    .strip_prefix('/')
-                    .is_some_and(|trimmed| pattern.matches(trimmed));
-            if matches {
+            let mode = Self::parse_mode(&mode_text)?;
+            if candidates.iter().any(|candidate| {
+                pattern.matches(candidate)
+                    || candidate
+                        .strip_prefix('/')
+                        .is_some_and(|trimmed| pattern.matches(trimmed))
+            }) {
                 return Ok(Self { mode });
             }
         }
         Ok(Self::legacy())
+    }
+
+    pub fn for_topic(topic_name: &str) -> Result<Self, String> {
+        let dds_topic = dds_topic_name(topic_name);
+        let mut candidates = vec![topic_name.to_string(), dds_topic];
+        if let Some(trimmed) = topic_name.strip_prefix('/') {
+            candidates.push(trimmed.to_string());
+            candidates.push(format!("rt/{trimmed}"));
+        } else {
+            candidates.push(format!("rt/{topic_name}"));
+        }
+        candidates.sort();
+        candidates.dedup();
+        Self::for_candidates(&candidates)
+    }
+
+    /// Resolve a per-topic crypto policy for a service request or reply DDS
+    /// topic, matching both `rq`/`rr` DDS patterns and legacy service-name
+    /// patterns.
+    pub fn for_service_topic(service_name: &str, request: bool) -> Result<Self, String> {
+        let normalized = normalize_service(service_name);
+        let dds_topic = if request {
+            format!("rq{normalized}Request")
+        } else {
+            format!("rr{normalized}Reply")
+        };
+        let mut candidates = vec![
+            dds_topic,
+            service_name.to_string(),
+            normalized.clone(),
+            normalized.trim_start_matches('/').to_string(),
+        ];
+        candidates.sort();
+        candidates.dedup();
+        Self::for_candidates(&candidates)
     }
 
     pub fn requires_encryption(self) -> bool {
@@ -6561,17 +6602,6 @@ impl TopicCryptoPolicy {
     }
 }
 
-static RUNTIME_DDS_PARTITIONS: OnceLock<RwLock<Option<Vec<String>>>> = OnceLock::new();
-static RUNTIME_DDS_DATA_TAGS: OnceLock<RwLock<Option<HashMap<String, String>>>> = OnceLock::new();
-
-fn runtime_dds_partitions_lock() -> &'static RwLock<Option<Vec<String>>> {
-    RUNTIME_DDS_PARTITIONS.get_or_init(|| RwLock::new(None))
-}
-
-fn runtime_dds_data_tags_lock() -> &'static RwLock<Option<HashMap<String, String>>> {
-    RUNTIME_DDS_DATA_TAGS.get_or_init(|| RwLock::new(None))
-}
-
 /// Canonicalize a DDS partition list (validates control characters, sorts, and
 /// deduplicates).
 pub fn canonicalize_dds_partitions(partitions: &[String]) -> Result<Vec<String>, String> {
@@ -6592,37 +6622,24 @@ pub fn canonicalize_dds_partitions(partitions: &[String]) -> Result<Vec<String>,
     Ok(parts)
 }
 
-/// Install or clear a runtime DDS partition QoS override for this process.
-/// Subsequent endpoint registration and graph visibility use the new list;
-/// `QAXON_DDS_DYNAMIC_PARTITIONS=1` keeps the data-plane topic namespace stable
-/// so existing endpoints re-match dynamically.
-pub fn set_runtime_dds_partitions(partitions: Option<Vec<String>>) -> Result<(), String> {
-    let normalized = match partitions {
-        Some(parts) => Some(canonicalize_dds_partitions(&parts)?),
-        None => None,
-    };
-    *runtime_dds_partitions_lock().write().unwrap() = normalized;
-    Ok(())
-}
-
-pub fn set_runtime_dds_data_tags(tags: Option<HashMap<String, String>>) -> Result<(), String> {
-    if let Some(tags) = tags.as_ref() {
-        if tags.len() > 32 {
-            return Err("DDS data tag map exceeds 32 entries".into());
-        }
-        for (name, value) in tags {
-            if name.is_empty()
-                || value.is_empty()
-                || name.len() > 255
-                || value.len() > 512
-                || name.chars().any(|c| c.is_control())
-                || value.chars().any(|c| c.is_control())
-            {
-                return Err("invalid DDS data tag name or value".into());
-            }
+/// Validate an explicit endpoint DDS data-tag map.
+pub fn validate_dds_data_tags(tags: &HashMap<String, String>) -> Result<(), String> {
+    if tags.len() > 32 {
+        return Err("DDS data tag map exceeds 32 entries".into());
+    }
+    for (name, value) in tags {
+        let name = name.trim();
+        let value = value.trim();
+        if name.is_empty()
+            || value.is_empty()
+            || name.len() > 255
+            || value.len() > 512
+            || name.chars().any(|c| c.is_control())
+            || value.chars().any(|c| c.is_control())
+        {
+            return Err("invalid DDS data tag name or value".into());
         }
     }
-    *runtime_dds_data_tags_lock().write().unwrap() = tags;
     Ok(())
 }
 
@@ -6630,15 +6647,14 @@ pub fn dds_dynamic_partitions_enabled() -> bool {
     env_flag("QAXON_DDS_DYNAMIC_PARTITIONS")
 }
 
-/// DDS partitions configured for this process. `QAXON_DDS_PARTITION` accepts a
+/// Environment-derived DDS partitions. `QAXON_DDS_PARTITION` accepts a
 /// comma/semicolon-separated list; unset/empty selects the DDS default
 /// partition `""`. Named partitions are matched against SROS2 `<partitions>`
 /// patterns and are mixed into topic/service hashes so different partition
-/// namespaces cannot share rings, graph entries, or broker frames.
+/// namespaces cannot share rings, graph entries, or broker frames. Runtime
+/// dynamic updates are stored per [`crate::session::Session`]/endpoint and do
+/// not mutate this process-global environment-derived default.
 pub fn dds_partitions_checked() -> Result<Vec<String>, String> {
-    if let Some(runtime) = runtime_dds_partitions_lock().read().unwrap().clone() {
-        return Ok(runtime);
-    }
     let Some(raw) = env_nonempty("QAXON_DDS_PARTITION") else {
         return Ok(vec![QAXON_DDS_PARTITION.to_string()]);
     };
@@ -6673,9 +6689,6 @@ pub fn dds_partition() -> String {
 /// per-sample DDS data tags, so QAXON authorizes endpoints against these
 /// statically configured tags.
 pub fn dds_data_tags_checked() -> Result<HashMap<String, String>, String> {
-    if let Some(runtime) = runtime_dds_data_tags_lock().read().unwrap().clone() {
-        return Ok(runtime);
-    }
     let mut tags = HashMap::new();
     let Some(raw) = env_nonempty("QAXON_DDS_DATA_TAGS") else {
         return Ok(tags);
@@ -8130,6 +8143,25 @@ impl EnclavePolicy {
         )
     }
 
+    /// Check one choice of per-endpoint partition/data-tag metadata against
+    /// the signed permission policy.
+    pub fn allows_dds_with_context(
+        &self,
+        dds_topic: &str,
+        direction: AclDirection,
+        partitions: &[String],
+        tags: &HashMap<String, String>,
+    ) -> bool {
+        self.keystore.allows_with_context(
+            &self.enclave,
+            self.domain_id,
+            dds_topic,
+            direction,
+            partitions,
+            tags,
+        )
+    }
+
     pub fn validate_topic_crypto(
         &self,
         dds_topic: &str,
@@ -8270,6 +8302,12 @@ pub fn dds_topic_name(ros_topic: &str) -> String {
     } else {
         format!("rt/{}", ros_topic.trim_start_matches('/'))
     }
+}
+
+/// Return the DDS permission topic names for a service request/reply pair.
+pub fn dds_service_topics(service: &str) -> (String, String) {
+    let service = normalize_service(service);
+    (format!("rq{service}Request"), format!("rr{service}Reply"))
 }
 
 /// Convert a QAXON topic label (including internal service request/response
@@ -9617,6 +9655,30 @@ mod tests {
     }
 
     #[test]
+    fn service_topic_crypto_validates_request_and_reply_policies_independently() {
+        let dir = temp_dir("service_crypto_split_gov");
+        let governance = r#"<dds><domain_access_rules><domain_rule><domains><id>0</id></domains><allow_unauthenticated_participants>false</allow_unauthenticated_participants><enable_join_access_control>true</enable_join_access_control><topic_access_rules><topic_rule><topic_expression>rr/addReply</topic_expression><enable_read_access_control>true</enable_read_access_control><enable_write_access_control>true</enable_write_access_control><data_protection_kind>ENCRYPT</data_protection_kind></topic_rule></topic_access_rules></domain_rule></domain_access_rules></dds>"#;
+        let permissions = permissions_xml_rules(
+            "/srv",
+            &["rq/addRequest", "rr/addReply"],
+            &["rq/addRequest", "rr/addReply"],
+        );
+        write_keystore_xml(&dir.0, governance, &[("/srv", permissions)]);
+        let ks = Keystore::from_path(&dir.0).unwrap();
+        let policy = ks.load_enclave("/srv", 0).unwrap();
+        let sign_only = TopicCryptoPolicy {
+            mode: TopicCryptoMode::SignHmacSha256,
+        };
+        policy
+            .validate_topic_crypto("rq/addRequest", sign_only)
+            .expect("request topic is not encryption-restricted");
+        let error = policy
+            .validate_topic_crypto("rr/addReply", sign_only)
+            .unwrap_err();
+        assert!(error.contains("rr/addReply"), "unexpected error: {error}");
+    }
+
+    #[test]
     fn revocation_url_ssrf_guard_rejects_private_and_unsafe_urls() {
         use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
         assert!(validate_revocation_url("http://127.0.0.1/crl", false).is_err());
@@ -10266,5 +10328,53 @@ mod tests {
             read_private_key_bytes(&path, "audit HMAC key file").unwrap(),
             vec![0x42u8; 32]
         );
+    }
+
+    #[test]
+    fn signed_keystore_policy_requires_static_and_per_sample_tags() {
+        let dir = temp_dir("sample_tag_policy");
+        let permissions = r#"<dds><permissions><grant name="/talker"><subject_name>CN=/talker</subject_name><validity><not_before>2020-01-01T00:00:00</not_before><not_after>2099-01-01T00:00:00</not_after></validity><allow_rule><domains><id>0</id></domains><publish><topics><topic>rt/tagged</topic></topics><data_tags><tag><name>zone</name><value>a*</value></tag></data_tags></publish><subscribe><topics><topic>rt/tagged</topic></topics><data_tags><tag><name>zone</name><value>a*</value></tag></data_tags></subscribe></allow_rule><default>DENY</default></grant></permissions></dds>"#.to_string();
+        write_keystore_xml(&dir.0, "", &[("/talker", permissions)]);
+        let ks = Keystore::from_path(&dir.0).unwrap();
+        let policy = ks.load_enclave("/talker", 0).unwrap();
+        let partitions = vec![String::new()];
+        let mut static_tags = HashMap::new();
+        static_tags.insert("zone".to_string(), "alpha".to_string());
+        assert!(policy.allows_dds_with_context(
+            "rt/tagged",
+            AclDirection::Publish,
+            &partitions,
+            &static_tags,
+        ));
+        assert!(policy.allows_dds_with_context(
+            "rt/tagged",
+            AclDirection::Subscribe,
+            &partitions,
+            &static_tags,
+        ));
+        // Per-sample tags extend endpoint tags: extra names are allowed.
+        let mut effective = static_tags.clone();
+        effective.insert("class".to_string(), "sensor".to_string());
+        assert!(policy.allows_dds_with_context(
+            "rt/tagged",
+            AclDirection::Publish,
+            &partitions,
+            &effective,
+        ));
+        // Same-name per-sample override must still satisfy the signed tag rule.
+        let mut overridden = static_tags;
+        overridden.insert("zone".to_string(), "beta".to_string());
+        assert!(!policy.allows_dds_with_context(
+            "rt/tagged",
+            AclDirection::Publish,
+            &partitions,
+            &overridden,
+        ));
+        assert!(!policy.allows_dds_with_context(
+            "rt/tagged",
+            AclDirection::Subscribe,
+            &partitions,
+            &overridden,
+        ));
     }
 }

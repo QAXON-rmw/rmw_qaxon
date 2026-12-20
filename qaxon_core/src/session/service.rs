@@ -217,16 +217,27 @@ impl Session {
         qos: &QosProfile,
         requested_token: Option<u64>,
     ) -> Result<(u64, u64), String> {
-        crate::security_config::validate_endpoint_dds_metadata()?;
-        let crypto_policy = crate::security_config::TopicCryptoPolicy::for_topic(service_name)?;
+        let dds = self.default_dds_metadata()?;
+        Self::validate_dds_metadata_shape(&dds)?;
+        let request_crypto_policy =
+            crate::security_config::TopicCryptoPolicy::for_service_topic(service_name, true)?;
+        let reply_crypto_policy =
+            crate::security_config::TopicCryptoPolicy::for_service_topic(service_name, false)?;
         if let Some(policy) = self.security_policy() {
-            policy.validate_service_topic_crypto(service_name, crypto_policy)?;
+            let (request_dds, reply_dds) = crate::security_config::dds_service_topics(service_name);
+            policy.validate_topic_crypto(&request_dds, request_crypto_policy)?;
+            policy.validate_topic_crypto(&reply_dds, reply_crypto_policy)?;
         }
         let depth = service_ring_depth(qos, service_type);
         let req_topic = service_request_topic(service_id);
         let res_topic = service_response_topic(service_id);
-        if !self.acl_allows_service(AclDirection::Subscribe, service_name, req_topic)
-            || !self.acl_allows_service(AclDirection::Publish, service_name, res_topic)
+        if !self.acl_allows_service_with_dds(AclDirection::Subscribe, service_name, req_topic, &dds)
+            || !self.acl_allows_service_with_dds(
+                AclDirection::Publish,
+                service_name,
+                res_topic,
+                &dds,
+            )
         {
             return Err("access denied".into());
         }
@@ -258,7 +269,7 @@ impl Session {
                     req_creator
                         .as_ref()
                         .map(|(enclave, direction)| (enclave.as_str(), *direction)),
-                    crypto_policy,
+                    request_crypto_policy,
                 )
                 .map_err(|e| {
                     service_ring_error("request sub", service_name, service_type, e.to_string())
@@ -291,7 +302,7 @@ impl Session {
                     res_creator
                         .as_ref()
                         .map(|(enclave, direction)| (enclave.as_str(), *direction)),
-                    crypto_policy,
+                    reply_crypto_policy,
                 )
                 .map_err(|e| {
                     service_ring_error("response pub", service_name, service_type, e.to_string())
@@ -367,22 +378,24 @@ impl Session {
         self.graph_cache
             .register_service(service_id, service_name, service_type, self.node_id);
         let res_gid = self.next_endpoint_gid("pub", res_topic);
-        self.graph_cache.register_publisher(
+        self.graph_cache.register_publisher_with_dds(
             res_topic,
             &format!("{:x}", res_topic),
             "",
             self.node_id,
             *qos,
             res_gid,
+            dds.clone(),
         );
         let req_gid = self.next_endpoint_gid("sub", req_topic);
-        self.graph_cache.register_subscription(
+        self.graph_cache.register_subscription_with_dds(
             req_topic,
             &format!("{:x}", req_topic),
             "",
             self.node_id,
             *qos,
             req_gid,
+            dds,
         );
         self.register_published_topic_with_daemon_gid(
             res_topic,
@@ -477,16 +490,27 @@ impl Session {
         service_type: &str,
         qos: &QosProfile,
     ) -> Result<(), String> {
-        crate::security_config::validate_endpoint_dds_metadata()?;
-        let crypto_policy = crate::security_config::TopicCryptoPolicy::for_topic(service_name)?;
+        let dds = self.default_dds_metadata()?;
+        Self::validate_dds_metadata_shape(&dds)?;
+        let request_crypto_policy =
+            crate::security_config::TopicCryptoPolicy::for_service_topic(service_name, true)?;
+        let reply_crypto_policy =
+            crate::security_config::TopicCryptoPolicy::for_service_topic(service_name, false)?;
         if let Some(policy) = self.security_policy() {
-            policy.validate_service_topic_crypto(service_name, crypto_policy)?;
+            let (request_dds, reply_dds) = crate::security_config::dds_service_topics(service_name);
+            policy.validate_topic_crypto(&request_dds, request_crypto_policy)?;
+            policy.validate_topic_crypto(&reply_dds, reply_crypto_policy)?;
         }
         let depth = service_ring_depth(qos, service_type);
         let req_topic = service_request_topic(service_id);
         let res_topic = service_response_topic(service_id);
-        if !self.acl_allows_service(AclDirection::Publish, service_name, req_topic)
-            || !self.acl_allows_service(AclDirection::Subscribe, service_name, res_topic)
+        if !self.acl_allows_service_with_dds(AclDirection::Publish, service_name, req_topic, &dds)
+            || !self.acl_allows_service_with_dds(
+                AclDirection::Subscribe,
+                service_name,
+                res_topic,
+                &dds,
+            )
         {
             return Err("access denied".into());
         }
@@ -518,7 +542,7 @@ impl Session {
                     req_creator
                         .as_ref()
                         .map(|(enclave, direction)| (enclave.as_str(), *direction)),
-                    crypto_policy,
+                    request_crypto_policy,
                 )
                 .map_err(|e| {
                     service_ring_error("request pub", service_name, service_type, e.to_string())
@@ -545,7 +569,7 @@ impl Session {
                     res_creator
                         .as_ref()
                         .map(|(enclave, direction)| (enclave.as_str(), *direction)),
-                    crypto_policy,
+                    reply_crypto_policy,
                 )
                 .map_err(|e| {
                     service_ring_error("response sub", service_name, service_type, e.to_string())
@@ -605,22 +629,24 @@ impl Session {
         self.graph_cache
             .register_client(service_id, service_name, service_type, self.node_id);
         let req_gid = self.next_endpoint_gid("pub", req_topic);
-        self.graph_cache.register_publisher(
+        self.graph_cache.register_publisher_with_dds(
             req_topic,
             &format!("{:x}", req_topic),
             "",
             self.node_id,
             *qos,
             req_gid,
+            dds.clone(),
         );
         let res_gid = self.next_endpoint_gid("sub", res_topic);
-        self.graph_cache.register_subscription(
+        self.graph_cache.register_subscription_with_dds(
             res_topic,
             &format!("{:x}", res_topic),
             "",
             self.node_id,
             *qos,
             res_gid,
+            dds,
         );
         self.register_published_topic_with_daemon_gid(
             req_topic,

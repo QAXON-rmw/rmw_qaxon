@@ -541,3 +541,133 @@ fn test_daemon_restart_keeps_live_session_registered() {
         "restarted daemon must answer for the surviving session: {response}"
     );
 }
+
+#[test]
+fn dynamic_dds_endpoint_metadata_resyncs_daemon_matches() {
+    let _daemon = DaemonGuard::start();
+    let _dynamic = EnvGuard::set("QAXON_DDS_DYNAMIC_PARTITIONS", "1");
+    let _partition = EnvGuard::set("QAXON_DDS_PARTITION", "A");
+    let _advertise = EnvGuard::set("QAXON_ADVERTISE_ADDRS", "127.0.0.1");
+    let domain_id = 214u32;
+    let pub_session = Session::with_quic(0x21401, 0, domain_id).expect("publisher session");
+    let sub_session = Session::with_quic(0x21402, 0, domain_id).expect("subscriber session");
+    let topic = "/qaxon_dynamic_daemon_partition";
+    let hash = fxhash(topic);
+    let qos = QosProfile::default_sensor();
+    let pub_gid = pub_session
+        .create_publisher_with_gid(topic, "std_msgs/msg/String", hash, &qos)
+        .unwrap();
+    let (_handle, reader_token) = sub_session
+        .create_subscription_with_reader(topic, "std_msgs/msg/String", hash, &qos)
+        .unwrap();
+    let sub_gid = sub_session
+        .subscription_gid_for_reader(topic, reader_token)
+        .unwrap();
+
+    let wait_until = |description: &str, mut predicate: Box<dyn FnMut(&ShmDiscovery) -> bool>| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut snapshot = String::new();
+        while Instant::now() < deadline {
+            let shm = ShmDiscovery::open(TEST_SHM_NAME).expect("open SHM");
+            if predicate(&shm) {
+                return;
+            }
+            snapshot = "slots: ".to_string();
+            for e in shm.node_table() {
+                snapshot.push_str(&format!(
+                    "[id={:x} state={} domain={} pub={} sub={} match={} pub_parts={:?} sub_parts={:?}] ",
+                    e.node_id,
+                    e.state.load(std::sync::atomic::Ordering::Acquire),
+                    e.domain_id,
+                    e.pub_count,
+                    e.sub_count,
+                    e.match_count,
+                    e.published_topics.first().map(|t| t.dds_partition_list()),
+                    e.subscribed_topics.first().map(|t| t.dds_partition_list()),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("timed out waiting for {description}: {snapshot}");
+    };
+    wait_until(
+        "initial daemon partition match",
+        Box::new(|shm| {
+            let Some(pub_slot) = shm.find_slot_by_node_id(0x21401) else {
+                return false;
+            };
+            let Some(sub_slot) = shm.find_slot_by_node_id(0x21402) else {
+                return false;
+            };
+            let table = shm.node_table();
+            let pub_entry = &table[pub_slot];
+            let sub_entry = &table[sub_slot];
+            pub_entry.state.load(std::sync::atomic::Ordering::Acquire) == 2
+                && sub_entry.state.load(std::sync::atomic::Ordering::Acquire) == 2
+                && pub_entry.pub_count > 0
+                && sub_entry.sub_count > 0
+                && pub_entry.published_topics[0].dds_partition_list() == vec!["A".to_string()]
+                && sub_entry.subscribed_topics[0].dds_partition_list() == vec!["A".to_string()]
+                && pub_entry.match_count > 0
+                && sub_entry.match_count > 0
+        }),
+    );
+
+    // Change only one endpoint's partition; the daemon must drop the stale
+    // match without affecting other endpoints or the session default.
+    pub_session
+        .set_publisher_dds_partition_qos(hash, pub_gid, &["B".to_string()])
+        .unwrap();
+    wait_until(
+        "partition mismatch to clear daemon matches",
+        Box::new(|shm| {
+            let Some(pub_slot) = shm.find_slot_by_node_id(0x21401) else {
+                return false;
+            };
+            let Some(sub_slot) = shm.find_slot_by_node_id(0x21402) else {
+                return false;
+            };
+            let table = shm.node_table();
+            let pub_entry = &table[pub_slot];
+            let sub_entry = &table[sub_slot];
+            pub_entry.published_topics[0].dds_partition_list() == vec!["B".to_string()]
+                && pub_entry.match_count == 0
+                && sub_entry.match_count == 0
+        }),
+    );
+    assert_eq!(
+        pub_session.dds_partition_qos().unwrap(),
+        vec!["A".to_string()],
+        "endpoint metadata updates must not overwrite the session default"
+    );
+
+    // Updating the peer endpoint to the same partition re-establishes matches.
+    sub_session
+        .set_subscription_dds_partition_qos(hash, sub_gid, &["B".to_string()])
+        .unwrap();
+    wait_until(
+        "partition match after updating peer endpoint",
+        Box::new(|shm| {
+            let Some(pub_slot) = shm.find_slot_by_node_id(0x21401) else {
+                return false;
+            };
+            let Some(sub_slot) = shm.find_slot_by_node_id(0x21402) else {
+                return false;
+            };
+            let table = shm.node_table();
+            let pub_entry = &table[pub_slot];
+            let sub_entry = &table[sub_slot];
+            sub_entry.subscribed_topics[0].dds_partition_list() == vec!["B".to_string()]
+                && pub_entry.match_count > 0
+                && sub_entry.match_count > 0
+        }),
+    );
+
+    let publishers = sub_session.get_publishers_info(topic);
+    assert_eq!(publishers.len(), 1);
+    assert_eq!(publishers[0].partitions, vec!["B".to_string()]);
+
+    drop(sub_session);
+    drop(pub_session);
+    qaxon_core::local::remove_ring_storage(&format!("domain_0_topic_{hash}"));
+}

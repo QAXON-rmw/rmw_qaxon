@@ -7,6 +7,7 @@ use std::time::Duration;
 
 #[path = "c_bridge_graph.rs"]
 pub(crate) mod c_bridge_graph;
+pub use c_bridge_graph::qaxon_session_subscription_gid_for_reader;
 #[path = "c_bridge_service.rs"]
 pub(crate) mod c_bridge_service;
 
@@ -743,7 +744,9 @@ pub extern "C" fn qaxon_session_publish_with_tags(
     }
     match with_session(session_id, |s| {
         if gid == [0u8; 16] {
-            let gid = make_gid("pub", s.node_id, hash);
+            let gid = s
+                .publisher_gid(name)
+                .unwrap_or_else(|| make_gid("pub", s.node_id, hash));
             s.publish_with_gid_and_sample_tags_public(hash, data_slice, gid, &tags)
         } else {
             s.publish_with_gid_and_sample_tags_public(hash, data_slice, gid, &tags)
@@ -833,6 +836,430 @@ pub extern "C" fn qaxon_session_set_dds_data_tags_qos(session_id: u64, tags: *co
         Ok(()) => 0,
         Err(error) => {
             eprintln!("[rmw_qaxon] qaxon_session_set_dds_data_tags_qos: {error}");
+            -1
+        }
+    }
+}
+
+fn dds_partition_cstring(partitions: &[String]) -> *mut c_char {
+    let rendered = partitions.join(",");
+    match std::ffi::CString::new(rendered) {
+        Ok(text) => text.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+fn dds_data_tags_cstring(tags: &std::collections::HashMap<String, String>) -> *mut c_char {
+    let mut entries: Vec<(&String, &String)> = tags.iter().collect();
+    entries.sort_by(|left, right| left.0.cmp(right.0));
+    let rendered = entries
+        .into_iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>()
+        .join(";");
+    match std::ffi::CString::new(rendered) {
+        Ok(text) => text.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Return this session's effective DDS partition QoS list as a
+/// comma-separated string. Caller frees with `qaxon_session_free_string`.
+#[no_mangle]
+pub extern "C" fn qaxon_session_get_dds_partition_qos(session_id: u64) -> *mut c_char {
+    match with_session(session_id, |s| s.dds_partition_qos()) {
+        Ok(partitions) => dds_partition_cstring(&partitions),
+        Err(error) => {
+            eprintln!("[rmw_qaxon] qaxon_session_get_dds_partition_qos: {error}");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Return this session's effective static DDS data-tag map as a
+/// `name=value;...` string sorted by name. Caller frees with
+/// `qaxon_session_free_string`.
+#[no_mangle]
+pub extern "C" fn qaxon_session_get_dds_data_tags_qos(session_id: u64) -> *mut c_char {
+    match with_session(session_id, |s| s.dds_data_tags_qos()) {
+        Ok(tags) => dds_data_tags_cstring(&tags),
+        Err(error) => {
+            eprintln!("[rmw_qaxon] qaxon_session_get_dds_data_tags_qos: {error}");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+fn parse_dds_partition_list_c(raw: *const c_char) -> Result<Vec<String>, String> {
+    if raw.is_null() {
+        return Err("null DDS partition list".into());
+    }
+    let raw = unsafe { CStr::from_ptr(raw) }
+        .to_str()
+        .map_err(|_| "DDS partition list is not UTF-8".to_string())?;
+    Ok(raw
+        .split([',', ';'])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+fn parse_dds_tags_c(
+    raw: *const c_char,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    if raw.is_null() {
+        return Err("null DDS data tag list".into());
+    }
+    let raw = unsafe { CStr::from_ptr(raw) }
+        .to_str()
+        .map_err(|_| "DDS data tag list is not UTF-8".to_string())?;
+    let mut tags = std::collections::HashMap::new();
+    for (name, value) in parse_tag_list(raw)? {
+        if tags.insert(name.clone(), value).is_some() {
+            return Err(format!("duplicate DDS data tag name '{name}'"));
+        }
+    }
+    Ok(tags)
+}
+
+fn endpoint_gid_c(raw: *const u8) -> Result<[u8; 16], String> {
+    if raw.is_null() {
+        return Err("null endpoint GID".into());
+    }
+    let mut gid = [0u8; 16];
+    unsafe {
+        std::ptr::copy_nonoverlapping(raw, gid.as_mut_ptr(), 16);
+    }
+    if gid == [0u8; 16] {
+        return Err("endpoint GID must not be all zeroes".into());
+    }
+    Ok(gid)
+}
+
+fn topic_hash_from_name(topic_name: *const c_char, label: &str) -> Result<(String, u64), String> {
+    if topic_name.is_null() {
+        return Err(format!("null topic name for {label}"));
+    }
+    let name = unsafe { CStr::from_ptr(topic_name) }
+        .to_str()
+        .map_err(|_| format!("{label} topic name is not UTF-8"))?
+        .to_string();
+    let hash = partitioned_fxhash(&name);
+    Ok((name, hash))
+}
+
+/// Update one publisher endpoint's DDS partition list.
+#[no_mangle]
+pub extern "C" fn qaxon_session_set_publisher_dds_partition_qos(
+    session_id: u64,
+    topic_name: *const c_char,
+    publisher_gid: *const u8,
+    partitions: *const c_char,
+) -> i32 {
+    let (name, hash) = match topic_hash_from_name(topic_name, "publisher DDS partition") {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("[rmw_qaxon] qaxon_session_set_publisher_dds_partition_qos: {error}");
+            return -1;
+        }
+    };
+    let gid = match endpoint_gid_c(publisher_gid) {
+        Ok(gid) => gid,
+        Err(error) => {
+            eprintln!("[rmw_qaxon] qaxon_session_set_publisher_dds_partition_qos: {error}");
+            return -1;
+        }
+    };
+    let partitions = match parse_dds_partition_list_c(partitions) {
+        Ok(parts) => parts,
+        Err(error) => {
+            eprintln!("[rmw_qaxon] qaxon_session_set_publisher_dds_partition_qos: {error}");
+            return -1;
+        }
+    };
+    match with_session(session_id, |s| {
+        s.set_publisher_dds_partition_qos(hash, gid, &partitions)
+    }) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!(
+                "[rmw_qaxon] qaxon_session_set_publisher_dds_partition_qos('{name}'): {error}"
+            );
+            -1
+        }
+    }
+}
+
+/// Update one publisher endpoint's static DDS data-tag map.
+#[no_mangle]
+pub extern "C" fn qaxon_session_set_publisher_dds_data_tags_qos(
+    session_id: u64,
+    topic_name: *const c_char,
+    publisher_gid: *const u8,
+    tags: *const c_char,
+) -> i32 {
+    let (name, hash) = match topic_hash_from_name(topic_name, "publisher DDS data tags") {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("[rmw_qaxon] qaxon_session_set_publisher_dds_data_tags_qos: {error}");
+            return -1;
+        }
+    };
+    let gid = match endpoint_gid_c(publisher_gid) {
+        Ok(gid) => gid,
+        Err(error) => {
+            eprintln!("[rmw_qaxon] qaxon_session_set_publisher_dds_data_tags_qos: {error}");
+            return -1;
+        }
+    };
+    let tags = match parse_dds_tags_c(tags) {
+        Ok(tags) => tags,
+        Err(error) => {
+            eprintln!("[rmw_qaxon] qaxon_session_set_publisher_dds_data_tags_qos: {error}");
+            return -1;
+        }
+    };
+    match with_session(session_id, |s| {
+        s.set_publisher_dds_data_tags_qos(hash, gid, tags)
+    }) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!(
+                "[rmw_qaxon] qaxon_session_set_publisher_dds_data_tags_qos('{name}'): {error}"
+            );
+            -1
+        }
+    }
+}
+
+/// Update one subscription endpoint's DDS partition list.
+#[no_mangle]
+pub extern "C" fn qaxon_session_set_subscription_dds_partition_qos(
+    session_id: u64,
+    topic_name: *const c_char,
+    subscription_gid: *const u8,
+    partitions: *const c_char,
+) -> i32 {
+    let (name, hash) = match topic_hash_from_name(topic_name, "subscription DDS partition") {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("[rmw_qaxon] qaxon_session_set_subscription_dds_partition_qos: {error}");
+            return -1;
+        }
+    };
+    let gid = match endpoint_gid_c(subscription_gid) {
+        Ok(gid) => gid,
+        Err(error) => {
+            eprintln!("[rmw_qaxon] qaxon_session_set_subscription_dds_partition_qos: {error}");
+            return -1;
+        }
+    };
+    let partitions = match parse_dds_partition_list_c(partitions) {
+        Ok(parts) => parts,
+        Err(error) => {
+            eprintln!("[rmw_qaxon] qaxon_session_set_subscription_dds_partition_qos: {error}");
+            return -1;
+        }
+    };
+    match with_session(session_id, |s| {
+        s.set_subscription_dds_partition_qos(hash, gid, &partitions)
+    }) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!(
+                "[rmw_qaxon] qaxon_session_set_subscription_dds_partition_qos('{name}'): {error}"
+            );
+            -1
+        }
+    }
+}
+
+/// Update one subscription endpoint's static DDS data-tag map.
+#[no_mangle]
+pub extern "C" fn qaxon_session_set_subscription_dds_data_tags_qos(
+    session_id: u64,
+    topic_name: *const c_char,
+    subscription_gid: *const u8,
+    tags: *const c_char,
+) -> i32 {
+    let (name, hash) = match topic_hash_from_name(topic_name, "subscription DDS data tags") {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("[rmw_qaxon] qaxon_session_set_subscription_dds_data_tags_qos: {error}");
+            return -1;
+        }
+    };
+    let gid = match endpoint_gid_c(subscription_gid) {
+        Ok(gid) => gid,
+        Err(error) => {
+            eprintln!("[rmw_qaxon] qaxon_session_set_subscription_dds_data_tags_qos: {error}");
+            return -1;
+        }
+    };
+    let tags = match parse_dds_tags_c(tags) {
+        Ok(tags) => tags,
+        Err(error) => {
+            eprintln!("[rmw_qaxon] qaxon_session_set_subscription_dds_data_tags_qos: {error}");
+            return -1;
+        }
+    };
+    match with_session(session_id, |s| {
+        s.set_subscription_dds_data_tags_qos(hash, gid, tags)
+    }) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!(
+                "[rmw_qaxon] qaxon_session_set_subscription_dds_data_tags_qos('{name}'): {error}"
+            );
+            -1
+        }
+    }
+}
+
+fn endpoint_dds_metadata_c(
+    session_id: u64,
+    topic_name: *const c_char,
+    endpoint_gid: *const u8,
+    label: &str,
+    publisher: bool,
+    partitions_output: bool,
+) -> *mut c_char {
+    let (name, hash) = match topic_hash_from_name(topic_name, label) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("[rmw_qaxon] {label}: {error}");
+            return std::ptr::null_mut();
+        }
+    };
+    let gid = match endpoint_gid_c(endpoint_gid) {
+        Ok(gid) => gid,
+        Err(error) => {
+            eprintln!("[rmw_qaxon] {label}: {error}");
+            return std::ptr::null_mut();
+        }
+    };
+    let metadata = match with_session(session_id, |s| {
+        if publisher {
+            s.publisher_dds_metadata(hash, gid)
+        } else {
+            s.subscription_dds_metadata(hash, gid)
+        }
+    }) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            eprintln!("[rmw_qaxon] {label}('{name}'): {error}");
+            return std::ptr::null_mut();
+        }
+    };
+    if partitions_output {
+        dds_partition_cstring(&metadata.partitions)
+    } else {
+        dds_data_tags_cstring(&metadata.data_tags)
+    }
+}
+
+/// Get one publisher endpoint's DDS partition list.
+#[no_mangle]
+pub extern "C" fn qaxon_session_get_publisher_dds_partition_qos(
+    session_id: u64,
+    topic_name: *const c_char,
+    publisher_gid: *const u8,
+) -> *mut c_char {
+    endpoint_dds_metadata_c(
+        session_id,
+        topic_name,
+        publisher_gid,
+        "qaxon_session_get_publisher_dds_partition_qos",
+        true,
+        true,
+    )
+}
+
+/// Get one publisher endpoint's static DDS data-tag map.
+#[no_mangle]
+pub extern "C" fn qaxon_session_get_publisher_dds_data_tags_qos(
+    session_id: u64,
+    topic_name: *const c_char,
+    publisher_gid: *const u8,
+) -> *mut c_char {
+    endpoint_dds_metadata_c(
+        session_id,
+        topic_name,
+        publisher_gid,
+        "qaxon_session_get_publisher_dds_data_tags_qos",
+        true,
+        false,
+    )
+}
+
+/// Get one subscription endpoint's DDS partition list.
+#[no_mangle]
+pub extern "C" fn qaxon_session_get_subscription_dds_partition_qos(
+    session_id: u64,
+    topic_name: *const c_char,
+    subscription_gid: *const u8,
+) -> *mut c_char {
+    endpoint_dds_metadata_c(
+        session_id,
+        topic_name,
+        subscription_gid,
+        "qaxon_session_get_subscription_dds_partition_qos",
+        false,
+        true,
+    )
+}
+
+/// Get one subscription endpoint's static DDS data-tag map.
+#[no_mangle]
+pub extern "C" fn qaxon_session_get_subscription_dds_data_tags_qos(
+    session_id: u64,
+    topic_name: *const c_char,
+    subscription_gid: *const u8,
+) -> *mut c_char {
+    endpoint_dds_metadata_c(
+        session_id,
+        topic_name,
+        subscription_gid,
+        "qaxon_session_get_subscription_dds_data_tags_qos",
+        false,
+        false,
+    )
+}
+
+/// Remove a topic's ring storage after its local endpoints were destroyed so
+/// a rotated SHM key or per-topic crypto policy is used on recreation.
+#[no_mangle]
+pub extern "C" fn qaxon_session_recreate_topic_ring_qos(
+    session_id: u64,
+    topic_name: *const c_char,
+) -> i32 {
+    let (name, _hash) = match topic_hash_from_name(topic_name, "recreate topic ring") {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("[rmw_qaxon] qaxon_session_recreate_topic_ring_qos: {error}");
+            return -1;
+        }
+    };
+    match with_session(session_id, |s| s.recreate_topic_ring_storage(&name)) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("[rmw_qaxon] qaxon_session_recreate_topic_ring_qos('{name}'): {error}");
+            -1
+        }
+    }
+}
+
+/// Remove a service's request/reply ring storage after all local service and
+/// client endpoints were destroyed (key/policy rotation workflow).
+#[no_mangle]
+pub extern "C" fn qaxon_session_recreate_service_ring_qos(session_id: u64, service_id: u64) -> i32 {
+    match with_session(session_id, |s| s.recreate_service_ring_storage(service_id)) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!(
+                "[rmw_qaxon] qaxon_session_recreate_service_ring_qos({service_id:x}): {error}"
+            );
             -1
         }
     }

@@ -13,11 +13,13 @@ use crate::resource::LeakyBucket;
 use crate::types::*;
 
 impl Session {
-    /// Check the ACL for a topic, matching against the human-readable topic
-    /// name when it is known (the documented `QAXON_ACL_*` glob semantics) and
-    /// falling back to the hex topic-hash string for topics whose name has
-    /// not been registered yet. With no rules configured both checks allow.
-    pub(crate) fn acl_allows(&self, direction: AclDirection, topic_hash: TopicHash) -> bool {
+    /// Check the ACL for a topic using explicit per-endpoint DDS metadata.
+    pub(crate) fn acl_allows_with_dds(
+        &self,
+        direction: AclDirection,
+        topic_hash: TopicHash,
+        metadata: &crate::types::DdsEndpointMetadata,
+    ) -> bool {
         let policy = self.security_policy();
         let acl_active = self.acl_active.load(std::sync::atomic::Ordering::Relaxed);
         if policy.is_none() && !acl_active {
@@ -29,12 +31,20 @@ impl Session {
         let names = self.topic_name_cache.read().unwrap();
         let raw_label = names.get(&topic_hash).map(String::as_str);
         if let Some(policy) = policy.as_ref() {
-            let denied = match raw_label {
-                Some(raw) if policy.allows_topic_or_service_internal(raw, direction) => None,
-                Some(raw) => Some(raw.to_string()),
-                None => Some(format!("topic hash {:x} (unregistered)", topic_hash)),
+            let Some(raw) = raw_label else {
+                let target = format!("topic hash {:x} (unregistered)", topic_hash);
+                drop(names);
+                self.audit_permission_denied(direction, &target);
+                return false;
             };
-            if let Some(target) = denied {
+            let dds_topic = crate::security_config::dds_topic_for_label(raw);
+            if !policy.allows_dds_with_context(
+                &dds_topic,
+                direction,
+                &metadata.partitions,
+                &metadata.data_tags,
+            ) {
+                let target = raw.to_string();
                 drop(names);
                 self.audit_permission_denied(direction, &target);
                 return false;
@@ -65,17 +75,36 @@ impl Session {
         false
     }
 
-    /// Check ACL and SROS2 permissions against an explicit topic name before
-    /// its internal topic name cache entry is populated (endpoint creation).
-    pub(crate) fn acl_allows_topic_name(
+    /// Check the ACL for a topic using this session's default DDS metadata.
+    pub(crate) fn acl_allows(&self, direction: AclDirection, topic_hash: TopicHash) -> bool {
+        match self.default_dds_metadata() {
+            Ok(metadata) => self.acl_allows_with_dds(direction, topic_hash, &metadata),
+            Err(error) => {
+                let target = format!("invalid DDS metadata: {error}");
+                self.audit_permission_denied(direction, &target);
+                false
+            }
+        }
+    }
+
+    /// Check ACL and SROS2 permissions against an explicit topic name and
+    /// endpoint DDS metadata before the topic cache entry is populated.
+    pub(crate) fn acl_allows_topic_name_with_dds(
         &self,
         direction: AclDirection,
         topic_name: &str,
         topic_hash: TopicHash,
+        metadata: &crate::types::DdsEndpointMetadata,
     ) -> bool {
         let policy = self.security_policy();
         if let Some(policy) = policy.as_ref() {
-            if !policy.allows_topic(topic_name, direction) {
+            let dds_topic = crate::security_config::dds_topic_name(topic_name);
+            if !policy.allows_dds_with_context(
+                &dds_topic,
+                direction,
+                &metadata.partitions,
+                &metadata.data_tags,
+            ) {
                 self.audit_permission_denied(direction, topic_name);
                 return false;
             }
@@ -92,14 +121,13 @@ impl Session {
         false
     }
 
-    /// Check ACL for a service endpoint before its internal topic names have
-    /// been cached. Glob rules match either the service name or the internal
-    /// topic hash string, matching [`acl_allows`](Self::acl_allows).
-    pub(crate) fn acl_allows_service(
+    /// Check ACL for a service endpoint using explicit DDS metadata.
+    pub(crate) fn acl_allows_service_with_dds(
         &self,
         direction: AclDirection,
         service_name: &str,
         topic_hash: TopicHash,
+        metadata: &crate::types::DdsEndpointMetadata,
     ) -> bool {
         let policy = self.security_policy();
         let acl_active = self.acl_active.load(std::sync::atomic::Ordering::Relaxed);
@@ -108,14 +136,20 @@ impl Session {
         }
         if let Some(policy) = policy.as_ref() {
             let service_id = crate::security_config::partitioned_fxhash(service_name);
-            let allowed = if topic_hash == service_request_topic(service_id) {
-                policy.allows_service_request(service_name, direction)
+            let label = if topic_hash == service_request_topic(service_id) {
+                format!("{}{}", super::SERVICE_REQUEST_PREFIX, service_name)
             } else if topic_hash == service_response_topic(service_id) {
-                policy.allows_service_reply(service_name, direction)
+                format!("{}{}", super::SERVICE_RESPONSE_PREFIX, service_name)
             } else {
-                policy.allows_topic_or_service_internal(service_name, direction)
+                service_name.to_string()
             };
-            if !allowed {
+            let dds_topic = crate::security_config::dds_topic_for_label(&label);
+            if !policy.allows_dds_with_context(
+                &dds_topic,
+                direction,
+                &metadata.partitions,
+                &metadata.data_tags,
+            ) {
                 self.audit_permission_denied(direction, service_name);
                 return false;
             }
@@ -251,8 +285,10 @@ impl Session {
         topic_hash: TopicHash,
         qos: &QosProfile,
     ) -> Result<[u8; 16], String> {
-        crate::security_config::validate_endpoint_dds_metadata()?;
-        if !self.acl_allows_topic_name(AclDirection::Publish, topic_name, topic_hash) {
+        let dds = self.default_dds_metadata()?;
+        Self::validate_dds_metadata_shape(&dds)?;
+        if !self.acl_allows_topic_name_with_dds(AclDirection::Publish, topic_name, topic_hash, &dds)
+        {
             return Err("access denied".into());
         }
         let crypto_policy = crate::security_config::TopicCryptoPolicy::for_topic(topic_name)?;
@@ -330,13 +366,14 @@ impl Session {
             .entry(topic_hash)
             .or_default() += 1;
         let gid = self.next_endpoint_gid("pub", topic_hash);
-        self.graph_cache.register_publisher(
+        self.graph_cache.register_publisher_with_dds(
             topic_hash,
             topic_name,
             topic_type,
             self.node_id,
             *qos,
             gid,
+            dds,
         );
         self.add_published_topic(topic_hash);
         self.register_published_topic_with_daemon_gid(topic_hash, topic_name, topic_type, qos, gid);
@@ -538,11 +575,30 @@ impl Session {
         publisher_gid: [u8; 16],
         sample_tags: Option<&[(String, String)]>,
     ) -> Result<u64, String> {
-        if !self.acl_allows(AclDirection::Publish, topic_hash) {
-            return Err("access denied".into());
-        }
+        let mut metadata = self.publisher_metadata_for_gid(topic_hash, publisher_gid)?;
         if let Some(tags) = sample_tags {
             if !tags.is_empty() {
+                let cached_label = self
+                    .topic_name_cache
+                    .read()
+                    .unwrap()
+                    .get(&topic_hash)
+                    .cloned();
+                if cached_label
+                    .as_deref()
+                    .is_some_and(super::is_service_topic_metadata)
+                {
+                    return Err(
+                        "per-sample DDS data tags are not supported for service request/reply topics; local topic publishers only"
+                            .into(),
+                    );
+                }
+                if !self.publishers.lock().unwrap().contains_key(&topic_hash) {
+                    return Err(
+                        "per-sample DDS data tags require a local topic publisher; services and remote/broker transports are not supported"
+                            .into(),
+                    );
+                }
                 // Per-sample tags are currently carried only by the local SHM
                 // ring. Local-only publication is allowed even in gateway
                 // sessions (broker wake word/transport present) when no remote
@@ -554,30 +610,40 @@ impl Session {
                             .into(),
                     );
                 }
-            }
-            let mut map: HashMap<String, String> = tags
-                .iter()
-                .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
-                .collect();
-            if map.len() != tags.len() {
-                return Err("duplicate per-sample DDS data tag name".into());
-            }
-            if map.is_empty() {
-                map = crate::security_config::dds_data_tags();
-            }
-            if let Some(policy) = self.security_policy() {
-                let topic_name = self
-                    .topic_name_cache
-                    .read()
-                    .unwrap()
-                    .get(&topic_hash)
-                    .cloned()
-                    .unwrap_or_else(|| format!("{:x}", topic_hash));
-                let dds_topic = crate::security_config::dds_topic_name(&topic_name);
-                if !policy.allows_dds_with_sample_tags(&dds_topic, AclDirection::Publish, &map) {
-                    return Err("access denied by per-sample DDS data tags".into());
+                let mut sample_map: HashMap<String, String> = HashMap::new();
+                for (name, value) in tags {
+                    let name = name.trim().to_string();
+                    let value = value.trim().to_string();
+                    if sample_map.insert(name, value).is_some() {
+                        return Err("duplicate per-sample DDS data tag name".into());
+                    }
                 }
+                // Per-sample tags extend static endpoint tags; a per-sample
+                // tag with the same name overrides the endpoint value for
+                // this sample's authorization decision.
+                for (name, value) in sample_map {
+                    metadata.data_tags.insert(name, value);
+                }
+                if !self.acl_allows_with_dds(AclDirection::Publish, topic_hash, &metadata) {
+                    if let Some(policy) = self.security_policy() {
+                        let dds_topic =
+                            self.dds_topic_label(topic_hash, &format!("{:x}", topic_hash));
+                        if !policy.allows_dds_with_context(
+                            &dds_topic,
+                            AclDirection::Publish,
+                            &metadata.partitions,
+                            &metadata.data_tags,
+                        ) {
+                            return Err("access denied by per-sample DDS data tags".into());
+                        }
+                    }
+                    return Err("access denied".into());
+                }
+            } else if !self.acl_allows_with_dds(AclDirection::Publish, topic_hash, &metadata) {
+                return Err("access denied".into());
             }
+        } else if !self.acl_allows_with_dds(AclDirection::Publish, topic_hash, &metadata) {
+            return Err("access denied".into());
         }
         let mut budget_exceeded = false;
         {

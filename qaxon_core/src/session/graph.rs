@@ -1,12 +1,14 @@
 use super::{Session, TopicEndpointInfo};
+use crate::daemon::discovery_shm::MAX_TOPIC_TYPE_LEN;
+use crate::types::*;
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
-fn local_dds_partitions() -> Vec<String> {
-    crate::security_config::dds_partitions()
-}
-
-fn local_dds_data_tags() -> Vec<(String, String)> {
-    let mut tags: Vec<(String, String)> = crate::security_config::dds_data_tags()
-        .into_iter()
+fn dds_data_tags_sorted(tags: &HashMap<String, String>) -> Vec<(String, String)> {
+    let mut tags: Vec<(String, String)> = tags
+        .iter()
+        .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
     tags.sort_by(|left, right| left.0.cmp(&right.0));
     tags
@@ -17,11 +19,6 @@ fn entry_dds_data_tags(entry: &crate::daemon::discovery_shm::TopicEntry) -> Vec<
     tags.sort_by(|left, right| left.0.cmp(&right.0));
     tags
 }
-use crate::daemon::discovery_shm::MAX_TOPIC_TYPE_LEN;
-use crate::types::*;
-use std::collections::HashMap;
-use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
 
 const DEFAULT_GRAPH_DISCOVERY_WAIT_MS: u64 = 3000;
 const GRAPH_DISCOVERY_POLL_MS: u64 = 50;
@@ -115,7 +112,7 @@ impl Session {
                 continue;
             }
             for topic_entry in &entry.published_topics[..entry.pub_count as usize] {
-                if !Self::topic_entry_matches_partition(topic_entry) {
+                if !self.topic_entry_matches_partition(topic_entry) {
                     continue;
                 }
                 let name_end = topic_entry
@@ -129,7 +126,7 @@ impl Session {
                 }
             }
             for topic_entry in &entry.subscribed_topics[..entry.sub_count as usize] {
-                if !Self::topic_entry_matches_partition(topic_entry) {
+                if !self.topic_entry_matches_partition(topic_entry) {
                     continue;
                 }
                 let name_end = topic_entry
@@ -212,7 +209,7 @@ impl Session {
             && Self::normalize_graph_namespace(ns) == Self::normalize_graph_namespace(want_ns)
     }
 
-    fn topic_entry_matches_partition(te: &crate::daemon::discovery_shm::TopicEntry) -> bool {
+    fn topic_entry_matches_partition(&self, te: &crate::daemon::discovery_shm::TopicEntry) -> bool {
         let name = fixed_cstr(&te.topic_name, "");
         if name.is_empty() {
             return false;
@@ -221,10 +218,34 @@ impl Session {
         // least one partition name (the same intersection semantics used by
         // the discovery daemon's `topic_entry_qos_compatible`), and the stored
         // per-endpoint metadata must agree with the topic hash.
-        let local_partitions = crate::security_config::dds_partitions();
         let entry_partitions = te.dds_partition_list();
-        if !crate::security_config::dds_partition_lists_match(&entry_partitions, &local_partitions)
+        let mut local_endpoint_partitions: Vec<Vec<String>> = Vec::new();
         {
+            let pubs = self.graph_cache.local_publishers.read().unwrap();
+            for entity in pubs.values().flatten() {
+                local_endpoint_partitions.push(entity.dds.partitions.clone());
+            }
+        }
+        {
+            let subs = self.graph_cache.local_subscriptions.read().unwrap();
+            for entity in subs.values().flatten() {
+                local_endpoint_partitions.push(entity.dds.partitions.clone());
+            }
+        }
+        let partition_matches = if local_endpoint_partitions.is_empty() {
+            let session_partitions = self
+                .dds_partition_qos()
+                .unwrap_or_else(|_| vec![crate::security_config::QAXON_DDS_PARTITION.to_string()]);
+            crate::security_config::dds_partition_lists_match(
+                &entry_partitions,
+                &session_partitions,
+            )
+        } else {
+            local_endpoint_partitions.iter().any(|partitions| {
+                crate::security_config::dds_partition_lists_match(&entry_partitions, partitions)
+            })
+        };
+        if !partition_matches {
             return false;
         }
         if let Some(service) = name.strip_prefix(super::SERVICE_REQUEST_PREFIX) {
@@ -464,7 +485,7 @@ impl Session {
                                 .iter(),
                         )
                     {
-                        if !Self::topic_entry_matches_partition(topic_entry) {
+                        if !self.topic_entry_matches_partition(topic_entry) {
                             continue;
                         }
                         let name_end = topic_entry
@@ -547,7 +568,7 @@ impl Session {
                         .iter()
                         .chain(entry.subscribed_topics[..entry.sub_count as usize].iter())
                     {
-                        if !Self::topic_entry_matches_partition(topic_entry) {
+                        if !self.topic_entry_matches_partition(topic_entry) {
                             continue;
                         }
                         let name_end = topic_entry
@@ -608,7 +629,7 @@ impl Session {
                         continue;
                     }
                     for te in &entry.published_topics[..entry.pub_count as usize] {
-                        if !Self::topic_entry_matches_partition(te) {
+                        if !self.topic_entry_matches_partition(te) {
                             continue;
                         }
                         let name_end = te
@@ -788,7 +809,7 @@ impl Session {
                     continue;
                 }
                 for te in &entry.published_topics[..entry.pub_count as usize] {
-                    if !Self::topic_entry_matches_partition(te) {
+                    if !self.topic_entry_matches_partition(te) {
                         continue;
                     }
                     let name_end = te
@@ -841,7 +862,7 @@ impl Session {
                     continue;
                 }
                 for te in &entry.published_topics[..entry.pub_count as usize] {
-                    if !Self::topic_entry_matches_partition(te) {
+                    if !self.topic_entry_matches_partition(te) {
                         continue;
                     }
                     let name_end = te
@@ -909,7 +930,7 @@ impl Session {
                     continue;
                 }
                 for te in &entry.published_topics[..entry.pub_count as usize] {
-                    if !Self::topic_entry_matches_partition(te) {
+                    if !self.topic_entry_matches_partition(te) {
                         continue;
                     }
                     let name_end = te
@@ -984,7 +1005,7 @@ impl Session {
                 for te in &entry.published_topics[..entry.pub_count as usize] {
                     if !Self::topic_entry_owner_matches(
                         te, entry_name, entry_ns, node_name, node_ns,
-                    ) || !Self::topic_entry_matches_partition(te)
+                    ) || !self.topic_entry_matches_partition(te)
                     {
                         continue;
                     }
@@ -1073,7 +1094,7 @@ impl Session {
                 for te in &entry.subscribed_topics[..entry.sub_count as usize] {
                     if !Self::topic_entry_owner_matches(
                         te, entry_name, entry_ns, node_name, node_ns,
-                    ) || !Self::topic_entry_matches_partition(te)
+                    ) || !self.topic_entry_matches_partition(te)
                     {
                         continue;
                     }
@@ -1161,7 +1182,7 @@ impl Session {
                 for te in &entry.subscribed_topics[..entry.sub_count as usize] {
                     if !Self::topic_entry_owner_matches(
                         te, entry_name, entry_ns, node_name, node_ns,
-                    ) || !Self::topic_entry_matches_partition(te)
+                    ) || !self.topic_entry_matches_partition(te)
                     {
                         continue;
                     }
@@ -1250,7 +1271,7 @@ impl Session {
                 for te in &entry.published_topics[..entry.pub_count as usize] {
                     if !Self::topic_entry_owner_matches(
                         te, entry_name, entry_ns, node_name, node_ns,
-                    ) || !Self::topic_entry_matches_partition(te)
+                    ) || !self.topic_entry_matches_partition(te)
                     {
                         continue;
                     }
@@ -1312,8 +1333,8 @@ impl Session {
                 gid: e.gid,
                 qos: e.qos,
                 transport_kind: "qaxon".to_string(),
-                partitions: local_dds_partitions(),
-                data_tags: local_dds_data_tags(),
+                partitions: e.dds.partitions.clone(),
+                data_tags: dds_data_tags_sorted(&e.dds.data_tags),
             });
         }
         drop(pubs);
@@ -1451,8 +1472,8 @@ impl Session {
                 gid: e.gid,
                 qos: e.qos,
                 transport_kind: "qaxon".to_string(),
-                partitions: local_dds_partitions(),
-                data_tags: local_dds_data_tags(),
+                partitions: e.dds.partitions.clone(),
+                data_tags: dds_data_tags_sorted(&e.dds.data_tags),
             });
         }
         drop(subs);

@@ -964,6 +964,35 @@ pub extern "C" fn qaxon_session_get_publishers_info(
 
 /// Get subscription endpoint info for a topic (serialized).
 ///
+/// Get the endpoint GID for a subscription reader token.
+#[no_mangle]
+pub extern "C" fn qaxon_session_subscription_gid_for_reader(
+    session_id: u64,
+    topic_name: *const c_char,
+    reader_token: u64,
+    gid_out: *mut u8,
+) -> i32 {
+    if topic_name.is_null() || gid_out.is_null() {
+        return -1;
+    }
+    let Ok(topic) = (unsafe { CStr::from_ptr(topic_name) }).to_str() else {
+        return -1;
+    };
+    match with_session(session_id, |s| {
+        if let Some(gid) = s.subscription_gid_for_reader(topic, reader_token) {
+            unsafe {
+                std::ptr::copy_nonoverlapping(gid.as_ptr(), gid_out, 16);
+            }
+            Ok(())
+        } else {
+            Err("no subscription".into())
+        }
+    }) {
+        Ok(_) => 0,
+        Err(_) => -1,
+    }
+}
+
 /// Same record format as `qaxon_session_get_publishers_info`.
 ///
 /// # Safety

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64};
 
 pub use crate::qos::*;
@@ -76,6 +77,22 @@ pub fn make_gid_with_seq(prefix: &str, node_id: u64, topic_hash: u64, seq: u64) 
     ((high as u128) << 64 | low as u128).to_le_bytes()
 }
 
+/// Per-endpoint DDS partition and static data-tag metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DdsEndpointMetadata {
+    pub partitions: Vec<String>,
+    pub data_tags: HashMap<String, String>,
+}
+
+impl Default for DdsEndpointMetadata {
+    fn default() -> Self {
+        Self {
+            partitions: vec![String::new()],
+            data_tags: HashMap::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PublisherEntity {
     pub topic_name: String,
@@ -86,6 +103,7 @@ pub struct PublisherEntity {
     pub node_namespace: String,
     pub qos: QosProfile,
     pub gid: [u8; 16],
+    pub dds: DdsEndpointMetadata,
 }
 
 #[derive(Debug, Clone)]
@@ -98,6 +116,7 @@ pub struct SubscriptionEntity {
     pub node_namespace: String,
     pub qos: QosProfile,
     pub gid: [u8; 16],
+    pub dds: DdsEndpointMetadata,
 }
 
 #[derive(Debug, Clone)]
@@ -407,6 +426,12 @@ mod tests {
 
     #[test]
     fn test_entity_types() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(
+            std::mem::size_of::<SlotMeta>(),
+            432,
+            "layout v8 per-slot metadata budget is documented as 432 bytes"
+        );
         let pub_entity = PublisherEntity {
             topic_name: "/cmd_vel".to_string(),
             topic_type: "geometry_msgs/msg/Twist".to_string(),
@@ -416,6 +441,7 @@ mod tests {
             node_namespace: "/".to_string(),
             qos: QosProfile::default_sensor(),
             gid: [0u8; 16],
+            dds: DdsEndpointMetadata::default(),
         };
         assert_eq!(pub_entity.topic_name, "/cmd_vel");
         assert_eq!(pub_entity.topic_type, "geometry_msgs/msg/Twist");
@@ -430,6 +456,7 @@ mod tests {
             node_namespace: "/nav".to_string(),
             qos: QosProfile::default_sensor(),
             gid: [0u8; 16],
+            dds: DdsEndpointMetadata::default(),
         };
         assert_eq!(sub_entity.node_id, 43);
         assert_eq!(sub_entity.node_name, "odom_node");

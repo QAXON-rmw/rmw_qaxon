@@ -99,18 +99,29 @@ shared-memory protection. The exact claims and residual limits are documented in
   enclaves), and local SHM ring attach (creator and attacher). Named DDS
   partitions (`QAXON_DDS_PARTITION`) are enforced against `<partitions>` and
   mixed into topic/service hashes, with `QAXON_DDS_DYNAMIC_PARTITIONS=1` giving
-  stable hashes and live runtime partition matching/update APIs; static
-  `<data_tags>` (`QAXON_DDS_DATA_TAGS`) and per-sample tags
-  (`publish_with_tags`/C ABI, stored encrypted/authenticated in SHM and
-  rechecked on take) are evaluated against permissions using metadata
-  propagated in `QXSYNC03` graph sync (and exposed through graph RPC endpoint
-  info); per-topic selective SHM cryptography (`QAXON_DDS_TOPIC_CRYPTO` with
-  per-topic derived keys, AES-256-GCM/ChaCha20/HMAC-sign/explicit plaintext) is
-  validated against governance protection requirements; governance protection
+  stable hashes and per-session/per-endpoint runtime partition/data-tag
+  metadata updates (no process-global dynamic override) with immediate daemon
+  re-sync and C ABI getters/setters; static `<data_tags>`
+  (`QAXON_DDS_DATA_TAGS`) and per-sample tags (`publish_with_tags`/C ABI,
+  stored encrypted/authenticated in SHM and rechecked on take) extend each other
+  (per-sample same-name override) and are evaluated against permissions using
+  metadata propagated in `QXSYNC03` graph sync (and exposed through graph RPC
+  endpoint info); per-sample tags fail closed on remote/broker transports and
+  service request/reply topics; per-topic selective SHM cryptography
+  (`QAXON_DDS_TOPIC_CRYPTO` matching ROS and DDS `rt*`/`rq*`/`rr*` patterns,
+  separate service request/reply policies and keys, per-topic derived keys,
+  AES-256-GCM/ChaCha20/128-bit-truncated-HMAC-SHA256/explicit plaintext, plus
+  explicit ring recreation after key/policy rotation) is validated against
+  governance protection requirements; governance protection
   kinds (domain and topic metadata, liveliness, readability, topic/data kinds,
   read/write access-control flags) are parsed and fail closed when unavailable,
   with conservative multi-rule combination and unknown XML element rejection.
-  Legacy QAXON ACL environment variables layer on top.
+  Legacy QAXON ACL environment variables layer on top. Per-sample tags, dynamic
+  partition/data-tag QoS, and per-topic crypto introspection are documented as
+  Rust/C-ABI-only QAXON extensions, not standard rmw C++ APIs. SHM layout v8
+  `SlotMeta` overhead is 432 bytes/slot (256-byte per-sample tag block); this
+  was assessed as acceptable for current depths/payloads with a sidecar
+  considered only for future very deep, tiny-payload rings.
 - **Local SHM protection.** Payload spans, creator enclave/direction metadata
   (layout v8), per-slot timestamps/source QoS/GIDs, and per-sample data tags
   are sealed with ChaCha20-Poly1305/AES-256-GCM (or HMAC-authenticated/plaintext
@@ -160,9 +171,11 @@ shared-memory protection. The exact claims and residual limits are documented in
   signatures, TLS/keystore inotify reload, periodic reauthentication,
   authenticated QKD control datagrams, SHM metadata/encrypted-key equivalence,
   nested/array `%N` content filters, per-subscription QoS, multi-node discovery
-  slots, and single-execution multi-server services. Jazzy CI adds privileged
-  two-host functional and mTLS/CRL/OCSP/HELLO validation in isolated
-  namespaces.
+  slots, single-execution multi-server services, per-endpoint dynamic DDS
+  partitions with daemon re-sync/C ABI getters, signed-keystore per-sample data
+  tags, service request/reply crypto domains, and ring recreation after key
+  rotation. Jazzy CI adds privileged two-host functional and
+  mTLS/CRL/OCSP/HELLO validation in isolated namespaces.
 
 ## Remaining work and non-goals
 

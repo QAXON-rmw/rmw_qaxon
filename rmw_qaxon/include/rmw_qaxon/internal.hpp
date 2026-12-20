@@ -255,6 +255,47 @@ extern int64_t qaxon_session_publish_with_gid(uint64_t session_id,
                                               const uint8_t *publisher_gid,
                                               const uint8_t *data,
                                               uint32_t len);
+/* QAXON Rust/C-ABI DDS extensions (not part of standard ROS 2 QoS). */
+extern int64_t qaxon_session_publish_with_tags(uint64_t session_id,
+                                               const char *topic,
+                                               const uint8_t *publisher_gid,
+                                               const uint8_t *data,
+                                               uint32_t len,
+                                               const char *tags);
+extern char *qaxon_session_sample_data_tags(uint64_t session_id,
+                                            const char *topic_name, uint64_t seq);
+extern int32_t qaxon_session_set_dds_partition_qos(uint64_t session_id,
+                                                   const char *partitions);
+extern int32_t qaxon_session_set_dds_data_tags_qos(uint64_t session_id,
+                                                   const char *tags);
+extern char *qaxon_session_get_dds_partition_qos(uint64_t session_id);
+extern char *qaxon_session_get_dds_data_tags_qos(uint64_t session_id);
+extern int32_t qaxon_session_set_publisher_dds_partition_qos(
+    uint64_t session_id, const char *topic_name, const uint8_t *publisher_gid,
+    const char *partitions);
+extern int32_t qaxon_session_set_publisher_dds_data_tags_qos(
+    uint64_t session_id, const char *topic_name, const uint8_t *publisher_gid,
+    const char *tags);
+extern int32_t qaxon_session_set_subscription_dds_partition_qos(
+    uint64_t session_id, const char *topic_name,
+    const uint8_t *subscription_gid, const char *partitions);
+extern int32_t qaxon_session_set_subscription_dds_data_tags_qos(
+    uint64_t session_id, const char *topic_name,
+    const uint8_t *subscription_gid, const char *tags);
+extern char *qaxon_session_get_publisher_dds_partition_qos(
+    uint64_t session_id, const char *topic_name, const uint8_t *publisher_gid);
+extern char *qaxon_session_get_publisher_dds_data_tags_qos(
+    uint64_t session_id, const char *topic_name, const uint8_t *publisher_gid);
+extern char *qaxon_session_get_subscription_dds_partition_qos(
+    uint64_t session_id, const char *topic_name,
+    const uint8_t *subscription_gid);
+extern char *qaxon_session_get_subscription_dds_data_tags_qos(
+    uint64_t session_id, const char *topic_name,
+    const uint8_t *subscription_gid);
+extern int32_t qaxon_session_recreate_topic_ring_qos(uint64_t session_id,
+                                                     const char *topic_name);
+extern int32_t qaxon_session_recreate_service_ring_qos(uint64_t session_id,
+                                                       uint64_t service_id);
 extern int32_t
 qaxon_session_publish_direct(uint64_t session_id, const char *topic,
                              const uint8_t *publisher_gid, uint32_t max_len,
@@ -543,6 +584,9 @@ extern int32_t qaxon_session_publisher_gid(uint64_t session_id,
 extern int32_t qaxon_session_subscription_gid(uint64_t session_id,
                                               const char *topic_name,
                                               uint8_t *gid_out);
+extern int32_t qaxon_session_subscription_gid_for_reader(
+    uint64_t session_id, const char *topic_name, uint64_t reader_token,
+    uint8_t *gid_out);
 extern int32_t qaxon_session_client_gid(uint64_t session_id,
                                         const char *service_name,
                                         uint8_t *gid_out);

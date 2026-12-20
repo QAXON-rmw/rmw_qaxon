@@ -625,6 +625,7 @@ impl Session {
         topic_type: &str,
         qos: &QosProfile,
         gid: [u8; 16],
+        dds: &crate::types::DdsEndpointMetadata,
     ) -> crate::daemon::discovery_shm::TopicEntry {
         use crate::daemon::discovery_shm::{
             MAX_NODE_NAME_LEN, MAX_NODE_NS_LEN, MAX_TOPIC_NAME_LEN, MAX_TOPIC_TYPE_LEN,
@@ -681,11 +682,11 @@ impl Session {
             gid,
             ..Default::default()
         };
-        if let Err(error) = entry.set_dds_partitions(&crate::security_config::dds_partitions()) {
+        if let Err(error) = entry.set_dds_partitions(&dds.partitions) {
             eprintln!("[rmw_qaxon] endpoint DDS partition metadata omitted (fail closed): {error}");
             entry.clear_dds_metadata();
         }
-        if let Err(error) = entry.set_dds_data_tags(&crate::security_config::dds_data_tags()) {
+        if let Err(error) = entry.set_dds_data_tags(&dds.data_tags) {
             eprintln!("[rmw_qaxon] endpoint DDS data-tag metadata omitted (fail closed): {error}");
             entry.clear_dds_metadata();
         }
@@ -814,7 +815,12 @@ impl Session {
             );
             return;
         };
-        let entry = self.daemon_topic_entry(topic_hash, topic_name, topic_type, qos, gid);
+        let dds = self
+            .graph_cache
+            .publisher_dds(topic_hash, gid)
+            .or_else(|| self.default_dds_metadata().ok())
+            .unwrap_or_default();
+        let entry = self.daemon_topic_entry(topic_hash, topic_name, topic_type, qos, gid, &dds);
         {
             let table = shm.node_table_mut();
             let target = &mut table[slot];
@@ -862,7 +868,12 @@ impl Session {
             );
             return;
         };
-        let entry = self.daemon_topic_entry(topic_hash, topic_name, topic_type, qos, gid);
+        let dds = self
+            .graph_cache
+            .subscription_dds(topic_hash, gid)
+            .or_else(|| self.default_dds_metadata().ok())
+            .unwrap_or_default();
+        let entry = self.daemon_topic_entry(topic_hash, topic_name, topic_type, qos, gid, &dds);
         {
             let table = shm.node_table_mut();
             let target = &mut table[slot];

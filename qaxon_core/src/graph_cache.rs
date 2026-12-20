@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
 use crate::types::{
-    ClientEntity, NodeId, PublisherEntity, QosProfile, ServiceEntity, ServiceId,
-    SubscriptionEntity, TopicHash,
+    ClientEntity, DdsEndpointMetadata, NodeId, PublisherEntity, QosProfile, ServiceEntity,
+    ServiceId, SubscriptionEntity, TopicHash,
 };
 
 pub struct GraphCache {
@@ -51,6 +51,31 @@ impl GraphCache {
         qos: QosProfile,
         gid: [u8; 16],
     ) {
+        self.register_publisher_with_dds(
+            topic_hash,
+            topic_name,
+            topic_type,
+            node_id,
+            qos,
+            gid,
+            DdsEndpointMetadata {
+                partitions: crate::security_config::dds_partitions(),
+                data_tags: crate::security_config::dds_data_tags(),
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_publisher_with_dds(
+        &self,
+        topic_hash: TopicHash,
+        topic_name: &str,
+        topic_type: &str,
+        node_id: NodeId,
+        qos: QosProfile,
+        gid: [u8; 16],
+        dds: DdsEndpointMetadata,
+    ) {
         let entity = PublisherEntity {
             topic_name: topic_name.to_string(),
             topic_type: topic_type.to_string(),
@@ -60,6 +85,7 @@ impl GraphCache {
             node_namespace: self.node_namespace.read().unwrap().clone(),
             qos,
             gid,
+            dds,
         };
         let mut map = self.local_publishers.write().unwrap();
         // Several endpoints may publish on one topic; keep every registration
@@ -99,6 +125,31 @@ impl GraphCache {
         qos: QosProfile,
         gid: [u8; 16],
     ) {
+        self.register_subscription_with_dds(
+            topic_hash,
+            topic_name,
+            topic_type,
+            node_id,
+            qos,
+            gid,
+            DdsEndpointMetadata {
+                partitions: crate::security_config::dds_partitions(),
+                data_tags: crate::security_config::dds_data_tags(),
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_subscription_with_dds(
+        &self,
+        topic_hash: TopicHash,
+        topic_name: &str,
+        topic_type: &str,
+        node_id: NodeId,
+        qos: QosProfile,
+        gid: [u8; 16],
+        dds: DdsEndpointMetadata,
+    ) {
         let entity = SubscriptionEntity {
             topic_name: topic_name.to_string(),
             topic_type: topic_type.to_string(),
@@ -108,6 +159,7 @@ impl GraphCache {
             node_namespace: self.node_namespace.read().unwrap().clone(),
             qos,
             gid,
+            dds,
         };
         let mut map = self.local_subscriptions.write().unwrap();
         // Several endpoints may subscribe to one topic; keep every
@@ -115,6 +167,61 @@ impl GraphCache {
         map.entry(topic_hash).or_default().push(entity);
         drop(map);
         self.bump();
+    }
+
+    /// Update one local publisher endpoint's DDS metadata by GID. Returns the
+    /// previous metadata, or `None` when no matching endpoint exists.
+    pub fn update_publisher_dds(
+        &self,
+        topic_hash: TopicHash,
+        gid: [u8; 16],
+        dds: DdsEndpointMetadata,
+    ) -> Option<DdsEndpointMetadata> {
+        let mut map = self.local_publishers.write().unwrap();
+        let entity = map
+            .get_mut(&topic_hash)?
+            .iter_mut()
+            .find(|entity| entity.gid == gid)?;
+        Some(std::mem::replace(&mut entity.dds, dds))
+    }
+
+    /// Update one local subscription endpoint's DDS metadata by GID.
+    pub fn update_subscription_dds(
+        &self,
+        topic_hash: TopicHash,
+        gid: [u8; 16],
+        dds: DdsEndpointMetadata,
+    ) -> Option<DdsEndpointMetadata> {
+        let mut map = self.local_subscriptions.write().unwrap();
+        let entity = map
+            .get_mut(&topic_hash)?
+            .iter_mut()
+            .find(|entity| entity.gid == gid)?;
+        Some(std::mem::replace(&mut entity.dds, dds))
+    }
+
+    pub fn publisher_dds(
+        &self,
+        topic_hash: TopicHash,
+        gid: [u8; 16],
+    ) -> Option<DdsEndpointMetadata> {
+        let map = self.local_publishers.read().unwrap();
+        map.get(&topic_hash)?
+            .iter()
+            .find(|entity| entity.gid == gid)
+            .map(|entity| entity.dds.clone())
+    }
+
+    pub fn subscription_dds(
+        &self,
+        topic_hash: TopicHash,
+        gid: [u8; 16],
+    ) -> Option<DdsEndpointMetadata> {
+        let map = self.local_subscriptions.read().unwrap();
+        map.get(&topic_hash)?
+            .iter()
+            .find(|entity| entity.gid == gid)
+            .map(|entity| entity.dds.clone())
     }
 
     pub fn register_service(

@@ -80,8 +80,14 @@ impl Session {
         qos: &QosProfile,
         register_reader: bool,
     ) -> Result<(SubscriptionHandle, u64), String> {
-        crate::security_config::validate_endpoint_dds_metadata()?;
-        if !self.acl_allows_topic_name(AclDirection::Subscribe, topic_name, topic_hash) {
+        let dds = self.default_dds_metadata()?;
+        Self::validate_dds_metadata_shape(&dds)?;
+        if !self.acl_allows_topic_name_with_dds(
+            AclDirection::Subscribe,
+            topic_name,
+            topic_hash,
+            &dds,
+        ) {
             return Err("access denied".into());
         }
         let crypto_policy = crate::security_config::TopicCryptoPolicy::for_topic(topic_name)?;
@@ -137,13 +143,14 @@ impl Session {
                 .insert(topic_hash, pubsub.clone());
         }
         let gid = self.next_endpoint_gid("sub", topic_hash);
-        self.graph_cache.register_subscription(
+        self.graph_cache.register_subscription_with_dds(
             topic_hash,
             topic_name,
             topic_type,
             self.node_id,
             *qos,
             gid,
+            dds,
         );
         let eventfd = pubsub.event_fd();
         let initial_seq = if qos.durability == crate::types::Durability::TransientLocal {
@@ -194,6 +201,10 @@ impl Session {
                 .lock()
                 .unwrap()
                 .insert((topic_hash, reader_token), RemoteQos::from_qos_profile(qos));
+            self.subscription_reader_gids
+                .lock()
+                .unwrap()
+                .insert((topic_hash, reader_token), gid);
         }
         let handle = SubscriptionHandle {
             topic_hash,
@@ -313,6 +324,10 @@ impl Session {
             .lock()
             .unwrap()
             .retain(|(topic, _), _| *topic != topic_hash);
+        self.subscription_reader_gids
+            .lock()
+            .unwrap()
+            .retain(|(topic, _), _| *topic != topic_hash);
         self.content_filters.lock().unwrap().remove(&topic_hash);
         self.graph_cache
             .local_subscriptions
@@ -345,25 +360,20 @@ impl Session {
         &self,
         topic_hash: TopicHash,
         direction: AclDirection,
+        metadata: &crate::types::DdsEndpointMetadata,
         tags: &[(String, String)],
     ) -> Result<(), String> {
         let Some(policy) = self.security_policy() else {
             return Ok(());
         };
-        let map: HashMap<String, String> = if tags.is_empty() {
-            crate::security_config::dds_data_tags()
-        } else {
-            tags.iter().cloned().collect()
-        };
-        let topic_name = self
-            .topic_name_cache
-            .read()
-            .unwrap()
-            .get(&topic_hash)
-            .cloned()
-            .unwrap_or_else(|| format!("{:x}", topic_hash));
-        let dds_topic = crate::security_config::dds_topic_name(&topic_name);
-        if policy.allows_dds_with_sample_tags(&dds_topic, direction, &map) {
+        // Per-sample tags extend the endpoint's static tags; same-name
+        // per-sample values override the static value for this sample.
+        let mut map = metadata.data_tags.clone();
+        for (name, value) in tags {
+            map.insert(name.trim().to_string(), value.trim().to_string());
+        }
+        let dds_topic = self.dds_topic_label(topic_hash, &format!("{:x}", topic_hash));
+        if policy.allows_dds_with_context(&dds_topic, direction, &metadata.partitions, &map) {
             Ok(())
         } else {
             Err("access denied by per-sample DDS data tags".into())
@@ -375,11 +385,32 @@ impl Session {
         topic_hash: TopicHash,
         seq: u64,
         pubsub: &LocalPubSub,
+        reader_token: u64,
     ) -> Result<(), String> {
+        let metadata = self.subscription_metadata_for_reader(topic_hash, reader_token)?;
+        let publisher_gid = pubsub
+            .publisher_gids
+            .lock()
+            .unwrap()
+            .get(&seq)
+            .copied()
+            .or_else(|| pubsub.source_gid_at(seq));
+        if let Some(publisher_gid) = publisher_gid {
+            if let Some(publisher_partitions) =
+                self.publisher_partitions_for_gid(topic_hash, publisher_gid)
+            {
+                if !crate::security_config::dds_partition_lists_match(
+                    &publisher_partitions,
+                    &metadata.partitions,
+                ) {
+                    return Err("DDS partition mismatch".into());
+                }
+            }
+        }
         let tags = pubsub
             .sample_data_tags(seq)
             .map_err(|error| error.to_string())?;
-        self.enforce_sample_data_tags_map(topic_hash, AclDirection::Subscribe, &tags)
+        self.enforce_sample_data_tags_map(topic_hash, AclDirection::Subscribe, &metadata, &tags)
     }
 
     /// Receive a message from the given topic by sequence number.
@@ -397,7 +428,8 @@ impl Session {
         seq: u64,
         out: &mut [u8],
     ) -> Result<usize, String> {
-        if !self.acl_allows(AclDirection::Subscribe, topic_hash) {
+        let metadata = self.subscription_metadata_for_reader(topic_hash, 0)?;
+        if !self.acl_allows_with_dds(AclDirection::Subscribe, topic_hash, &metadata) {
             return Err("access denied".into());
         }
         let queue = self
@@ -428,7 +460,7 @@ impl Session {
             }
         }
         if let Some((size, ts)) = remote_data {
-            self.enforce_sample_data_tags_map(topic_hash, AclDirection::Subscribe, &[])?;
+            self.enforce_sample_data_tags_map(topic_hash, AclDirection::Subscribe, &metadata, &[])?;
             let qos_cache = self.subscription_qos_cache.read().unwrap();
             if let Some(rq) = qos_cache.get(&(self.node_id, topic_hash)) {
                 let qos: QosProfile = (*rq).into();
@@ -536,7 +568,7 @@ impl Session {
                 .retain(|&s, _| s >= oldest);
         }
 
-        self.enforce_sample_tags_on_take(topic_hash, seq, pubsub)?;
+        self.enforce_sample_tags_on_take(topic_hash, seq, pubsub, 0)?;
         let result = pubsub.receive(seq, out);
         if let (Ok(_), Some(ref em)) = (&result, &self.event_monitor) {
             let gid = pubsub
@@ -808,7 +840,8 @@ impl Session {
         out: &mut [u8],
         reader_token: u64,
     ) -> Result<(usize, u64, u64), String> {
-        if !self.acl_allows(AclDirection::Subscribe, topic_hash) {
+        let metadata = self.subscription_metadata_for_reader(topic_hash, reader_token)?;
+        if !self.acl_allows_with_dds(AclDirection::Subscribe, topic_hash, &metadata) {
             return Err("access denied".into());
         }
         let queue = self
@@ -843,7 +876,7 @@ impl Session {
             }
         }
         if let Some((size, actual_seq, ts)) = remote_data {
-            self.enforce_sample_data_tags_map(topic_hash, AclDirection::Subscribe, &[])?;
+            self.enforce_sample_data_tags_map(topic_hash, AclDirection::Subscribe, &metadata, &[])?;
             let c = TRACE_RECV_NEXT.fetch_add(1, Ordering::Relaxed);
             if crate::trace::enabled() || c.is_multiple_of(30) {
                 let queue_us = ts.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
@@ -985,7 +1018,7 @@ impl Session {
             }
         };
         actual_seq = start;
-        self.enforce_sample_tags_on_take(topic_hash, actual_seq, &pubsub)?;
+        self.enforce_sample_tags_on_take(topic_hash, actual_seq, &pubsub, reader_token)?;
 
         {
             if let Some(remote_qos) = self.subscription_qos_for(topic_hash, reader_token) {
@@ -1058,7 +1091,8 @@ impl Session {
     where
         F: FnMut(&[u8]) -> Result<bool, String>,
     {
-        if !self.acl_allows(AclDirection::Subscribe, topic_hash) {
+        let metadata = self.subscription_metadata_for_reader(topic_hash, reader_token)?;
+        if !self.acl_allows_with_dds(AclDirection::Subscribe, topic_hash, &metadata) {
             return Err("access denied".into());
         }
         if !super::direct_cdr_enabled()
@@ -1141,7 +1175,8 @@ impl Session {
                         }
                         return Ok(DirectTake::Skipped { next_seq });
                     }
-                    if let Err(error) = self.enforce_sample_tags_on_take(topic_hash, start, &pubsub)
+                    if let Err(error) =
+                        self.enforce_sample_tags_on_take(topic_hash, start, &pubsub, reader_token)
                     {
                         pubsub.commit_view(start, len);
                         if reader_token != 0 {
@@ -1184,7 +1219,8 @@ impl Session {
                         }
                         return Ok(DirectTake::Skipped { next_seq });
                     }
-                    if let Err(error) = self.enforce_sample_tags_on_take(topic_hash, start, &pubsub)
+                    if let Err(error) =
+                        self.enforce_sample_tags_on_take(topic_hash, start, &pubsub, reader_token)
                     {
                         pubsub.commit_view(start, size);
                         if reader_token != 0 {
@@ -1268,7 +1304,7 @@ impl Session {
             .get(&topic_hash)
             .cloned()?;
         if self
-            .enforce_sample_tags_on_take(topic_hash, seq, &pubsub)
+            .enforce_sample_tags_on_take(topic_hash, seq, &pubsub, 0)
             .is_err()
         {
             return None;
@@ -1314,6 +1350,22 @@ impl Session {
             .flatten()
             .find(|e| e.topic_hash == topic_hash)
             .map(|e| e.gid)
+    }
+
+    /// Return the endpoint GID associated with a subscription reader token,
+    /// allowing per-endpoint DDS QoS updates when several subscriptions share
+    /// one topic in a session.
+    pub fn subscription_gid_for_reader(
+        &self,
+        topic_name: &str,
+        reader_token: u64,
+    ) -> Option<[u8; 16]> {
+        let topic_hash = crate::security_config::partitioned_fxhash(topic_name);
+        self.subscription_reader_gids
+            .lock()
+            .unwrap()
+            .get(&(topic_hash, reader_token))
+            .copied()
     }
 
     /// Count the number of subscriptions for a given topic (local only).
