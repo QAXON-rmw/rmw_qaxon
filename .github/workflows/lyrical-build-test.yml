@@ -32,7 +32,6 @@ jobs:
             ros-${ROS_DISTRO}-demo-nodes-cpp \
             ros-${ROS_DISTRO}-example-interfaces \
             ros-${ROS_DISTRO}-geometry-msgs \
-            ros-${ROS_DISTRO}-action-tutorials-interfaces \
             ros-${ROS_DISTRO}-pluginlib \
             ros-${ROS_DISTRO}-rclpy \
             ros-${ROS_DISTRO}-rcutils \

@@ -630,11 +630,22 @@ def cmd_service_client(args):
     return 0
 
 
-def cmd_action_server(args):
+def fibonacci_action_type():
     try:
         from action_tutorials_interfaces.action import Fibonacci
+        return Fibonacci
     except ImportError:
-        print("ACTION_SKIP action_tutorials_interfaces unavailable", flush=True)
+        try:
+            from example_interfaces.action import Fibonacci
+            return Fibonacci
+        except ImportError:
+            return None
+
+
+def cmd_action_server(args):
+    Fibonacci = fibonacci_action_type()
+    if Fibonacci is None:
+        print("ACTION_SKIP Fibonacci action interface unavailable", flush=True)
         return 42
 
     from rclpy.action import ActionServer
@@ -668,10 +679,9 @@ def cmd_action_server(args):
 
 
 def cmd_action_client(args):
-    try:
-        from action_tutorials_interfaces.action import Fibonacci
-    except ImportError:
-        print("ACTION_SKIP action_tutorials_interfaces unavailable", flush=True)
+    Fibonacci = fibonacci_action_type()
+    if Fibonacci is None:
+        print("ACTION_SKIP Fibonacci action interface unavailable", flush=True)
         return 42
 
     from rclpy.action import ActionClient

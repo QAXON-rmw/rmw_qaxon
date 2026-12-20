@@ -729,6 +729,24 @@ impl ShmDiscovery {
         })
     }
 
+    /// Take exclusive advisory ownership of this discovery segment for a
+    /// daemon process lifetime.
+    ///
+    /// The lock is released automatically when the mapping fd closes on
+    /// process exit, so a replacement daemon can always acquire it after a
+    /// crash. Returns `false` when another live daemon already owns it.
+    pub fn try_lock_daemon(&self) -> std::io::Result<bool> {
+        let rc = unsafe { libc::flock(self.fd.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            return Ok(false);
+        }
+        Err(error)
+    }
+
     pub fn destroy(name: &str) -> std::io::Result<()> {
         let mut removed = false;
         let mut first_error = None;
@@ -1186,6 +1204,26 @@ mod tests {
         let _ = ShmDiscovery::destroy("__qaxon_test_shm_nonexist");
         let result = ShmDiscovery::open("__qaxon_test_shm_nonexist");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_try_lock_daemon_is_exclusive() {
+        let name = "__qaxon_test_daemon_owner_lock";
+        let _ = ShmDiscovery::destroy(name);
+        let first = ShmDiscovery::create(name, 4, 0).unwrap();
+        let second = ShmDiscovery::open(name).unwrap();
+        assert!(first.try_lock_daemon().unwrap());
+        assert!(
+            !second.try_lock_daemon().unwrap(),
+            "a second daemon must not acquire a live segment ownership lock"
+        );
+        drop(first);
+        assert!(
+            second.try_lock_daemon().unwrap(),
+            "ownership must release when the owning mapping closes"
+        );
+        drop(second);
+        let _ = ShmDiscovery::destroy(name);
     }
 
     #[test]

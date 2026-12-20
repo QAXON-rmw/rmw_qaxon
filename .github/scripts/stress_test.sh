@@ -181,10 +181,11 @@ result="$(python3 "$helper" service-client --service /qaxon_stress/add_two_ints 
 [[ "$result" == *"SERVICE_RESULT 15"* ]] || fail "respawned service result: $result"
 echo "  [ok] service kill-respawn"
 
-# 3) Action server kill and respawn (when action_tutorials_interfaces is installed).
+# 3) Action server kill and respawn (when a Fibonacci action interface is installed).
 echo "-- 3/13 action kill-respawn"
-if ! python3 -c "import action_tutorials_interfaces" >/dev/null 2>&1; then
-  echo "  [skip] action_tutorials_interfaces not installed"
+if ! python3 -c "from action_tutorials_interfaces.action import Fibonacci" >/dev/null 2>&1 &&
+   ! python3 -c "from example_interfaces.action import Fibonacci" >/dev/null 2>&1; then
+  echo "  [skip] Fibonacci action interface not installed"
 else
   reset_state
   act1_log="$log_dir/action1.log"

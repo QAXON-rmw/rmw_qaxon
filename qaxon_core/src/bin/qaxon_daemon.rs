@@ -2489,97 +2489,189 @@ fn main() {
     // a new segment would orphan them and force every node to restart. Only a
     // fresh/incompatible segment starts with a clean topic-ring sweep.
     let mut reused_segment = false;
-    let shm = match ShmDiscovery::open(&shm_name()) {
-        Ok(mut existing) => {
-            reused_segment = true;
-            use qaxon_core::daemon::discovery_shm::is_process_alive;
-            let old_pid = existing.header().daemon_pid;
-            let old_start = existing.header().daemon_proc_starttime;
-            if old_pid != 0 && old_pid != std::process::id() && is_process_alive(old_pid, old_start)
-            {
-                eprintln!(
-                    "qaxon_daemon: another daemon (pid {old_pid}) owns the discovery segment"
-                );
-                std::process::exit(1);
-            }
-            let old_id = existing.header().daemon_id;
-            if old_id != 0 {
-                // Keep the host identity across a crash. Peers and brokers
-                // can then update the endpoint for the same host instead of
-                // waiting for a fresh daemon id to propagate. With mTLS the
-                // identity is certificate-derived, so a different certificate
-                // must not inherit the previous host id.
-                if qaxon_core::security_config::local_daemon_id_from_tls(None)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|tls_id| tls_id != old_id)
-                {
-                    eprintln!(
-                        "qaxon_daemon: existing discovery segment belongs to a different TLS identity; remove it before starting"
-                    );
-                    std::process::exit(1);
-                }
-                node_id = old_id;
-            }
-            let mut kept = 0usize;
-            let mut cleared = 0usize;
-            for entry in existing.node_table_mut() {
-                let state = entry.state.load(std::sync::atomic::Ordering::Acquire);
-                // Preserve live local sessions, including one that was still
-                // mid-registration when the previous daemon died. Drop remote
-                // imports (the new daemon resyncs them), leaving slots, and
-                // dead processes. Leave empty slots clearable by the next
-                // claimant.
-                let keep = entry.daemon_origin == 0
-                    && state != 0
-                    && state != 3
-                    && is_process_alive(entry.pid, entry.proc_starttime)
-                    && (!qaxon_core::hardening::uid_isolation_required()
-                        || entry.pid == 0
-                        || qaxon_core::hardening::verify_peer_uid_isolation(
-                            entry.pid,
-                            "daemon restored local session",
-                        )
-                        .is_ok());
-                if keep {
-                    // Force each session to re-read matches after the restart;
-                    // remote entries are about to be re-imported.
-                    entry
-                        .response_gen
-                        .fetch_add(1, std::sync::atomic::Ordering::Release);
-                    if state == 2 {
-                        kept += 1;
+    let shm = {
+        let mut invalid_since: Option<Instant> = None;
+        let mut create_retry_since: Option<Instant> = None;
+        loop {
+            match ShmDiscovery::open(&shm_name()) {
+                Ok(mut existing) => {
+                    match existing.try_lock_daemon() {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            eprintln!(
+                                "qaxon_daemon: another daemon owns the discovery segment lock"
+                            );
+                            std::process::exit(1);
+                        }
+                        Err(error) => {
+                            eprintln!("qaxon_daemon: failed to lock discovery segment: {error}");
+                            std::process::exit(1);
+                        }
                     }
-                } else {
-                    entry.clear();
-                    cleared += 1;
+                    reused_segment = true;
+                    use qaxon_core::daemon::discovery_shm::is_process_alive;
+                    let old_pid = existing.header().daemon_pid;
+                    let old_start = existing.header().daemon_proc_starttime;
+                    if old_pid != 0
+                        && old_pid != std::process::id()
+                        && is_process_alive(old_pid, old_start)
+                    {
+                        eprintln!(
+                            "qaxon_daemon: another daemon (pid {old_pid}) owns the discovery segment"
+                        );
+                        std::process::exit(1);
+                    }
+                    let old_id = existing.header().daemon_id;
+                    if old_id != 0 {
+                        // Keep the host identity across a crash. Peers and brokers
+                        // can then update the endpoint for the same host instead of
+                        // waiting for a fresh daemon id to propagate. With mTLS the
+                        // identity is certificate-derived, so a different certificate
+                        // must not inherit the previous host id.
+                        if qaxon_core::security_config::local_daemon_id_from_tls(None)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|tls_id| tls_id != old_id)
+                        {
+                            eprintln!(
+                                "qaxon_daemon: existing discovery segment belongs to a different TLS identity; remove it before starting"
+                            );
+                            std::process::exit(1);
+                        }
+                        node_id = old_id;
+                    }
+                    let mut kept = 0usize;
+                    let mut cleared = 0usize;
+                    for entry in existing.node_table_mut() {
+                        let state = entry.state.load(std::sync::atomic::Ordering::Acquire);
+                        // Empty slots are already zero. Never clear them here: a live
+                        // session may concurrently CAS an empty slot to Claiming and
+                        // begin filling it, and zeroing it would erase that claimant.
+                        if state == 0 {
+                            continue;
+                        }
+                        // A live session may be mid-registration (Claiming/Pending)
+                        // when it encounters a restarted daemon. Let the monitor
+                        // activate the session or reclaim a genuinely dead claim with
+                        // its stuck-claim grace period instead of racing the writer.
+                        if entry.daemon_origin == 0
+                            && (state
+                                == qaxon_core::daemon::discovery_shm::SlotState::Claiming as u8
+                                || state
+                                    == qaxon_core::daemon::discovery_shm::SlotState::Pending as u8)
+                        {
+                            continue;
+                        }
+                        // Preserve live local sessions. Drop remote imports (the new
+                        // daemon resyncs them), leaving slots, and dead processes.
+                        let keep = entry.daemon_origin == 0
+                            && state != 3
+                            && is_process_alive(entry.pid, entry.proc_starttime)
+                            && (!qaxon_core::hardening::uid_isolation_required()
+                                || entry.pid == 0
+                                || qaxon_core::hardening::verify_peer_uid_isolation(
+                                    entry.pid,
+                                    "daemon restored local session",
+                                )
+                                .is_ok());
+                        if keep {
+                            // Force each session to re-read matches after the restart;
+                            // remote entries are about to be re-imported.
+                            entry
+                                .response_gen
+                                .fetch_add(1, std::sync::atomic::Ordering::Release);
+                            if state == 2 {
+                                kept += 1;
+                            }
+                        } else {
+                            entry.clear();
+                            cleared += 1;
+                        }
+                    }
+                    let pid = std::process::id();
+                    let start =
+                        qaxon_core::daemon::discovery_shm::read_proc_starttime(pid).unwrap_or(0);
+                    {
+                        let header = existing.header_mut();
+                        header.daemon_pid = pid;
+                        header.daemon_proc_starttime = start;
+                        header.daemon_id = node_id;
+                        header
+                            .generation
+                            .fetch_add(1, std::sync::atomic::Ordering::Release);
+                    }
+                    futex_wake(&existing.header().generation);
+                    eprintln!(
+                        "qaxon_daemon: reused discovery segment (kept {kept} live local node(s), cleared {cleared})"
+                    );
+                    break Arc::new(existing);
+                }
+                Err(open_error) if open_error.kind() == std::io::ErrorKind::InvalidData => {
+                    // A concurrent creator may have created the segment and not
+                    // finished initializing its header/magic yet. Give it a
+                    // bounded grace period before treating the segment as corrupt.
+                    let since = *invalid_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() < Duration::from_secs(2) {
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    cleanup_stale_topic_rings();
+                    if let Err(error) = ShmDiscovery::destroy(&shm_name()) {
+                        eprintln!(
+                            "qaxon_daemon: failed to remove invalid discovery segment: {error}"
+                        );
+                        std::process::exit(1);
+                    }
+                    invalid_since = None;
+                }
+                Err(_open_error) => {
+                    // Create without first unlinking anything: another daemon
+                    // may have created a live segment between our open attempt
+                    // and this create. O_EXCL arbitrates; on EEXIST retry open
+                    // and reuse/respect the winner instead of splitting sessions
+                    // across two segments.
+                    match ShmDiscovery::create(
+                        &shm_name(),
+                        MAX_NODES as u32,
+                        MAX_TOPICS_PER_NODE as u32,
+                    ) {
+                        Ok(mut created) => {
+                            match created.try_lock_daemon() {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    eprintln!(
+                                        "qaxon_daemon: another daemon owns the new discovery segment"
+                                    );
+                                    std::process::exit(1);
+                                }
+                                Err(error) => {
+                                    eprintln!(
+                                        "qaxon_daemon: failed to lock new discovery segment: {error}"
+                                    );
+                                    std::process::exit(1);
+                                }
+                            }
+                            cleanup_stale_topic_rings();
+                            created.header_mut().daemon_id = node_id;
+                            break Arc::new(created);
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                            let since = *create_retry_since.get_or_insert_with(Instant::now);
+                            if since.elapsed() > Duration::from_secs(5) {
+                                eprintln!(
+                                    "qaxon_daemon: discovery segment stayed busy during startup: {error}"
+                                );
+                                std::process::exit(1);
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(error) => {
+                            eprintln!("qaxon_daemon: failed to create discovery SHM: {error}");
+                            std::process::exit(1);
+                        }
+                    }
                 }
             }
-            let pid = std::process::id();
-            let start = qaxon_core::daemon::discovery_shm::read_proc_starttime(pid).unwrap_or(0);
-            {
-                let header = existing.header_mut();
-                header.daemon_pid = pid;
-                header.daemon_proc_starttime = start;
-                header.daemon_id = node_id;
-                header
-                    .generation
-                    .fetch_add(1, std::sync::atomic::Ordering::Release);
-            }
-            futex_wake(&existing.header().generation);
-            eprintln!(
-                "qaxon_daemon: reused discovery segment (kept {kept} live local node(s), cleared {cleared})"
-            );
-            Arc::new(existing)
-        }
-        Err(_) => {
-            cleanup_stale_topic_rings();
-            ShmDiscovery::destroy(&shm_name()).ok();
-            let mut created =
-                ShmDiscovery::create(&shm_name(), MAX_NODES as u32, MAX_TOPICS_PER_NODE as u32)
-                    .expect("failed to create discovery SHM");
-            created.header_mut().daemon_id = node_id;
-            Arc::new(created)
         }
     };
 
