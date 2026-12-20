@@ -143,7 +143,16 @@ pub struct RingReaderSlot {
 
 /// Shared-memory ring layout version. Bump when the header/metadata/payload
 /// layout changes; stale segments are recreated instead of misread.
-pub const RING_LAYOUT_VERSION: u32 = 7;
+pub const RING_LAYOUT_VERSION: u32 = 8;
+/// Maximum canonical per-sample data-tag map encoded size.
+pub const MAX_SAMPLE_TAGS_LEN: usize = 256;
+pub const MAX_SAMPLE_TAGS: usize = 16;
+pub const RING_CRYPTO_NONE: u32 = 0;
+pub const RING_CRYPTO_ENCRYPT: u32 = 1;
+pub const RING_CRYPTO_SIGN: u32 = 2;
+pub const RING_CIPHER_DEFAULT: u32 = 0;
+pub const RING_CIPHER_AES256GCM: u32 = 1;
+pub const RING_CIPHER_CHACHA20POLY1305: u32 = 2;
 
 pub const SOURCE_QOS_VALID: u8 = 0x80;
 pub const SOURCE_QOS_RELIABLE: u8 = 0x01;
@@ -237,7 +246,7 @@ impl SourceQos {
 /// lock-free reader/writer algorithms.
 pub const SLOT_META_WORDS: usize = 7;
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 #[repr(C)]
 pub struct SlotMeta {
     pub seq: AtomicU64,
@@ -262,6 +271,48 @@ pub struct SlotMeta {
     pub meta_nonce_hi: AtomicU32,
     pub meta_tag_lo: AtomicU64,
     pub meta_tag_hi: AtomicU64,
+    /// Per-sample DDS data-tag map length, nonce/tag, and protected bytes.
+    pub sample_tags_len: AtomicU32,
+    pub _sample_tags_padding: u32,
+    pub sample_tags_nonce_lo: AtomicU64,
+    pub sample_tags_nonce_hi: AtomicU32,
+    pub _sample_tags_padding2: u32,
+    pub sample_tags_tag_lo: AtomicU64,
+    pub sample_tags_tag_hi: AtomicU64,
+    pub sample_tags_cipher: [u8; MAX_SAMPLE_TAGS_LEN],
+}
+
+impl Default for SlotMeta {
+    fn default() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            len: AtomicU32::new(0),
+            _padding: 0,
+            meta0: AtomicU64::new(0),
+            meta1: AtomicU64::new(0),
+            meta2: AtomicU64::new(0),
+            meta3: AtomicU64::new(0),
+            meta4: AtomicU64::new(0),
+            meta5: AtomicU64::new(0),
+            meta6: AtomicU64::new(0),
+            nonce_lo: AtomicU64::new(0),
+            nonce_hi: AtomicU32::new(0),
+            tag_lo: AtomicU64::new(0),
+            tag_hi: AtomicU64::new(0),
+            meta_nonce_lo: AtomicU64::new(0),
+            meta_nonce_hi: AtomicU32::new(0),
+            meta_tag_lo: AtomicU64::new(0),
+            meta_tag_hi: AtomicU64::new(0),
+            sample_tags_len: AtomicU32::new(0),
+            _sample_tags_padding: 0,
+            sample_tags_nonce_lo: AtomicU64::new(0),
+            sample_tags_nonce_hi: AtomicU32::new(0),
+            _sample_tags_padding2: 0,
+            sample_tags_tag_lo: AtomicU64::new(0),
+            sample_tags_tag_hi: AtomicU64::new(0),
+            sample_tags_cipher: [0u8; MAX_SAMPLE_TAGS_LEN],
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -283,6 +334,10 @@ pub struct RingBufferHeader {
     /// SHA-256 identifier of the ring payload encryption key; all zeroes only
     /// when `QAXON_SHM_ENCRYPTION=0` explicitly disabled encryption.
     pub encryption_key_id: [u8; 32],
+    /// Ring payload protection mode (`RING_CRYPTO_*`) and cipher
+    /// (`RING_CIPHER_*`). Legacy rings use encrypt/default.
+    pub crypto_mode: u32,
+    pub crypto_cipher: u32,
     /// AEAD nonce/tag for the encrypted creator metadata:
     /// `[direction u8][enclave path, zero-padded]` stored in `creator_cipher`.
     pub creator_nonce: [u8; 12],

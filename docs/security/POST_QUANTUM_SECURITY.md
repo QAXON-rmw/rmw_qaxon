@@ -47,12 +47,17 @@ AES-256-GCM with a per-user or per-enclave key. See
   governance protection kinds are enforced; unavailable requested protection
   fails closed.
 - Private keys can be backed by native PKCS#11 (`QAXON_TLS_KEY_PROVIDER=pkcs11`
-  + `QAXON_PKCS11_MODULE`, checked PIN/session lifecycle) or an external
-  HSM/TPM bridge (`QAXON_EXTERNAL_SIGNER_CMD`) with startup certificate-key
-  self-tests (EC, RSA-PSS, Ed25519); private-PKI enrollment/renewal is supported
-  via `QAXON_PKI_ENROLL_URL` with direct CSR POST or RFC 7030 EST, SAN/EKU/CRL
-  validation and keystore enclave auto-enrollment; OCSP responder hosting is
-  available through `QAXON_OCSP_RESPONDER_LISTEN`.
+  + `QAXON_PKCS11_MODULE`, checked PIN/session lifecycle, mechanism probing,
+  token identity pinning and optional token key attestation), native TPM2
+  (`QAXON_TLS_KEY_PROVIDER=tpm` + `QAXON_TPM2_DEVICE`, direct TPM2 command
+  protocol, quote/PCR and key-certification attestation verification), ML-DSA
+  (`mldsa`), or an external HSM/TPM bridge (`QAXON_EXTERNAL_SIGNER_CMD`) with
+  startup certificate-key self-tests (EC, RSA-PSS, Ed25519, ML-DSA-65).
+  Private-PKI enrollment/renewal supports direct CSR POST, RFC 7030 EST
+  (`/cacerts`, `/csrattrs`, multipart), ACME v2 http-01, and SCEP with DNS/IP
+  SAN/EKU/CRL+online-revocation validation, retries, Basic/mTLS auth and
+  keystore enclave auto-enrollment; OCSP responder hosting is available through
+  `QAXON_OCSP_RESPONDER_LISTEN`.
 - Audit events are hash/HMAC-chained in `QAXON_AUDIT_LOG` and can be anchored
   asynchronously to a remote endpoint with `QAXON_AUDIT_REMOTE_URL`.
 - Local SHM payload slots, creator enclave/direction metadata, and per-slot
@@ -85,13 +90,15 @@ AES-256-GCM with a per-user or per-enclave key. See
   the QUIC PSK handshake; QKD key-announcement/ACK/error control datagrams are
   authenticated by TLS/ML-DSA signature or HMAC (or explicitly opt out for
   simulator tests).
-- **TLS certificate signatures remain classical.** Hybrid X25519+ML-KEM-768 and
-  optional composite ML-DSA-65 signatures cover key establishment and QAXON
-  control-plane authentication (HELLOs, revocation pushes). SROS2 CMS
-  signatures can be augmented with pinned ML-DSA sidecar assertions, but X.509
-  certificate chains and TLS CertificateVerify remain classical on the current
-  OpenSSL/rustls/webpki stack. A fully post-quantum X.509 identity chain requires
-  ML-DSA-capable CA tooling and stable certificate-signature support.
+- **Default TLS certificate signatures remain classical; ML-DSA is opt-in.**
+  Hybrid X25519+ML-KEM-768 and optional composite ML-DSA-65 signatures cover
+  key establishment and QAXON control-plane authentication (HELLOs, revocation
+  pushes). Standard ML-DSA-65 X.509 chains, TLS 1.3 CertificateVerify, and CMS
+  SignedData are implemented and selected explicitly with
+  `QAXON_TLS_KEY_PROVIDER=mldsa`; the default PKI flow still generates/uses
+  P-256 certificates, and ML-DSA certificate verification does not use the
+  OpenSSL CRL/OCSP path (it fails closed if classical revocation material is
+  requested).
 - **Revocation and rotation bounds.** Configured/delta CRLs, stapled/online
   OCSP, hosted OCSP responder, signed push revocation, event-driven TLS/keystore
   reload, and periodic forced reauthentication are implemented. Pinned-only mode
@@ -99,14 +106,16 @@ AES-256-GCM with a per-user or per-enclave key. See
   configured. Online revocation URLs are SSRF-filtered by default and require an
   explicit opt-in for private/loopback responders. Hosted OCSP depends on the
   system `openssl` CLI and an operator-maintained CA index.
-- **HSM/TPM hardware and CA services are external.** QAXON includes a native
-  PKCS#11 signing provider and the external signer protocol, startup self-test,
-  fail-closed configuration, PKI enrollment/renewal client (CSR POST and EST),
-  and provisioning tool, but does not bundle TPM device drivers (use a TPM
-  bridge command), a production CA/KME, ACME/SCEP clients, or
-  certificate-transparency checking. Keystore SHM keys still come from local
-  files. Physical hardware and production CA termination remain deployment
-  components.
+- **Physical hardware and production infrastructure are external.** QAXON
+  includes native PKCS#11 and TPM2 providers (command protocol and attestation
+  verification), external signer bridge, startup self-tests, PKI
+  EST/ACME/SCEP clients, and CT SCT enforcement, but does not ship physical
+  HSM/TPM/QKD hardware or drivers or a production CA/KME/SAE service and
+  secrets. Hardware testing uses compiled mock PKCS#11 and software TPM
+  transports. Physical hardware, production services, and separate service
+  UIDs/namespaces for same-UID isolation remain deployment components;
+  `QAXON_HARDEN_PROCESS=1`/`QAXON_REQUIRE_UID_ISOLATION=1` provide process
+  hardening and an explicit fail-closed same-UID peer check helper.
 - **Same-UID SHM isolation is not a cryptographic enclave boundary.** Keystore
   key files are readable by processes running as the same Unix user, and those
   processes can map rings or override the enclave selector. Metadata encryption
@@ -127,12 +136,18 @@ AES-256-GCM with a per-user or per-enclave key. See
   the QAXON transport. `psk_dhe_ke` adds ephemeral X25519+ML-KEM-768 forward
   secrecy, but disclosure of the KME/SAE trust and provisioning chain remains a
   threat boundary.
-- **DDS coverage has environment limits.** Standard topics, services, action
-  topics, named partitions, static data tags, and governance protection kinds
-  are enforced with per-endpoint partition/tag metadata propagated through SHM
-  and `QXSYNC03` graph sync. ROS 2 does not expose per-sample DDS data tags or
-  dynamic partition QoS, so QAXON data tags are static endpoint configuration
-  and partition changes require restart.
+- **DDS coverage extends beyond standard ROS QoS, with transport limits.**
+  Standard topics, services, action topics, named partitions, static data tags,
+  and governance protection kinds are enforced with per-endpoint metadata
+  propagated through SHM and `QXSYNC03`. QAXON adds per-topic selective SHM
+  cryptography (`QAXON_DDS_TOPIC_CRYPTO` with per-topic derived keys: AES-256-GCM,
+  ChaCha20-Poly1305, HMAC-only sign, or explicit plaintext), per-sample data
+  tags (`publish_with_tags` / `qaxon_session_publish_with_tags`, authenticated
+  and encrypted in SHM and rechecked on take), and dynamic partition/data-tag
+  QoS (`QAXON_DDS_DYNAMIC_PARTITIONS=1` with runtime session/C APIs). Standard
+  ROS 2 QoS has no partition field; per-sample tags fail closed when remote or
+  broker transport would otherwise drop them, and partitions require the
+  dynamic mode (static topic-hash namespaces else require endpoint restart).
 - **Remote audit anchoring has bounded delivery.** Local audit files are
   hash/HMAC-chained and remotely anchored events carry the same chain; remote
   delivery is asynchronous, bearer-token/HMAC authenticated, bounded, retried
@@ -146,9 +161,10 @@ Describe classic mode as providing **hybrid post-quantum key establishment and
 encrypted transport against passive capture, under the security assumptions of
 ML-KEM-768**. When mutual TLS or pinned identities are configured, describe it
 as **mutually authenticated hybrid post-quantum key establishment with
-certificate/identity verification**; state the trust anchor, pin, CRL/OCSP
+certificate/identity verification**; state the trust anchor, pin, CRL/OCSP/CT
 configuration, whether composite ML-DSA-65 control signatures are required, and
-that X.509/TLS certificate signatures themselves remain classical.
+whether X.509/TLS/CMS signatures used the default classical path or the opt-in
+ML-DSA-65 X.509/TLS/CMS path.
 
 Describe QKD mode as an **ETSI GS QKD 014 integration that imports KME-derived
 key material into TLS 1.3 external-PSK `psk_dhe_ke` key establishment combined

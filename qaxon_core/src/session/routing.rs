@@ -8,7 +8,7 @@ use std::sync::Arc;
 /// concurrently; the discovery SHM itself has no cross-process lock.
 static DAEMON_REGISTRATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn lock_daemon_registration() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn lock_daemon_registration() -> std::sync::MutexGuard<'static, ()> {
     DAEMON_REGISTRATION_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())

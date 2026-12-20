@@ -309,6 +309,199 @@ fn token_label(raw: &[u8; 32]) -> String {
         .to_string()
 }
 
+fn ck_field(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+        .trim_matches(|c| c == ' ' || c == '\0')
+        .to_string()
+}
+
+struct Pkcs11TokenInfo {
+    label: String,
+    manufacturer: String,
+    model: String,
+    serial: String,
+    hardware_version: (u8, u8),
+    firmware_version: (u8, u8),
+}
+
+fn read_token_info(raw: &CkFunctionListRaw, slot: CkSlotId) -> Result<Pkcs11TokenInfo, String> {
+    let get_token_info: GetTokenInfoFn = function_ptr(raw.c_get_token_info, "C_GetTokenInfo")?;
+    #[repr(C, align(8))]
+    struct TokenInfoBuf {
+        bytes: [u8; 1024],
+    }
+    let mut info = TokenInfoBuf { bytes: [0u8; 1024] };
+    let rv = unsafe { get_token_info(slot, &mut info as *mut _ as *mut c_void) };
+    if rv != CKR_OK {
+        return Err(ck_error("C_GetTokenInfo", rv));
+    }
+    let bytes = &info.bytes;
+    Ok(Pkcs11TokenInfo {
+        label: ck_field(&bytes[0..32]),
+        manufacturer: ck_field(&bytes[32..64]),
+        model: ck_field(&bytes[64..96]),
+        serial: ck_field(&bytes[96..112]),
+        hardware_version: (bytes[216], bytes[217]),
+        firmware_version: (bytes[218], bytes[219]),
+    })
+}
+
+fn expected_token_field(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn enforce_token_identity(info: &Pkcs11TokenInfo) -> Result<(), String> {
+    for (env_name, actual, label) in [
+        (
+            "QAXON_PKCS11_EXPECT_TOKEN_LABEL",
+            info.label.as_str(),
+            "label",
+        ),
+        (
+            "QAXON_PKCS11_EXPECT_TOKEN_MANUFACTURER",
+            info.manufacturer.as_str(),
+            "manufacturer",
+        ),
+        (
+            "QAXON_PKCS11_EXPECT_TOKEN_MODEL",
+            info.model.as_str(),
+            "model",
+        ),
+        (
+            "QAXON_PKCS11_EXPECT_TOKEN_SERIAL",
+            info.serial.as_str(),
+            "serial",
+        ),
+    ] {
+        if let Some(expected) = expected_token_field(env_name) {
+            if actual != expected {
+                return Err(format!(
+                    "PKCS#11 token {label} mismatch: expected '{expected}', got '{actual}'"
+                ));
+            }
+        }
+    }
+    if info.serial.is_empty() {
+        return Err("PKCS#11 token reports an empty serial number".into());
+    }
+    Ok(())
+}
+
+fn verify_pkcs11_token_attestation(
+    public: &openssl::pkey::PKeyRef<openssl::pkey::Public>,
+    token: &Pkcs11TokenInfo,
+    certificate_path: &str,
+) -> Result<(), String> {
+    let require = std::env::var("QAXON_PKCS11_REQUIRE_ATTESTATION")
+        .ok()
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false);
+    let attestation_path = expected_token_field("QAXON_PKCS11_KEY_ATTESTATION_FILE");
+    let ca_path = expected_token_field("QAXON_PKCS11_ATTESTATION_CA_FILE");
+    match (&attestation_path, &ca_path) {
+        (None, None) => {
+            if require {
+                return Err(
+                    "QAXON_PKCS11_REQUIRE_ATTESTATION=1 requires QAXON_PKCS11_KEY_ATTESTATION_FILE and QAXON_PKCS11_ATTESTATION_CA_FILE"
+                        .into(),
+                );
+            }
+            Ok(())
+        }
+        (Some(_), None) | (None, Some(_)) => Err(
+            "QAXON_PKCS11_KEY_ATTESTATION_FILE and QAXON_PKCS11_ATTESTATION_CA_FILE must be set together"
+                .into(),
+        ),
+        (Some(attestation_path), Some(ca_path)) => {
+            let attestation_bytes = std::fs::read(attestation_path).map_err(|error| {
+                format!(
+                    "read PKCS#11 key attestation {}: {error}",
+                    attestation_path
+                )
+            })?;
+            let attestation_certs = X509::stack_from_pem(&attestation_bytes)
+                .map_err(|error| format!("parse PKCS#11 key attestation {}: {error}", attestation_path))?;
+            let leaf = attestation_certs
+                .first()
+                .ok_or_else(|| "PKCS#11 key attestation contains no certificate".to_string())?;
+            let ca_bytes = std::fs::read(ca_path)
+                .map_err(|error| format!("read PKCS#11 attestation CA {}: {error}", ca_path))?;
+            let ca_certs = X509::stack_from_pem(&ca_bytes)
+                .map_err(|error| format!("parse PKCS#11 attestation CA {}: {error}", ca_path))?;
+            if ca_certs.is_empty() {
+                return Err("PKCS#11 attestation CA file contains no certificates".into());
+            }
+            let leaf_key = leaf
+                .public_key()
+                .map_err(|error| format!("read PKCS#11 attestation key: {error}"))?;
+            if !public.public_eq(&leaf_key) {
+                return Err(format!(
+                    "PKCS#11 key attestation {} does not match the TLS certificate public key for {certificate_path}",
+                    attestation_path
+                ));
+            }
+            let cn_or_any_contains_serial = leaf.subject_name().entries().any(|entry| {
+                String::from_utf8_lossy(entry.data().as_slice())
+                    .trim()
+                    .contains(&token.serial)
+            });
+            if !cn_or_any_contains_serial {
+                return Err(format!(
+                    "PKCS#11 key attestation {} subject does not bind token serial '{}'",
+                    attestation_path, token.serial
+                ));
+            }
+            let now = openssl::asn1::Asn1Time::days_from_now(0)
+                .map_err(|error| format!("read current time: {error}"))?;
+            if leaf
+                .not_before()
+                .compare(&now)
+                .map_err(|error| format!("compare attestation notBefore: {error}"))?
+                == std::cmp::Ordering::Greater
+                || leaf
+                    .not_after()
+                    .compare(&now)
+                    .map_err(|error| format!("compare attestation notAfter: {error}"))?
+                    == std::cmp::Ordering::Less
+            {
+                return Err("PKCS#11 key attestation certificate is expired or not yet valid".into());
+            }
+            let mut store_builder = openssl::x509::store::X509StoreBuilder::new()
+                .map_err(|error| format!("create PKCS#11 attestation store: {error}"))?;
+            for ca in &ca_certs {
+                store_builder
+                    .add_cert(ca.clone())
+                    .map_err(|error| format!("add PKCS#11 attestation CA: {error}"))?;
+            }
+            let store = store_builder.build();
+            let mut chain = openssl::stack::Stack::new()
+                .map_err(|error| format!("create PKCS#11 attestation chain: {error}"))?;
+            for cert in attestation_certs.iter().skip(1) {
+                chain
+                    .push(cert.to_owned())
+                    .map_err(|error| format!("push PKCS#11 attestation chain cert: {error}"))?;
+            }
+            let mut ctx = openssl::x509::X509StoreContext::new()
+                .map_err(|error| format!("create PKCS#11 attestation verify context: {error}"))?;
+            let verified = ctx
+                .init(&store, leaf, &chain, |ctx| ctx.verify_cert())
+                .map_err(|error| format!("verify PKCS#11 attestation chain: {error}"))?;
+            if !verified {
+                return Err("PKCS#11 key attestation does not chain to pinned attestation CA".into());
+            }
+            Ok(())
+        }
+    }
+}
+
 fn mechanism_supported(
     raw: &CkFunctionListRaw,
     slot: CkSlotId,
@@ -829,11 +1022,28 @@ pub(crate) fn load_pkcs11_signer(
     let module = load_module(Path::new(&module_path))?;
     let raw = unsafe { &*module.functions };
     let slot = find_slot(raw, slot_id, token_label.as_deref())?;
+    let token_info = read_token_info(raw, slot)?;
+    enforce_token_identity(&token_info)?;
+    crate::security_config::audit_event(
+        "pkcs11_token_selected",
+        &format!(
+            "label={} manufacturer={} model={} serial={} hw={}.{} fw={}.{}",
+            token_info.label,
+            token_info.manufacturer,
+            token_info.model,
+            token_info.serial,
+            token_info.hardware_version.0,
+            token_info.hardware_version.1,
+            token_info.firmware_version.0,
+            token_info.firmware_version.1
+        ),
+    );
     let certificate = X509::from_der(leaf_der)
         .map_err(|error| format!("parse certificate {certificate_path}: {error}"))?;
     let public = certificate
         .public_key()
         .map_err(|error| format!("read certificate public key {certificate_path}: {error}"))?;
+    verify_pkcs11_token_attestation(&public, &token_info, certificate_path)?;
     let scheme = crate::security_config::scheme_for_control_key(&public)?;
     let algorithm = match scheme {
         SignatureScheme::ECDSA_NISTP256_SHA256
@@ -1063,9 +1273,13 @@ static CK_RV mock_get_token_info(CK_SLOT_ID slot, void *p) {
     if (slot != 7) return 0xE0;
     unsigned char *buf = (unsigned char *)p;
     memset(buf, 0, 256);
-    memset(buf, ' ', 32);
-    const char *label = "qaxon-test";
-    memcpy(buf, label, strlen(label));
+    memset(buf, ' ', 112);
+    memcpy(buf, "qaxon-test", 10);
+    memcpy(buf + 32, "QAXON", 5);
+    memcpy(buf + 64, "MOCKHSM", 7);
+    memcpy(buf + 96, "SN12345", 7);
+    buf[216] = 1; buf[217] = 2;
+    buf[218] = 3; buf[219] = 4;
     return 0;
 }
 static CK_RV mock_get_mechanism_list(CK_SLOT_ID s, void *l, CK_ULONG *c) {
@@ -1478,6 +1692,133 @@ CK_RV C_GetFunctionList(CK_FUNCTION_LIST **out) {
         std::env::remove_var("QAXON_PKCS11_TOKEN_LABEL");
         std::env::remove_var("QAXON_PKCS11_KEY_LABEL");
         std::env::remove_var("QAXON_PKCS11_PIN_FILE");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn native_pkcs11_token_identity_and_attestation_are_enforced() {
+        use openssl::asn1::Asn1Time;
+        use openssl::bn::BigNum;
+        use openssl::ec::{EcGroup, EcKey};
+        use openssl::nid::Nid;
+        use openssl::x509::extension::BasicConstraints;
+
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let root = std::env::temp_dir().join(format!(
+            "qaxon_pkcs11_attest_{}_{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let Some(module_path) = compile_mock_pkcs11(&root) else {
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        };
+        let (cert_pem, key_pem) = make_ed25519_cert_and_key();
+        let key_path = root.join("key.pem");
+        std::fs::write(&key_path, key_pem.as_bytes()).unwrap();
+        std::env::set_var("MOCK_PKCS11_KEY_FILE", &key_path);
+        std::env::set_var("MOCK_PKCS11_PIN", "123456");
+        std::env::set_var("QAXON_PKCS11_MODULE", &module_path);
+        std::env::set_var("QAXON_PKCS11_TOKEN_LABEL", "qaxon-test");
+        std::env::set_var("QAXON_PKCS11_KEY_LABEL", "host-key");
+        let cert = X509::from_pem(cert_pem.as_bytes()).unwrap();
+        let cert_der = cert.to_der().unwrap();
+
+        // Token serial/manufacturer/model pinning.
+        std::env::set_var("QAXON_PKCS11_EXPECT_TOKEN_SERIAL", "SN12345");
+        std::env::set_var("QAXON_PKCS11_EXPECT_TOKEN_MANUFACTURER", "QAXON");
+        std::env::set_var("QAXON_PKCS11_EXPECT_TOKEN_MODEL", "MOCKHSM");
+        assert!(load_pkcs11_signer(&cert_der, "test-cert").is_ok());
+        std::env::set_var("QAXON_PKCS11_EXPECT_TOKEN_SERIAL", "WRONG");
+        assert!(load_pkcs11_signer(&cert_der, "test-cert").is_err());
+        std::env::set_var("QAXON_PKCS11_EXPECT_TOKEN_SERIAL", "SN12345");
+
+        // Build an attestation CA and leaf binding token serial + TLS key.
+        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+        let ca_key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+        let mut ca_name = X509NameBuilder::new().unwrap();
+        ca_name
+            .append_entry_by_text("CN", "PKCS11 Attestation CA")
+            .unwrap();
+        let ca_name = ca_name.build();
+        let now = Asn1Time::days_from_now(0).unwrap();
+        let mut ca_builder = X509Builder::new().unwrap();
+        ca_builder.set_version(2).unwrap();
+        ca_builder
+            .set_serial_number(&BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap())
+            .unwrap();
+        ca_builder.set_subject_name(&ca_name).unwrap();
+        ca_builder.set_issuer_name(&ca_name).unwrap();
+        ca_builder.set_pubkey(&ca_key).unwrap();
+        ca_builder.set_not_before(&now).unwrap();
+        ca_builder
+            .set_not_after(&Asn1Time::days_from_now(30).unwrap())
+            .unwrap();
+        ca_builder
+            .append_extension(BasicConstraints::new().critical().ca().build().unwrap())
+            .unwrap();
+        ca_builder.sign(&ca_key, MessageDigest::sha256()).unwrap();
+        let ca_cert = ca_builder.build();
+        let make_attestation_leaf = |cn: &str, public: &PKey<openssl::pkey::Public>| -> String {
+            let mut name = X509NameBuilder::new().unwrap();
+            name.append_entry_by_text("CN", cn).unwrap();
+            let name = name.build();
+            let mut builder = X509Builder::new().unwrap();
+            builder.set_version(2).unwrap();
+            builder
+                .set_serial_number(&BigNum::from_u32(2).unwrap().to_asn1_integer().unwrap())
+                .unwrap();
+            builder.set_subject_name(&name).unwrap();
+            builder.set_issuer_name(&ca_name).unwrap();
+            builder.set_pubkey(public).unwrap();
+            builder.set_not_before(&now).unwrap();
+            builder
+                .set_not_after(&Asn1Time::days_from_now(10).unwrap())
+                .unwrap();
+            builder
+                .append_extension(BasicConstraints::new().build().unwrap())
+                .unwrap();
+            builder.sign(&ca_key, MessageDigest::sha256()).unwrap();
+            String::from_utf8(builder.build().to_pem().unwrap()).unwrap()
+        };
+        let public = cert.public_key().unwrap();
+        let attest_leaf = make_attestation_leaf("PKCS11 SN12345", &public);
+        let other_private = PKey::generate_ed25519().unwrap();
+        let other_public =
+            PKey::public_key_from_der(&other_private.public_key_to_der().unwrap()).unwrap();
+        let wrong_leaf = make_attestation_leaf("PKCS11 SN12345", &other_public);
+        let ca_path = root.join("attest_ca.pem");
+        let leaf_path = root.join("attest_leaf.pem");
+        std::fs::write(&ca_path, ca_cert.to_pem().unwrap()).unwrap();
+        std::fs::write(&leaf_path, attest_leaf.as_bytes()).unwrap();
+        std::env::set_var("QAXON_PKCS11_ATTESTATION_CA_FILE", &ca_path);
+        std::env::set_var("QAXON_PKCS11_KEY_ATTESTATION_FILE", &leaf_path);
+        std::env::set_var("QAXON_PKCS11_REQUIRE_ATTESTATION", "1");
+        assert!(load_pkcs11_signer(&cert_der, "test-cert").is_ok());
+        std::fs::write(&leaf_path, wrong_leaf.as_bytes()).unwrap();
+        assert!(load_pkcs11_signer(&cert_der, "test-cert").is_err());
+        std::fs::write(&leaf_path, attest_leaf.as_bytes()).unwrap();
+        // Require without configured attestation material fails closed.
+        std::env::remove_var("QAXON_PKCS11_KEY_ATTESTATION_FILE");
+        std::env::remove_var("QAXON_PKCS11_ATTESTATION_CA_FILE");
+        assert!(load_pkcs11_signer(&cert_der, "test-cert").is_err());
+
+        for name in [
+            "MOCK_PKCS11_KEY_FILE",
+            "MOCK_PKCS11_PIN",
+            "QAXON_PKCS11_MODULE",
+            "QAXON_PKCS11_TOKEN_LABEL",
+            "QAXON_PKCS11_KEY_LABEL",
+            "QAXON_PKCS11_EXPECT_TOKEN_SERIAL",
+            "QAXON_PKCS11_EXPECT_TOKEN_MANUFACTURER",
+            "QAXON_PKCS11_EXPECT_TOKEN_MODEL",
+            "QAXON_PKCS11_ATTESTATION_CA_FILE",
+            "QAXON_PKCS11_KEY_ATTESTATION_FILE",
+            "QAXON_PKCS11_REQUIRE_ATTESTATION",
+        ] {
+            std::env::remove_var(name);
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

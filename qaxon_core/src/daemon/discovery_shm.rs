@@ -903,6 +903,18 @@ pub fn find_matching_nodes(
 }
 
 pub fn topic_entry_qos_compatible(pub_entry: &TopicEntry, sub_entry: &TopicEntry) -> bool {
+    // DDS partition matching: writer and reader match when their partition
+    // lists share at least one partition name. In static partition mode topic
+    // hashes already isolate namespaces, while dynamic partition mode keeps the
+    // topic hash stable and re-evaluates matching through this check.
+    let pub_partitions = pub_entry.dds_partition_list();
+    let sub_partitions = sub_entry.dds_partition_list();
+    if !pub_partitions
+        .iter()
+        .any(|partition| sub_partitions.contains(partition))
+    {
+        return false;
+    }
     if pub_entry.qos_reliability == 0 && sub_entry.qos_reliability == 1 {
         return false;
     }

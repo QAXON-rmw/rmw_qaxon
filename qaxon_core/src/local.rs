@@ -29,8 +29,11 @@ use nix::sys::stat::fstat;
 use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
 use ring::rand::{SecureRandom, SystemRandom};
 
+use crate::security_config::{TopicCryptoMode, TopicCryptoPolicy};
 use crate::types::{
-    AclDirection, RingBufferHeader, SlotMeta, SourceQos, MAX_RING_ENCLAVE_LEN, RING_LAYOUT_VERSION,
+    AclDirection, RingBufferHeader, SlotMeta, SourceQos, MAX_RING_ENCLAVE_LEN, MAX_SAMPLE_TAGS,
+    MAX_SAMPLE_TAGS_LEN, RING_CIPHER_AES256GCM, RING_CIPHER_CHACHA20POLY1305, RING_CIPHER_DEFAULT,
+    RING_CRYPTO_ENCRYPT, RING_CRYPTO_NONE, RING_CRYPTO_SIGN, RING_LAYOUT_VERSION,
 };
 
 const FALLBACK_DIR_ENV: &str = "QAXON_SHM_FALLBACK_DIR";
@@ -419,14 +422,33 @@ fn span_slot_count(total_len: usize, payload_capacity: usize) -> u64 {
 struct ShmCrypto {
     key: LessSafeKey,
     key_id: [u8; 32],
+    cipher: u32,
 }
 
 impl ShmCrypto {
-    fn new(material: &crate::security_config::ShmKeyMaterial) -> io::Result<Self> {
-        let algorithm = if crate::security_mode::QuicCipher::from_env()
-            .map(|cipher| cipher.name() == "AES-256-GCM")
-            .unwrap_or(false)
-        {
+    fn cipher_for_policy(policy: TopicCryptoPolicy) -> u32 {
+        match policy.mode {
+            TopicCryptoMode::EncryptAes256Gcm => RING_CIPHER_AES256GCM,
+            TopicCryptoMode::EncryptChaCha20Poly1305 => RING_CIPHER_CHACHA20POLY1305,
+            _ => {
+                if crate::security_mode::QuicCipher::from_env()
+                    .map(|cipher| cipher.name() == "AES-256-GCM")
+                    .unwrap_or(false)
+                {
+                    RING_CIPHER_AES256GCM
+                } else {
+                    RING_CIPHER_CHACHA20POLY1305
+                }
+            }
+        }
+    }
+
+    fn new(
+        material: &crate::security_config::ShmKeyMaterial,
+        policy: TopicCryptoPolicy,
+    ) -> io::Result<Self> {
+        let cipher = Self::cipher_for_policy(policy);
+        let algorithm = if cipher == RING_CIPHER_AES256GCM {
             &aead::AES_256_GCM
         } else {
             &aead::CHACHA20_POLY1305
@@ -436,8 +458,140 @@ impl ShmCrypto {
         Ok(Self {
             key: LessSafeKey::new(unbound),
             key_id: material.key_id,
+            cipher,
         })
     }
+}
+
+enum RingCrypto {
+    Encrypt(Box<ShmCrypto>),
+    Sign { key: Vec<u8>, key_id: [u8; 32] },
+}
+
+impl RingCrypto {
+    fn key_id(&self) -> &[u8; 32] {
+        match self {
+            Self::Encrypt(crypto) => &crypto.key_id,
+            Self::Sign { key_id, .. } => key_id,
+        }
+    }
+
+    fn mode_code(&self) -> u32 {
+        match self {
+            Self::Encrypt(_) => RING_CRYPTO_ENCRYPT,
+            Self::Sign { .. } => RING_CRYPTO_SIGN,
+        }
+    }
+
+    fn cipher_code(&self) -> u32 {
+        match self {
+            Self::Encrypt(crypto) => crypto.cipher,
+            Self::Sign { .. } => RING_CIPHER_DEFAULT,
+        }
+    }
+}
+
+fn hmac16(key: &[u8], aad: &[u8], payload: &[u8]) -> Result<[u8; 16], &'static str> {
+    let hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+    let mut context = ring::hmac::Context::with_key(&hmac_key);
+    context.update(aad);
+    context.update(payload);
+    let tag = context.sign();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&tag.as_ref()[..16]);
+    Ok(out)
+}
+
+fn verify_hmac16(key: &[u8], aad: &[u8], payload: &[u8], tag: &[u8; 16]) -> bool {
+    let Ok(expected) = hmac16(key, aad, payload) else {
+        return false;
+    };
+    let mut diff = 0u8;
+    for (left, right) in expected.iter().zip(tag.iter()) {
+        diff |= left ^ right;
+    }
+    diff == 0
+}
+
+fn sample_tags_aad(seq: u64, message_seq: u64, key_id: &[u8; 32]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(8 + 8 + 8 + 32);
+    aad.extend_from_slice(b"QAXONTAGS");
+    aad.extend_from_slice(&seq.to_le_bytes());
+    aad.extend_from_slice(&message_seq.to_le_bytes());
+    aad.extend_from_slice(key_id);
+    aad
+}
+
+fn encode_sample_tags(tags: &[(String, String)]) -> Result<Vec<u8>, &'static str> {
+    if tags.is_empty() {
+        return Ok(Vec::new());
+    }
+    if tags.len() > MAX_SAMPLE_TAGS {
+        return Err("too many per-sample DDS data tags");
+    }
+    let mut canonical: Vec<(String, String)> = tags
+        .iter()
+        .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
+        .collect();
+    canonical.sort();
+    for window in canonical.windows(2) {
+        if window[0].0 == window[1].0 {
+            return Err("duplicate per-sample DDS data tag name");
+        }
+    }
+    let mut out = Vec::new();
+    for (name, value) in canonical {
+        if name.is_empty()
+            || value.is_empty()
+            || name.len() > u16::MAX as usize
+            || value.len() > u16::MAX as usize
+            || name.chars().any(|c| c.is_control())
+            || value.chars().any(|c| c.is_control())
+        {
+            return Err("invalid per-sample DDS data tag name or value");
+        }
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&(value.len() as u16).to_le_bytes());
+        out.extend_from_slice(value.as_bytes());
+        if out.len() > MAX_SAMPLE_TAGS_LEN {
+            return Err("per-sample DDS data tags exceed 256 bytes");
+        }
+    }
+    Ok(out)
+}
+
+fn decode_sample_tags(bytes: &[u8]) -> Result<Vec<(String, String)>, &'static str> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if pos + 2 > bytes.len() || out.len() >= MAX_SAMPLE_TAGS {
+            return Err("invalid per-sample DDS data tags");
+        }
+        let name_len = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        pos += 2;
+        if name_len == 0 || pos + name_len + 2 > bytes.len() {
+            return Err("invalid per-sample DDS data tag name");
+        }
+        let name = std::str::from_utf8(&bytes[pos..pos + name_len])
+            .map_err(|_| "per-sample DDS data tag name is not UTF-8")?
+            .to_string();
+        pos += name_len;
+        let value_len = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        pos += 2;
+        if value_len == 0 || pos + value_len > bytes.len() {
+            return Err("invalid per-sample DDS data tag value");
+        }
+        let value = std::str::from_utf8(&bytes[pos..pos + value_len])
+            .map_err(|_| "per-sample DDS data tag value is not UTF-8")?
+            .to_string();
+        pos += value_len;
+        if name.chars().any(|c| c.is_control()) || value.chars().any(|c| c.is_control()) {
+            return Err("per-sample DDS data tag contains a control character");
+        }
+        out.push((name, value));
+    }
+    Ok(out)
 }
 
 fn shm_aad(start: u64, total: usize, key_id: &[u8; 32]) -> Vec<u8> {
@@ -478,7 +632,7 @@ pub struct RingBuffer {
     slot_count: u32,
     slot_size: u32,
     keep_all: bool,
-    aead: Option<ShmCrypto>,
+    crypto: Option<RingCrypto>,
 }
 
 unsafe impl Send for RingBuffer {}
@@ -510,6 +664,24 @@ impl RingBuffer {
         keep_all: bool,
         creator: Option<(&str, crate::types::AclDirection)>,
     ) -> io::Result<Self> {
+        Self::create_with_creator_and_policy(
+            name,
+            slot_count,
+            slot_size,
+            keep_all,
+            creator,
+            TopicCryptoPolicy::legacy(),
+        )
+    }
+
+    pub(crate) fn create_with_creator_and_policy(
+        name: &str,
+        slot_count: u32,
+        slot_size: u32,
+        keep_all: bool,
+        creator: Option<(&str, crate::types::AclDirection)>,
+        policy: TopicCryptoPolicy,
+    ) -> io::Result<Self> {
         if slot_count == 0 {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
@@ -525,12 +697,12 @@ impl RingBuffer {
             if let Some(path) = fallback_ring_path(name) {
                 note_shm_policy(reason, &path);
                 return Self::open_or_create_file_at_with_creator(
-                    &path, slot_count, slot_size, keep_all, creator,
+                    &path, slot_count, slot_size, keep_all, creator, name, policy,
                 );
             }
         }
 
-        match Self::create_shm(name, slot_count, slot_size, keep_all, creator) {
+        match Self::create_shm(name, slot_count, slot_size, keep_all, creator, policy) {
             Err(shm_error) if is_storage_full(&shm_error) => {
                 let Some(path) = fallback_ring_path(name) else {
                     return Err(shm_error);
@@ -541,7 +713,7 @@ impl RingBuffer {
                 // would split the topic across two inodes.
                 remove_shm_ring(name);
                 Self::open_or_create_file_at_with_creator(
-                    &path, slot_count, slot_size, keep_all, creator,
+                    &path, slot_count, slot_size, keep_all, creator, name, policy,
                 )
                 .map_err(|file_error| fallback_error(shm_error, &path, file_error))
             }
@@ -555,6 +727,7 @@ impl RingBuffer {
         slot_size: u32,
         keep_all: bool,
         creator: Option<(&str, crate::types::AclDirection)>,
+        policy: TopicCryptoPolicy,
     ) -> io::Result<Self> {
         let shm_name = format!("/qaxon_{}", name);
         let cname = cstring(&shm_name)?;
@@ -571,6 +744,8 @@ impl RingBuffer {
             available_bytes(Path::new("/dev/shm")),
             "/dev/shm",
             creator,
+            name,
+            policy,
         )
     }
 
@@ -580,6 +755,8 @@ impl RingBuffer {
         slot_size: u32,
         keep_all: bool,
         creator: Option<(&str, crate::types::AclDirection)>,
+        ring_name: &str,
+        policy: TopicCryptoPolicy,
     ) -> io::Result<Self> {
         let parent = path.parent().unwrap_or_else(|| Path::new("/tmp"));
         std::fs::create_dir_all(parent)?;
@@ -602,6 +779,8 @@ impl RingBuffer {
             available_bytes(parent),
             &storage,
             creator,
+            ring_name,
+            policy,
         ) {
             Ok(ring) => Ok(ring),
             Err(error) => {
@@ -611,15 +790,21 @@ impl RingBuffer {
         }
     }
 
-    fn open_file_at(path: &Path, keep_all: bool) -> io::Result<Self> {
+    fn open_file_at(
+        path: &Path,
+        keep_all: bool,
+        ring_name: &str,
+        policy: TopicCryptoPolicy,
+    ) -> io::Result<Self> {
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(path)?;
         let fd: std::os::fd::OwnedFd = file.into();
-        Self::from_fd(fd, keep_all)
+        Self::from_fd(fd, keep_all, ring_name, policy)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_with_fd(
         fd: std::os::fd::OwnedFd,
         slot_count: u32,
@@ -628,11 +813,47 @@ impl RingBuffer {
         available: Option<usize>,
         storage: &str,
         creator: Option<(&str, crate::types::AclDirection)>,
+        ring_name: &str,
+        policy: TopicCryptoPolicy,
     ) -> io::Result<Self> {
-        let key_material =
-            crate::security_config::load_shm_key(creator.map(|(enclave, _)| enclave))
-                .map_err(Error::other)?;
-        let aead = key_material.as_ref().map(ShmCrypto::new).transpose()?;
+        let key_material = crate::security_config::load_shm_key_for_ring(
+            creator.map(|(enclave, _)| enclave),
+            ring_name,
+            policy,
+        )
+        .map_err(Error::other)?;
+        let crypto = match policy.mode {
+            TopicCryptoMode::Plaintext => None,
+            TopicCryptoMode::LegacyEncrypt => {
+                if crate::security_config::shm_encryption_enabled() {
+                    let material = key_material.ok_or_else(|| {
+                        Error::other("SHM encryption key is unavailable for legacy ring")
+                    })?;
+                    Some(RingCrypto::Encrypt(Box::new(ShmCrypto::new(
+                        &material, policy,
+                    )?)))
+                } else {
+                    None
+                }
+            }
+            TopicCryptoMode::EncryptAes256Gcm | TopicCryptoMode::EncryptChaCha20Poly1305 => {
+                let material = key_material.ok_or_else(|| {
+                    Error::other("SHM encryption key is unavailable for per-topic ring")
+                })?;
+                Some(RingCrypto::Encrypt(Box::new(ShmCrypto::new(
+                    &material, policy,
+                )?)))
+            }
+            TopicCryptoMode::SignHmacSha256 => {
+                let material = key_material.ok_or_else(|| {
+                    Error::other("SHM authentication key is unavailable for per-topic ring")
+                })?;
+                Some(RingCrypto::Sign {
+                    key: material.key.to_vec(),
+                    key_id: material.key_id,
+                })
+            }
+        };
         let max_slots = (max_ring_data_bytes() / (slot_size as usize)).clamp(1, MAX_RING_SLOTS);
 
         // Clamp slot_count so the ring buffer fits in the available storage
@@ -710,6 +931,14 @@ impl RingBuffer {
             (*header).consumer_index = AtomicU64::new(0);
             (*header).epoch = AtomicU64::new(0);
             (*header).encryption_key_id = [0u8; 32];
+            (*header).crypto_mode = crypto
+                .as_ref()
+                .map(RingCrypto::mode_code)
+                .unwrap_or(RING_CRYPTO_NONE);
+            (*header).crypto_cipher = crypto
+                .as_ref()
+                .map(RingCrypto::cipher_code)
+                .unwrap_or(RING_CIPHER_DEFAULT);
             (*header).creator_nonce = [0u8; 12];
             (*header).creator_tag = [0u8; 16];
             (*header).creator_cipher = [0u8; MAX_RING_ENCLAVE_LEN];
@@ -723,29 +952,39 @@ impl RingBuffer {
                 let copy = bytes.len().min(MAX_RING_ENCLAVE_LEN.saturating_sub(1));
                 creator_record[1..1 + copy].copy_from_slice(&bytes[..copy]);
             }
-            if let Some(aead) = aead.as_ref() {
-                (*header).encryption_key_id = aead.key_id;
-                let mut nonce = [0u8; 12];
-                SystemRandom::new()
-                    .fill(&mut nonce)
-                    .map_err(|_| Error::other("SHM creator nonce generation failed"))?;
-                let aad = creator_aad(slot_count, slot_size, &aead.key_id);
-                let mut cipher = creator_record;
-                let tag = aead
-                    .key
-                    .seal_in_place_separate_tag(
-                        Nonce::assume_unique_for_key(nonce),
-                        Aad::from(aad.as_slice()),
-                        &mut cipher,
-                    )
-                    .map_err(|_| Error::other("SHM creator metadata encryption failed"))?;
-                let mut tag_bytes = [0u8; 16];
-                tag_bytes.copy_from_slice(tag.as_ref());
-                (*header).creator_nonce = nonce;
-                (*header).creator_tag = tag_bytes;
-                (*header).creator_cipher = cipher;
-            } else {
-                (*header).creator_cipher = creator_record;
+            match crypto.as_ref() {
+                Some(RingCrypto::Encrypt(aead)) => {
+                    (*header).encryption_key_id = aead.key_id;
+                    let mut nonce = [0u8; 12];
+                    SystemRandom::new()
+                        .fill(&mut nonce)
+                        .map_err(|_| Error::other("SHM creator nonce generation failed"))?;
+                    let aad = creator_aad(slot_count, slot_size, &aead.key_id);
+                    let mut cipher = creator_record;
+                    let tag = aead
+                        .key
+                        .seal_in_place_separate_tag(
+                            Nonce::assume_unique_for_key(nonce),
+                            Aad::from(aad.as_slice()),
+                            &mut cipher,
+                        )
+                        .map_err(|_| Error::other("SHM creator metadata encryption failed"))?;
+                    let mut tag_bytes = [0u8; 16];
+                    tag_bytes.copy_from_slice(tag.as_ref());
+                    (*header).creator_nonce = nonce;
+                    (*header).creator_tag = tag_bytes;
+                    (*header).creator_cipher = cipher;
+                }
+                Some(RingCrypto::Sign { key, key_id }) => {
+                    (*header).encryption_key_id = *key_id;
+                    let aad = creator_aad(slot_count, slot_size, key_id);
+                    let tag = hmac16(key, &aad, &creator_record).map_err(Error::other)?;
+                    (*header).creator_tag = tag;
+                    (*header).creator_cipher = creator_record;
+                }
+                None => {
+                    (*header).creator_cipher = creator_record;
+                }
             }
         }
 
@@ -759,7 +998,7 @@ impl RingBuffer {
             slot_count,
             slot_size,
             keep_all,
-            aead,
+            crypto,
         })
     }
 
@@ -816,10 +1055,28 @@ impl RingBuffer {
         keep_all: bool,
         creator: Option<(&str, crate::types::AclDirection)>,
     ) -> io::Result<Self> {
+        Self::create_or_open_with_creator_and_policy(
+            name,
+            slot_count,
+            slot_size,
+            keep_all,
+            creator,
+            TopicCryptoPolicy::legacy(),
+        )
+    }
+
+    pub(crate) fn create_or_open_with_creator_and_policy(
+        name: &str,
+        slot_count: u32,
+        slot_size: u32,
+        keep_all: bool,
+        creator: Option<(&str, crate::types::AclDirection)>,
+        policy: TopicCryptoPolicy,
+    ) -> io::Result<Self> {
         if let Some(path) = fallback_ring_path(name) {
             if path.exists() {
                 return Self::open_or_create_file_at_with_creator(
-                    &path, slot_count, slot_size, keep_all, creator,
+                    &path, slot_count, slot_size, keep_all, creator, name, policy,
                 );
             }
         }
@@ -830,7 +1087,7 @@ impl RingBuffer {
                 // live; otherwise replace a stale/incompatible segment with
                 // the file-backed ring.
                 if shm_ring_exists(name) {
-                    match Self::open_shm(name, keep_all) {
+                    match Self::open_shm(name, keep_all, policy) {
                         Ok(rb) if rb.is_compatible_with_request(slot_size) => return Ok(rb),
                         Ok(rb) => {
                             drop(rb);
@@ -849,12 +1106,12 @@ impl RingBuffer {
                 }
                 note_shm_policy(reason, &path);
                 return Self::open_or_create_file_at_with_creator(
-                    &path, slot_count, slot_size, keep_all, creator,
+                    &path, slot_count, slot_size, keep_all, creator, name, policy,
                 );
             }
         }
 
-        match Self::create_or_open_shm(name, slot_count, slot_size, keep_all, creator) {
+        match Self::create_or_open_shm(name, slot_count, slot_size, keep_all, creator, policy) {
             Err(shm_error) if is_storage_full(&shm_error) => {
                 // If the segment still exists, a live endpoint owns it and
                 // the failure came from attaching to it. Switching this
@@ -872,7 +1129,7 @@ impl RingBuffer {
                 // would split the topic across two inodes.
                 remove_shm_ring(name);
                 Self::open_or_create_file_at_with_creator(
-                    &path, slot_count, slot_size, keep_all, creator,
+                    &path, slot_count, slot_size, keep_all, creator, name, policy,
                 )
                 .map_err(|file_error| fallback_error(shm_error, &path, file_error))
             }
@@ -886,6 +1143,7 @@ impl RingBuffer {
         slot_size: u32,
         keep_all: bool,
         creator: Option<(&str, crate::types::AclDirection)>,
+        policy: TopicCryptoPolicy,
     ) -> io::Result<Self> {
         let shm_name = format!("/qaxon_{}", name);
         let cname = cstring(&shm_name)?;
@@ -897,7 +1155,7 @@ impl RingBuffer {
             nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
         ) {
             Ok(fd) => match Self::create_with_fd(
-                fd, slot_count, slot_size, keep_all, available, "/dev/shm", creator,
+                fd, slot_count, slot_size, keep_all, available, "/dev/shm", creator, name, policy,
             ) {
                 Ok(rb) => Ok(rb),
                 Err(e) => {
@@ -906,7 +1164,7 @@ impl RingBuffer {
                 }
             },
             Err(nix::errno::Errno::EEXIST) => {
-                if let Some(rb) = Self::wait_open_compatible(name, slot_size, keep_all)? {
+                if let Some(rb) = Self::wait_open_compatible(name, slot_size, keep_all, policy)? {
                     return Ok(rb);
                 }
                 // Segment exists but has wrong slot size, is not yet
@@ -916,7 +1174,7 @@ impl RingBuffer {
                 // active publisher. Replacing that live segment isolates the
                 // endpoints into different SHM rings.
                 let _ = shm_unlink(cname.as_c_str());
-                Self::open_or_create_shm(name, slot_count, slot_size, keep_all, creator)
+                Self::open_or_create_shm(name, slot_count, slot_size, keep_all, creator, policy)
             }
             Err(err) => Err(io::Error::from(err)),
         }
@@ -929,19 +1187,35 @@ impl RingBuffer {
         slot_size: u32,
         keep_all: bool,
     ) -> io::Result<Self> {
-        Self::open_or_create_file_at_with_creator(path, slot_count, slot_size, keep_all, None)
+        let ring_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("qaxon-test-ring")
+            .to_string();
+        Self::open_or_create_file_at_with_creator(
+            path,
+            slot_count,
+            slot_size,
+            keep_all,
+            None,
+            &ring_name,
+            TopicCryptoPolicy::legacy(),
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_or_create_file_at_with_creator(
         path: &Path,
         slot_count: u32,
         slot_size: u32,
         keep_all: bool,
         creator: Option<(&str, crate::types::AclDirection)>,
+        ring_name: &str,
+        policy: TopicCryptoPolicy,
     ) -> io::Result<Self> {
         let mut corrupt_retries = 0usize;
         for _ in 0..SHM_CREATE_RACE_RETRIES {
-            match Self::open_file_at(path, keep_all) {
+            match Self::open_file_at(path, keep_all, ring_name, policy) {
                 Ok(rb) => {
                     if rb.is_compatible_with_request(slot_size) {
                         return Ok(rb);
@@ -949,7 +1223,9 @@ impl RingBuffer {
                     let _ = std::fs::remove_file(path);
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => {
-                    match Self::create_file_at(path, slot_count, slot_size, keep_all, creator) {
+                    match Self::create_file_at(
+                        path, slot_count, slot_size, keep_all, creator, ring_name, policy,
+                    ) {
                         Ok(rb) => return Ok(rb),
                         Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                             std::thread::sleep(SHM_CREATE_RACE_SLEEP);
@@ -993,9 +1269,10 @@ impl RingBuffer {
         name: &str,
         requested_slot_size: u32,
         keep_all: bool,
+        policy: TopicCryptoPolicy,
     ) -> io::Result<Option<Self>> {
         for _ in 0..SHM_CREATE_RACE_RETRIES {
-            match Self::open_shm(name, keep_all) {
+            match Self::open_shm(name, keep_all, policy) {
                 Ok(rb) => {
                     if rb.is_compatible_with_request(requested_slot_size) {
                         return Ok(Some(rb));
@@ -1023,6 +1300,7 @@ impl RingBuffer {
         slot_size: u32,
         keep_all: bool,
         creator: Option<(&str, crate::types::AclDirection)>,
+        policy: TopicCryptoPolicy,
     ) -> io::Result<Self> {
         let shm_name = format!("/qaxon_{}", name);
         let cname = cstring(&shm_name)?;
@@ -1033,7 +1311,7 @@ impl RingBuffer {
                 OFlag::O_RDWR,
                 nix::sys::stat::Mode::empty(),
             ) {
-                Ok(fd) => match Self::from_fd(fd, keep_all) {
+                Ok(fd) => match Self::from_fd(fd, keep_all, name, policy) {
                     Ok(rb) => {
                         if rb.is_compatible_with_request(slot_size) {
                             return Ok(rb);
@@ -1077,6 +1355,8 @@ impl RingBuffer {
                                 available_bytes(Path::new("/dev/shm")),
                                 "/dev/shm",
                                 creator,
+                                name,
+                                policy,
                             ) {
                                 Ok(rb) => Ok(rb),
                                 Err(e) => {
@@ -1112,7 +1392,12 @@ impl RingBuffer {
     }
 
     /// Open an existing SHM segment from an already-opened fd.
-    fn from_fd(fd: std::os::fd::OwnedFd, keep_all: bool) -> io::Result<Self> {
+    fn from_fd(
+        fd: std::os::fd::OwnedFd,
+        keep_all: bool,
+        ring_name: &str,
+        policy: TopicCryptoPolicy,
+    ) -> io::Result<Self> {
         let header_size = std::mem::size_of::<RingBufferHeader>();
         let shm_len = fstat(fd.as_raw_fd())
             .map_err(io::Error::from)?
@@ -1165,6 +1450,8 @@ impl RingBuffer {
         let version = unsafe { (*probe_header).layout_version };
         let data_offset = unsafe { (*probe_header).data_offset as usize };
         let stored_key_id = unsafe { (*probe_header).encryption_key_id };
+        let stored_mode = unsafe { (*probe_header).crypto_mode };
+        let stored_cipher = unsafe { (*probe_header).crypto_cipher };
         unsafe {
             munmap(probe_ptr, probe_len.into())?;
         }
@@ -1175,10 +1462,33 @@ impl RingBuffer {
                 "stale segment has an incompatible ring layout",
             ));
         }
-        let stored_encrypted = stored_key_id != [0u8; 32];
         let encryption_enabled = crate::security_config::shm_encryption_enabled();
-        let aead = match (encryption_enabled, stored_encrypted) {
-            (true, true) => {
+        let crypto = match policy.mode {
+            TopicCryptoMode::Plaintext => {
+                if stored_mode != RING_CRYPTO_NONE || stored_key_id != [0u8; 32] {
+                    return Err(Error::new(
+                        ErrorKind::PermissionDenied,
+                        "SHM ring protection policy mismatch: expected plaintext",
+                    ));
+                }
+                None
+            }
+            TopicCryptoMode::LegacyEncrypt if !encryption_enabled => {
+                if stored_mode != RING_CRYPTO_NONE || stored_key_id != [0u8; 32] {
+                    return Err(Error::new(
+                        ErrorKind::PermissionDenied,
+                        "encrypted SHM ring rejected while SHM encryption is disabled",
+                    ));
+                }
+                None
+            }
+            TopicCryptoMode::LegacyEncrypt => {
+                if stored_mode != RING_CRYPTO_ENCRYPT || stored_key_id == [0u8; 32] {
+                    return Err(Error::new(
+                        ErrorKind::PermissionDenied,
+                        "unencrypted SHM ring rejected while SHM encryption is enabled",
+                    ));
+                }
                 let key_material = crate::security_config::load_shm_key_for_id(&stored_key_id)
                     .map_err(Error::other)?
                     .ok_or_else(|| {
@@ -1187,28 +1497,71 @@ impl RingBuffer {
                             "SHM ring encryption key mismatch",
                         )
                     })?;
-                let aead = ShmCrypto::new(&key_material)?;
+                let aead = ShmCrypto::new(&key_material, policy)?;
                 if aead.key_id != stored_key_id {
                     return Err(Error::new(
                         ErrorKind::PermissionDenied,
                         "SHM ring encryption key mismatch",
                     ));
                 }
-                Some(aead)
+                Some(RingCrypto::Encrypt(Box::new(aead)))
             }
-            (true, false) => {
-                return Err(Error::new(
-                    ErrorKind::PermissionDenied,
-                    "unencrypted SHM ring rejected while SHM encryption is enabled",
-                ));
+            TopicCryptoMode::EncryptAes256Gcm
+            | TopicCryptoMode::EncryptChaCha20Poly1305
+            | TopicCryptoMode::SignHmacSha256 => {
+                let expected_mode = if policy.mode == TopicCryptoMode::SignHmacSha256 {
+                    RING_CRYPTO_SIGN
+                } else {
+                    RING_CRYPTO_ENCRYPT
+                };
+                if stored_mode != expected_mode {
+                    return Err(Error::new(
+                        ErrorKind::PermissionDenied,
+                        format!(
+                            "SHM ring protection policy mismatch: expected '{}'",
+                            policy.label()
+                        ),
+                    ));
+                }
+                if policy.mode == TopicCryptoMode::SignHmacSha256 {
+                    if stored_cipher != RING_CIPHER_DEFAULT {
+                        return Err(Error::new(
+                            ErrorKind::PermissionDenied,
+                            "SHM ring sign policy cipher mismatch",
+                        ));
+                    }
+                } else {
+                    let expected_cipher = ShmCrypto::cipher_for_policy(policy);
+                    if stored_cipher != expected_cipher {
+                        return Err(Error::new(
+                            ErrorKind::PermissionDenied,
+                            "SHM ring cipher policy mismatch",
+                        ));
+                    }
+                }
+                let candidates =
+                    crate::security_config::load_shm_key_candidates_for_ring(ring_name, policy)
+                        .map_err(Error::other)?;
+                let material = candidates
+                    .into_iter()
+                    .find(|material| material.key_id == stored_key_id)
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorKind::PermissionDenied,
+                            "SHM ring per-topic key mismatch",
+                        )
+                    })?;
+                if policy.mode == TopicCryptoMode::SignHmacSha256 {
+                    Some(RingCrypto::Sign {
+                        key: material.key.to_vec(),
+                        key_id: material.key_id,
+                    })
+                } else {
+                    Some(RingCrypto::Encrypt(Box::new(ShmCrypto::new(
+                        &material, policy,
+                    )?)))
+                }
             }
-            (false, true) => {
-                return Err(Error::new(
-                    ErrorKind::PermissionDenied,
-                    "encrypted SHM ring rejected while SHM encryption is disabled",
-                ));
-            }
-            (false, false) => None,
         };
         let layout = ring_layout(cap, ssz)?;
         if data_offset != layout.data_offset || layout.file_size > shm_len {
@@ -1254,7 +1607,7 @@ impl RingBuffer {
             slot_count: cap,
             slot_size: ssz,
             keep_all,
-            aead,
+            crypto,
         })
     }
 
@@ -1263,15 +1616,23 @@ impl RingBuffer {
     /// Checks the file-backed fallback first so a ring that overflowed
     /// `/dev/shm` is never shadowed by a stale POSIX segment.
     pub fn open(name: &str, keep_all: bool) -> io::Result<Self> {
-        if let Some(path) = fallback_ring_path(name) {
-            if path.exists() {
-                return Self::open_file_at(&path, keep_all);
-            }
-        }
-        Self::open_shm(name, keep_all)
+        Self::open_with_policy(name, keep_all, TopicCryptoPolicy::legacy())
     }
 
-    fn open_shm(name: &str, keep_all: bool) -> io::Result<Self> {
+    pub(crate) fn open_with_policy(
+        name: &str,
+        keep_all: bool,
+        policy: TopicCryptoPolicy,
+    ) -> io::Result<Self> {
+        if let Some(path) = fallback_ring_path(name) {
+            if path.exists() {
+                return Self::open_file_at(&path, keep_all, name, policy);
+            }
+        }
+        Self::open_shm(name, keep_all, policy)
+    }
+
+    fn open_shm(name: &str, keep_all: bool, policy: TopicCryptoPolicy) -> io::Result<Self> {
         let shm_name = format!("/qaxon_{}", name);
         let cname = cstring(&shm_name)?;
         let fd = shm_open(
@@ -1279,7 +1640,7 @@ impl RingBuffer {
             OFlag::O_RDWR,
             nix::sys::stat::Mode::empty(),
         )?;
-        Self::from_fd(fd, keep_all)
+        Self::from_fd(fd, keep_all, name, policy)
     }
 
     fn payload_capacity(&self) -> usize {
@@ -1335,32 +1696,42 @@ impl RingBuffer {
             words[6] = source.tag as u64;
         }
         let meta = self.meta_at(seq);
-        let (words, nonce, tag) = if let Some(aead) = self.aead.as_ref() {
-            let mut nonce = [0u8; 12];
-            SystemRandom::new()
-                .fill(&mut nonce)
-                .map_err(|_| "SHM metadata nonce generation failed")?;
-            let mut bytes = [0u8; crate::types::SLOT_META_WORDS * 8];
-            for (index, word) in words.iter().enumerate() {
-                bytes[index * 8..index * 8 + 8].copy_from_slice(&word.to_le_bytes());
+        let (words, nonce, tag) = match self.crypto.as_ref() {
+            Some(RingCrypto::Encrypt(aead)) => {
+                let mut nonce = [0u8; 12];
+                SystemRandom::new()
+                    .fill(&mut nonce)
+                    .map_err(|_| "SHM metadata nonce generation failed")?;
+                let mut bytes = [0u8; crate::types::SLOT_META_WORDS * 8];
+                for (index, word) in words.iter().enumerate() {
+                    bytes[index * 8..index * 8 + 8].copy_from_slice(&word.to_le_bytes());
+                }
+                let aad = slot_meta_aad(seq, message_seq, &aead.key_id);
+                let tag = aead
+                    .key
+                    .seal_in_place_separate_tag(
+                        Nonce::assume_unique_for_key(nonce),
+                        Aad::from(aad.as_slice()),
+                        &mut bytes,
+                    )
+                    .map_err(|_| "SHM metadata encryption failed")?;
+                let mut tag_bytes = [0u8; 16];
+                tag_bytes.copy_from_slice(tag.as_ref());
+                for (index, word) in words.iter_mut().enumerate() {
+                    *word = u64::from_le_bytes(bytes[index * 8..index * 8 + 8].try_into().unwrap());
+                }
+                (words, nonce, tag_bytes)
             }
-            let aad = slot_meta_aad(seq, message_seq, &aead.key_id);
-            let tag = aead
-                .key
-                .seal_in_place_separate_tag(
-                    Nonce::assume_unique_for_key(nonce),
-                    Aad::from(aad.as_slice()),
-                    &mut bytes,
-                )
-                .map_err(|_| "SHM metadata encryption failed")?;
-            let mut tag_bytes = [0u8; 16];
-            tag_bytes.copy_from_slice(tag.as_ref());
-            for (index, word) in words.iter_mut().enumerate() {
-                *word = u64::from_le_bytes(bytes[index * 8..index * 8 + 8].try_into().unwrap());
+            Some(RingCrypto::Sign { key, key_id }) => {
+                let mut bytes = [0u8; crate::types::SLOT_META_WORDS * 8];
+                for (index, word) in words.iter().enumerate() {
+                    bytes[index * 8..index * 8 + 8].copy_from_slice(&word.to_le_bytes());
+                }
+                let aad = slot_meta_aad(seq, message_seq, key_id);
+                let tag = hmac16(key, &aad, &bytes)?;
+                (words, [0u8; 12], tag)
             }
-            (words, nonce, tag_bytes)
-        } else {
-            (words, [0u8; 12], [0u8; 16])
+            None => (words, [0u8; 12], [0u8; 16]),
         };
         meta.len.store(stored_len as u32, Ordering::Release);
         meta.meta0.store(words[0], Ordering::Release);
@@ -1404,37 +1775,60 @@ impl RingBuffer {
             meta.meta5.load(Ordering::Acquire),
             meta.meta6.load(Ordering::Acquire),
         ];
-        let Some(aead) = self.aead.as_ref() else {
-            return Ok(words);
-        };
-        let mut nonce = [0u8; 12];
-        nonce[..8].copy_from_slice(&meta.meta_nonce_lo.load(Ordering::Acquire).to_le_bytes());
-        nonce[8..].copy_from_slice(&meta.meta_nonce_hi.load(Ordering::Acquire).to_le_bytes());
-        let mut tag_bytes = [0u8; 16];
-        tag_bytes[..8].copy_from_slice(&meta.meta_tag_lo.load(Ordering::Acquire).to_le_bytes());
-        tag_bytes[8..].copy_from_slice(&meta.meta_tag_hi.load(Ordering::Acquire).to_le_bytes());
-        let mut bytes = [0u8; crate::types::SLOT_META_WORDS * 8];
-        for (index, word) in words.iter().enumerate() {
-            bytes[index * 8..index * 8 + 8].copy_from_slice(&word.to_le_bytes());
+        match self.crypto.as_ref() {
+            Some(RingCrypto::Encrypt(aead)) => {
+                let mut nonce = [0u8; 12];
+                nonce[..8]
+                    .copy_from_slice(&meta.meta_nonce_lo.load(Ordering::Acquire).to_le_bytes());
+                nonce[8..]
+                    .copy_from_slice(&meta.meta_nonce_hi.load(Ordering::Acquire).to_le_bytes());
+                let mut tag_bytes = [0u8; 16];
+                tag_bytes[..8]
+                    .copy_from_slice(&meta.meta_tag_lo.load(Ordering::Acquire).to_le_bytes());
+                tag_bytes[8..]
+                    .copy_from_slice(&meta.meta_tag_hi.load(Ordering::Acquire).to_le_bytes());
+                let mut bytes = [0u8; crate::types::SLOT_META_WORDS * 8];
+                for (index, word) in words.iter().enumerate() {
+                    bytes[index * 8..index * 8 + 8].copy_from_slice(&word.to_le_bytes());
+                }
+                // Continuation fragments store the message's first sequence in
+                // `meta.seq`; the writer binds AAD to (slot_seq, message_seq), so read
+                // it from the structural field instead of assuming seq == start.
+                let message_seq = meta.seq.load(Ordering::Acquire);
+                let aad = slot_meta_aad(seq, message_seq, &aead.key_id);
+                aead.key
+                    .open_in_place_separate_tag(
+                        Nonce::assume_unique_for_key(nonce),
+                        Aad::from(aad.as_slice()),
+                        aead::Tag::from(tag_bytes),
+                        &mut bytes,
+                        0..,
+                    )
+                    .map_err(|_| "slot metadata authentication failed")?;
+                for (index, word) in words.iter_mut().enumerate() {
+                    *word = u64::from_le_bytes(bytes[index * 8..index * 8 + 8].try_into().unwrap());
+                }
+                Ok(words)
+            }
+            Some(RingCrypto::Sign { key, key_id }) => {
+                let mut tag_bytes = [0u8; 16];
+                tag_bytes[..8]
+                    .copy_from_slice(&meta.meta_tag_lo.load(Ordering::Acquire).to_le_bytes());
+                tag_bytes[8..]
+                    .copy_from_slice(&meta.meta_tag_hi.load(Ordering::Acquire).to_le_bytes());
+                let mut bytes = [0u8; crate::types::SLOT_META_WORDS * 8];
+                for (index, word) in words.iter().enumerate() {
+                    bytes[index * 8..index * 8 + 8].copy_from_slice(&word.to_le_bytes());
+                }
+                let message_seq = meta.seq.load(Ordering::Acquire);
+                let aad = slot_meta_aad(seq, message_seq, key_id);
+                if !verify_hmac16(key, &aad, &bytes, &tag_bytes) {
+                    return Err("slot metadata authentication failed");
+                }
+                Ok(words)
+            }
+            None => Ok(words),
         }
-        // Continuation fragments store the message's first sequence in
-        // `meta.seq`; the writer binds AAD to (slot_seq, message_seq), so read
-        // it from the structural field instead of assuming seq == start.
-        let message_seq = meta.seq.load(Ordering::Acquire);
-        let aad = slot_meta_aad(seq, message_seq, &aead.key_id);
-        aead.key
-            .open_in_place_separate_tag(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::from(aad.as_slice()),
-                aead::Tag::from(tag_bytes),
-                &mut bytes,
-                0..,
-            )
-            .map_err(|_| "slot metadata authentication failed")?;
-        for (index, word) in words.iter_mut().enumerate() {
-            *word = u64::from_le_bytes(bytes[index * 8..index * 8 + 8].try_into().unwrap());
-        }
-        Ok(words)
     }
 
     fn store_slot_crypto(&self, seq: u64, nonce: [u8; 12], tag: [u8; 16]) {
@@ -1476,34 +1870,234 @@ impl RingBuffer {
         meta.meta_nonce_hi.store(0, Ordering::Release);
         meta.meta_tag_lo.store(0, Ordering::Release);
         meta.meta_tag_hi.store(0, Ordering::Release);
+        meta.sample_tags_len.store(0, Ordering::Release);
+        meta.sample_tags_nonce_lo.store(0, Ordering::Release);
+        meta.sample_tags_nonce_hi.store(0, Ordering::Release);
+        meta.sample_tags_tag_lo.store(0, Ordering::Release);
+        meta.sample_tags_tag_hi.store(0, Ordering::Release);
+    }
+
+    fn store_sample_tags(
+        &self,
+        seq: u64,
+        message_seq: u64,
+        encoded: &[u8],
+    ) -> Result<(), &'static str> {
+        let meta = self.meta_at(seq);
+        if encoded.is_empty() {
+            meta.sample_tags_len.store(0, Ordering::Release);
+            meta.sample_tags_nonce_lo.store(0, Ordering::Release);
+            meta.sample_tags_nonce_hi.store(0, Ordering::Release);
+            meta.sample_tags_tag_lo.store(0, Ordering::Release);
+            meta.sample_tags_tag_hi.store(0, Ordering::Release);
+            return Ok(());
+        }
+        if encoded.len() > MAX_SAMPLE_TAGS_LEN {
+            return Err("per-sample DDS data tags exceed 256 bytes");
+        }
+        let key_id = self
+            .crypto
+            .as_ref()
+            .map(RingCrypto::key_id)
+            .copied()
+            .unwrap_or([0u8; 32]);
+        let aad = sample_tags_aad(seq, message_seq, &key_id);
+        match self.crypto.as_ref() {
+            Some(RingCrypto::Encrypt(aead)) => {
+                let mut nonce = [0u8; 12];
+                SystemRandom::new()
+                    .fill(&mut nonce)
+                    .map_err(|_| "SHM sample tags nonce generation failed")?;
+                let mut cipher = encoded.to_vec();
+                let tag = aead
+                    .key
+                    .seal_in_place_separate_tag(
+                        Nonce::assume_unique_for_key(nonce),
+                        Aad::from(aad.as_slice()),
+                        &mut cipher,
+                    )
+                    .map_err(|_| "SHM sample tags encryption failed")?;
+                let mut tag_bytes = [0u8; 16];
+                tag_bytes.copy_from_slice(tag.as_ref());
+                meta.sample_tags_nonce_lo.store(
+                    u64::from_le_bytes(nonce[..8].try_into().unwrap()),
+                    Ordering::Release,
+                );
+                meta.sample_tags_nonce_hi.store(
+                    u32::from_le_bytes(nonce[8..].try_into().unwrap()),
+                    Ordering::Release,
+                );
+                meta.sample_tags_tag_lo.store(
+                    u64::from_le_bytes(tag_bytes[..8].try_into().unwrap()),
+                    Ordering::Release,
+                );
+                meta.sample_tags_tag_hi.store(
+                    u64::from_le_bytes(tag_bytes[8..].try_into().unwrap()),
+                    Ordering::Release,
+                );
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        cipher.as_ptr(),
+                        meta.sample_tags_cipher.as_ptr() as *mut u8,
+                        cipher.len(),
+                    );
+                }
+            }
+            Some(RingCrypto::Sign { key, .. }) => {
+                let tag = hmac16(key, &aad, encoded)?;
+                meta.sample_tags_nonce_lo.store(0, Ordering::Release);
+                meta.sample_tags_nonce_hi.store(0, Ordering::Release);
+                meta.sample_tags_tag_lo.store(
+                    u64::from_le_bytes(tag[..8].try_into().unwrap()),
+                    Ordering::Release,
+                );
+                meta.sample_tags_tag_hi.store(
+                    u64::from_le_bytes(tag[8..].try_into().unwrap()),
+                    Ordering::Release,
+                );
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        encoded.as_ptr(),
+                        meta.sample_tags_cipher.as_ptr() as *mut u8,
+                        encoded.len(),
+                    );
+                }
+            }
+            None => {
+                meta.sample_tags_nonce_lo.store(0, Ordering::Release);
+                meta.sample_tags_nonce_hi.store(0, Ordering::Release);
+                meta.sample_tags_tag_lo.store(0, Ordering::Release);
+                meta.sample_tags_tag_hi.store(0, Ordering::Release);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        encoded.as_ptr(),
+                        meta.sample_tags_cipher.as_ptr() as *mut u8,
+                        encoded.len(),
+                    );
+                }
+            }
+        }
+        meta.sample_tags_len
+            .store(encoded.len() as u32, Ordering::Release);
+        Ok(())
+    }
+
+    fn open_sample_tags(&self, seq: u64, message_seq: u64) -> Result<Vec<u8>, &'static str> {
+        let meta = self.meta_at(seq);
+        let len = meta.sample_tags_len.load(Ordering::Acquire) as usize;
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        if len > MAX_SAMPLE_TAGS_LEN {
+            return Err("invalid per-sample DDS data tag length");
+        }
+        let mut data = vec![0u8; len];
+        unsafe {
+            std::ptr::copy_nonoverlapping(meta.sample_tags_cipher.as_ptr(), data.as_mut_ptr(), len);
+        }
+        let key_id = self
+            .crypto
+            .as_ref()
+            .map(RingCrypto::key_id)
+            .copied()
+            .unwrap_or([0u8; 32]);
+        let aad = sample_tags_aad(seq, message_seq, &key_id);
+        match self.crypto.as_ref() {
+            Some(RingCrypto::Encrypt(aead)) => {
+                let mut nonce = [0u8; 12];
+                nonce[..8].copy_from_slice(
+                    &meta
+                        .sample_tags_nonce_lo
+                        .load(Ordering::Acquire)
+                        .to_le_bytes(),
+                );
+                nonce[8..].copy_from_slice(
+                    &meta
+                        .sample_tags_nonce_hi
+                        .load(Ordering::Acquire)
+                        .to_le_bytes(),
+                );
+                let mut tag_bytes = [0u8; 16];
+                tag_bytes[..8].copy_from_slice(
+                    &meta
+                        .sample_tags_tag_lo
+                        .load(Ordering::Acquire)
+                        .to_le_bytes(),
+                );
+                tag_bytes[8..].copy_from_slice(
+                    &meta
+                        .sample_tags_tag_hi
+                        .load(Ordering::Acquire)
+                        .to_le_bytes(),
+                );
+                aead.key
+                    .open_in_place_separate_tag(
+                        Nonce::assume_unique_for_key(nonce),
+                        Aad::from(aad.as_slice()),
+                        aead::Tag::from(tag_bytes),
+                        &mut data,
+                        0..,
+                    )
+                    .map_err(|_| "per-sample DDS data tag authentication failed")?;
+                Ok(data)
+            }
+            Some(RingCrypto::Sign { key, .. }) => {
+                let mut tag_bytes = [0u8; 16];
+                tag_bytes[..8].copy_from_slice(
+                    &meta
+                        .sample_tags_tag_lo
+                        .load(Ordering::Acquire)
+                        .to_le_bytes(),
+                );
+                tag_bytes[8..].copy_from_slice(
+                    &meta
+                        .sample_tags_tag_hi
+                        .load(Ordering::Acquire)
+                        .to_le_bytes(),
+                );
+                if !verify_hmac16(key, &aad, &data, &tag_bytes) {
+                    return Err("per-sample DDS data tag authentication failed");
+                }
+                Ok(data)
+            }
+            None => Ok(data),
+        }
     }
 
     /// Encrypt the contiguous payload span in place and store its nonce/tag in
     /// the first slot metadata. Must run before the first slot's sequence is
     /// released (continuation fragments are not readable until then).
     fn seal_span(&self, first: u64, total: usize) -> Result<(), &'static str> {
-        let Some(aead) = self.aead.as_ref() else {
-            return Ok(());
-        };
-        let mut nonce = [0u8; 12];
-        SystemRandom::new()
-            .fill(&mut nonce)
-            .map_err(|_| "SHM encryption nonce generation failed")?;
-        let aad = shm_aad(first, total, &aead.key_id);
         let ptr = self.slot_base(first);
         let slice = unsafe { std::slice::from_raw_parts_mut(ptr, total) };
-        let tag = aead
-            .key
-            .seal_in_place_separate_tag(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::from(aad.as_slice()),
-                slice,
-            )
-            .map_err(|_| "SHM encryption failed")?;
-        let mut tag_bytes = [0u8; 16];
-        tag_bytes.copy_from_slice(tag.as_ref());
-        self.store_slot_crypto(first, nonce, tag_bytes);
-        Ok(())
+        match self.crypto.as_ref() {
+            Some(RingCrypto::Encrypt(aead)) => {
+                let mut nonce = [0u8; 12];
+                SystemRandom::new()
+                    .fill(&mut nonce)
+                    .map_err(|_| "SHM encryption nonce generation failed")?;
+                let aad = shm_aad(first, total, &aead.key_id);
+                let tag = aead
+                    .key
+                    .seal_in_place_separate_tag(
+                        Nonce::assume_unique_for_key(nonce),
+                        Aad::from(aad.as_slice()),
+                        slice,
+                    )
+                    .map_err(|_| "SHM encryption failed")?;
+                let mut tag_bytes = [0u8; 16];
+                tag_bytes.copy_from_slice(tag.as_ref());
+                self.store_slot_crypto(first, nonce, tag_bytes);
+                Ok(())
+            }
+            Some(RingCrypto::Sign { key, key_id }) => {
+                let aad = shm_aad(first, total, key_id);
+                let tag = hmac16(key, &aad, slice)?;
+                self.store_slot_crypto(first, [0u8; 12], tag);
+                Ok(())
+            }
+            None => Ok(()),
+        }
     }
 
     fn decrypt_payload(
@@ -1512,31 +2106,54 @@ impl RingBuffer {
         total: usize,
         data: &mut [u8],
     ) -> Result<(), &'static str> {
-        let Some(aead) = self.aead.as_ref() else {
-            return Ok(());
-        };
         let meta = self.meta_at(start);
-        let mut nonce = [0u8; 12];
-        nonce[..8].copy_from_slice(&meta.nonce_lo.load(Ordering::Acquire).to_le_bytes());
-        nonce[8..].copy_from_slice(&meta.nonce_hi.load(Ordering::Acquire).to_le_bytes());
-        let mut tag_bytes = [0u8; 16];
-        tag_bytes[..8].copy_from_slice(&meta.tag_lo.load(Ordering::Acquire).to_le_bytes());
-        tag_bytes[8..].copy_from_slice(&meta.tag_hi.load(Ordering::Acquire).to_le_bytes());
-        let aad = shm_aad(start, total, &aead.key_id);
-        aead.key
-            .open_in_place_separate_tag(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::from(aad.as_slice()),
-                aead::Tag::from(tag_bytes),
-                data,
-                0..,
-            )
-            .map_err(|_| "slot authentication failed")?;
-        Ok(())
+        match self.crypto.as_ref() {
+            Some(RingCrypto::Encrypt(aead)) => {
+                let mut nonce = [0u8; 12];
+                nonce[..8].copy_from_slice(&meta.nonce_lo.load(Ordering::Acquire).to_le_bytes());
+                nonce[8..].copy_from_slice(&meta.nonce_hi.load(Ordering::Acquire).to_le_bytes());
+                let mut tag_bytes = [0u8; 16];
+                tag_bytes[..8].copy_from_slice(&meta.tag_lo.load(Ordering::Acquire).to_le_bytes());
+                tag_bytes[8..].copy_from_slice(&meta.tag_hi.load(Ordering::Acquire).to_le_bytes());
+                let aad = shm_aad(start, total, &aead.key_id);
+                aead.key
+                    .open_in_place_separate_tag(
+                        Nonce::assume_unique_for_key(nonce),
+                        Aad::from(aad.as_slice()),
+                        aead::Tag::from(tag_bytes),
+                        data,
+                        0..,
+                    )
+                    .map_err(|_| "slot authentication failed")?;
+                Ok(())
+            }
+            Some(RingCrypto::Sign { key, key_id }) => {
+                let mut tag_bytes = [0u8; 16];
+                tag_bytes[..8].copy_from_slice(&meta.tag_lo.load(Ordering::Acquire).to_le_bytes());
+                tag_bytes[8..].copy_from_slice(&meta.tag_hi.load(Ordering::Acquire).to_le_bytes());
+                let aad = shm_aad(start, total, key_id);
+                if !verify_hmac16(key, &aad, data, &tag_bytes) {
+                    return Err("slot authentication failed");
+                }
+                Ok(())
+            }
+            None => Ok(()),
+        }
     }
 
     fn is_encrypted(&self) -> bool {
-        self.aead.is_some()
+        matches!(self.crypto.as_ref(), Some(RingCrypto::Encrypt(_)))
+    }
+
+    fn is_protected(&self) -> bool {
+        self.crypto.is_some()
+    }
+
+    fn protection_error(&self) -> &'static str {
+        match self.crypto.as_ref() {
+            Some(RingCrypto::Sign { .. }) => "slot is authenticated",
+            _ => "slot is encrypted",
+        }
     }
 
     /// Offered QoS of the publisher that wrote the message starting at
@@ -1715,12 +2332,31 @@ impl RingBuffer {
         data: &[u8],
         source_qos: Option<SourceQos>,
         source_gid: Option<[u8; 16]>,
+        sample_tags: &[u8],
     ) -> Result<(), &'static str> {
         self.prepare_span(first, data.len());
         unsafe {
             std::ptr::copy_nonoverlapping(data.as_ptr(), self.slot_base(first), data.len());
         }
+        if !sample_tags.is_empty() {
+            self.store_sample_tags(first, first, sample_tags)?;
+        }
         self.finish_span(first, data.len(), source_qos, source_gid)
+    }
+
+    /// Sample data tags stored with the message starting at `sequence`.
+    pub(crate) fn sample_tags(&self, sequence: u64) -> Result<Vec<(String, String)>, &'static str> {
+        let Some(start) = self.resolve_start(sequence) else {
+            return Err("no data at this sequence number");
+        };
+        if self.load_slot_len(start) == 0 {
+            return Err("slot not yet written");
+        }
+        let encoded = self.open_sample_tags(start, start)?;
+        if encoded.is_empty() {
+            return Ok(Vec::new());
+        }
+        decode_sample_tags(&encoded)
     }
 
     /// Invalidate a reserved span so a reader cannot observe a previous
@@ -1864,6 +2500,16 @@ impl RingBuffer {
         source_qos: Option<SourceQos>,
         source_gid: Option<[u8; 16]>,
     ) -> Result<u64, &'static str> {
+        self.write_with_source_gid_and_encoded_tags(data, source_qos, source_gid, &[])
+    }
+
+    fn write_with_source_gid_and_encoded_tags(
+        &self,
+        data: &[u8],
+        source_qos: Option<SourceQos>,
+        source_gid: Option<[u8; 16]>,
+        encoded_tags: &[u8],
+    ) -> Result<u64, &'static str> {
         let capacity = self.payload_capacity();
         if capacity == 0 {
             return Err("message exceeds ring capacity");
@@ -1873,8 +2519,19 @@ impl RingBuffer {
             return Err("message exceeds ring capacity");
         }
         let write_idx = self.reserve_span(slots)?;
-        self.publish_span(write_idx, data, source_qos, source_gid)?;
+        self.publish_span(write_idx, data, source_qos, source_gid, encoded_tags)?;
         Ok(write_idx)
+    }
+
+    pub(crate) fn write_with_source_gid_and_tags(
+        &self,
+        data: &[u8],
+        source_qos: Option<SourceQos>,
+        source_gid: Option<[u8; 16]>,
+        tags: &[(String, String)],
+    ) -> Result<u64, &'static str> {
+        let encoded = encode_sample_tags(tags)?;
+        self.write_with_source_gid_and_encoded_tags(data, source_qos, source_gid, &encoded)
     }
 
     /// Start sequence for a span that must not cross the physical ring end.
@@ -2092,17 +2749,26 @@ impl RingBuffer {
     fn decode_creator_metadata(&self) -> Result<([u8; MAX_RING_ENCLAVE_LEN], u8), &'static str> {
         let header = unsafe { &*self.header };
         let mut plaintext = header.creator_cipher;
-        if let Some(aead) = self.aead.as_ref() {
-            let aad = creator_aad(header.capacity, header.slot_size, &aead.key_id);
-            aead.key
-                .open_in_place_separate_tag(
-                    Nonce::assume_unique_for_key(header.creator_nonce),
-                    Aad::from(aad.as_slice()),
-                    aead::Tag::from(header.creator_tag),
-                    &mut plaintext,
-                    0..,
-                )
-                .map_err(|_| "SHM creator metadata authentication failed")?;
+        match self.crypto.as_ref() {
+            Some(RingCrypto::Encrypt(aead)) => {
+                let aad = creator_aad(header.capacity, header.slot_size, &aead.key_id);
+                aead.key
+                    .open_in_place_separate_tag(
+                        Nonce::assume_unique_for_key(header.creator_nonce),
+                        Aad::from(aad.as_slice()),
+                        aead::Tag::from(header.creator_tag),
+                        &mut plaintext,
+                        0..,
+                    )
+                    .map_err(|_| "SHM creator metadata authentication failed")?;
+            }
+            Some(RingCrypto::Sign { key, key_id }) => {
+                let aad = creator_aad(header.capacity, header.slot_size, key_id);
+                if !verify_hmac16(key, &aad, &plaintext, &header.creator_tag) {
+                    return Err("SHM creator metadata authentication failed");
+                }
+            }
+            None => {}
         }
         Ok((plaintext, plaintext[0]))
     }
@@ -2326,7 +2992,27 @@ impl LocalPubSub {
         keep_all: bool,
         creator: Option<(&str, AclDirection)>,
     ) -> io::Result<Self> {
-        let ring_buf = RingBuffer::create_with_creator(name, slots, slot_size, keep_all, creator)?;
+        Self::new_with_creator_and_crypto(
+            name,
+            slots,
+            slot_size,
+            keep_all,
+            creator,
+            TopicCryptoPolicy::legacy(),
+        )
+    }
+
+    pub fn new_with_creator_and_crypto(
+        name: &str,
+        slots: u32,
+        slot_size: u32,
+        keep_all: bool,
+        creator: Option<(&str, AclDirection)>,
+        policy: TopicCryptoPolicy,
+    ) -> io::Result<Self> {
+        let ring_buf = RingBuffer::create_with_creator_and_policy(
+            name, slots, slot_size, keep_all, creator, policy,
+        )?;
         let efd =
             EventFd::from_value_and_flags(0, EfdFlags::EFD_SEMAPHORE | EfdFlags::EFD_NONBLOCK)?;
         let (cross_process_eventfd, hub_claim) = hub_cross_process_eventfd(name, efd.as_raw_fd());
@@ -2368,18 +3054,53 @@ impl LocalPubSub {
         keep_all: bool,
         creator: Option<(&str, AclDirection)>,
     ) -> io::Result<Self> {
-        match Self::open_existing(name, keep_all) {
+        Self::create_or_attach_with_creator_and_crypto(
+            name,
+            slots,
+            slot_size,
+            keep_all,
+            creator,
+            TopicCryptoPolicy::legacy(),
+        )
+    }
+
+    pub fn create_or_attach_with_creator_and_crypto(
+        name: &str,
+        slots: u32,
+        slot_size: u32,
+        keep_all: bool,
+        creator: Option<(&str, AclDirection)>,
+        policy: TopicCryptoPolicy,
+    ) -> io::Result<Self> {
+        match Self::open_existing_with_policy(name, keep_all, policy) {
             Ok(pubsub) => Ok(pubsub),
             Err(error)
                 if matches!(
                     error.kind(),
-                    ErrorKind::NotFound | ErrorKind::InvalidData | ErrorKind::UnexpectedEof
+                    ErrorKind::NotFound
+                        | ErrorKind::InvalidData
+                        | ErrorKind::UnexpectedEof
+                        | ErrorKind::PermissionDenied
                 ) =>
             {
-                Self::create_or_open_with_creator(name, slots, slot_size, keep_all, creator)
+                // A policy/key mismatch on an existing ring must fail closed;
+                // never replace a live ring with a different crypto policy.
+                if error.kind() == ErrorKind::PermissionDenied && Self::ring_exists(name) {
+                    return Err(error);
+                }
+                Self::create_or_open_with_creator_and_crypto(
+                    name, slots, slot_size, keep_all, creator, policy,
+                )
             }
             Err(error) => Err(error),
         }
+    }
+
+    fn ring_exists(name: &str) -> bool {
+        if shm_ring_exists(name) {
+            return true;
+        }
+        fallback_ring_path(name).is_some_and(|path| path.exists())
     }
 
     /// Create or open a shared-memory pub/sub channel.
@@ -2405,8 +3126,27 @@ impl LocalPubSub {
         keep_all: bool,
         creator: Option<(&str, AclDirection)>,
     ) -> io::Result<Self> {
-        let ring_buf =
-            RingBuffer::create_or_open_with_creator(name, slots, slot_size, keep_all, creator)?;
+        Self::create_or_open_with_creator_and_crypto(
+            name,
+            slots,
+            slot_size,
+            keep_all,
+            creator,
+            TopicCryptoPolicy::legacy(),
+        )
+    }
+
+    pub fn create_or_open_with_creator_and_crypto(
+        name: &str,
+        slots: u32,
+        slot_size: u32,
+        keep_all: bool,
+        creator: Option<(&str, AclDirection)>,
+        policy: TopicCryptoPolicy,
+    ) -> io::Result<Self> {
+        let ring_buf = RingBuffer::create_or_open_with_creator_and_policy(
+            name, slots, slot_size, keep_all, creator, policy,
+        )?;
         let efd =
             EventFd::from_value_and_flags(0, EfdFlags::EFD_SEMAPHORE | EfdFlags::EFD_NONBLOCK)?;
         let (cross_process_eventfd, hub_claim) = hub_cross_process_eventfd(name, efd.as_raw_fd());
@@ -2432,7 +3172,15 @@ impl LocalPubSub {
     /// perturb a live endpoint's ring (for example by requesting a larger slot
     /// size and forcing `create_or_open` to start a fresh segment).
     pub fn open_existing(name: &str, keep_all: bool) -> io::Result<Self> {
-        let ring_buf = RingBuffer::open(name, keep_all)?;
+        Self::open_existing_with_policy(name, keep_all, TopicCryptoPolicy::legacy())
+    }
+
+    pub fn open_existing_with_policy(
+        name: &str,
+        keep_all: bool,
+        policy: TopicCryptoPolicy,
+    ) -> io::Result<Self> {
+        let ring_buf = RingBuffer::open_with_policy(name, keep_all, policy)?;
         let efd =
             EventFd::from_value_and_flags(0, EfdFlags::EFD_SEMAPHORE | EfdFlags::EFD_NONBLOCK)?;
         let (cross_process_eventfd, hub_claim) = hub_cross_process_eventfd(name, efd.as_raw_fd());
@@ -2449,6 +3197,16 @@ impl LocalPubSub {
             reader_slot: std::sync::atomic::AtomicUsize::new(NO_READER_SLOT),
             reader_tokens: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Raw ring header pointer (diagnostics/tests).
+    pub fn header_ptr(&self) -> *mut RingBufferHeader {
+        self.ring_buf.header_ptr()
+    }
+
+    /// Raw ring payload base pointer (diagnostics/tests).
+    pub fn data_ptr(&self) -> *mut u8 {
+        self.ring_buf.data_ptr()
     }
 
     /// Enclave path of the endpoint that created this ring.
@@ -2754,6 +3512,47 @@ impl LocalPubSub {
         Ok(seq)
     }
 
+    /// Publish a message carrying per-sample DDS data tags.
+    pub fn publish_with_tags_and_source(
+        &self,
+        data: &[u8],
+        publisher_gid: [u8; 16],
+        source_qos: Option<SourceQos>,
+        tags: &[(String, String)],
+    ) -> Result<u64, &'static str> {
+        let source_gid = (publisher_gid != [0u8; 16]).then_some(publisher_gid);
+        let seq = self
+            .ring_buf
+            .write_with_source_gid_and_tags(data, source_qos, source_gid, tags)?;
+        self.timestamps.lock().unwrap().insert(seq, Instant::now());
+        if publisher_gid != [0u8; 16] {
+            self.publisher_gids
+                .lock()
+                .unwrap()
+                .insert(seq, publisher_gid);
+        }
+        let _ = self.eventfd.write(1u64);
+        if self.cross_process_eventfd >= 0 && self.cross_process_eventfd != self.eventfd.as_raw_fd()
+        {
+            let _ = unsafe {
+                libc::write(
+                    self.cross_process_eventfd,
+                    &1u64 as *const u64 as *const libc::c_void,
+                    std::mem::size_of::<u64>(),
+                )
+            };
+        }
+        Ok(seq)
+    }
+
+    /// Read per-sample DDS data tags stored with a message.
+    pub fn sample_data_tags(
+        &self,
+        sequence_number: u64,
+    ) -> Result<Vec<(String, String)>, &'static str> {
+        self.ring_buf.sample_tags(sequence_number)
+    }
+
     /// Publish data to the ring buffer and signal readers via eventfd (legacy, no GID).
     pub fn publish(&self, data: &[u8]) -> Result<u64, &'static str> {
         self.publish_with_gid(data, [0u8; 16])
@@ -2869,8 +3668,8 @@ impl LocalPubSub {
         &self,
         sequence_number: u64,
     ) -> Result<(u64, usize, *const u8), &'static str> {
-        if self.ring_buf.is_encrypted() {
-            return Err("slot is encrypted");
+        if self.ring_buf.is_protected() {
+            return Err(self.ring_buf.protection_error());
         }
         let start = match self.ring_buf.resolve_start(sequence_number) {
             Some(start) => start,
@@ -2943,7 +3742,7 @@ impl LocalPubSub {
         if !self.ring_buf.span_is_current(start, total) {
             return Err("slot overwritten");
         }
-        if self.ring_buf.is_encrypted() {
+        if self.ring_buf.is_protected() {
             let mut plain = vec![0u8; total];
             let copy_len = total.min(out.len());
             unsafe {
@@ -3014,7 +3813,7 @@ impl LocalPubSub {
         if !self.ring_buf.span_is_current(start, total) {
             return Err("slot overwritten");
         }
-        if self.ring_buf.is_encrypted() {
+        if self.ring_buf.is_protected() {
             let mut plain = vec![0u8; total];
             unsafe {
                 std::ptr::copy_nonoverlapping(
@@ -3327,7 +4126,7 @@ impl LocalPubSub {
             return None;
         }
         let slots = span_slot_count(len, self.ring_buf.payload_capacity());
-        if self.ring_buf.is_encrypted() {
+        if self.ring_buf.is_protected() {
             let mut plain = vec![0u8; len];
             self.ring_buf
                 .read_message(sequence_number, &mut plain)

@@ -159,7 +159,7 @@ one path.
 | `events.rs`            | Deadline and liveliness monitoring, QoS event bookkeeping.                                                                                                                                                                                                                                                                                                                                                         |
 | `filter.rs`            | Content filtering for subscriptions.                                                                                                                                                                                                                                                                                                                                                                               |
 | `graph_cache.rs`       | Thin cache facade over daemon-provided graph data.                                                                                                                                                                                                                                                                                                                                                                 |
-| `types.rs`             | Core types: `NodeId`, `TopicHash`, `QosProfile`, entity metadata, `fxhash`; `RingBufferHeader`/`SlotMeta` (layout v7) carry key id, encrypted creator enclave/direction, encrypted slot metadata (timestamp/source QoS/GID), and payload/metadata nonces/tags.                                                                                 |
+| `types.rs`             | Core types: `NodeId`, `TopicHash`, `QosProfile`, entity metadata, `fxhash`; `RingBufferHeader`/`SlotMeta` (layout v8) carry key id, encrypted creator enclave/direction, encrypted slot metadata (timestamp/source QoS/GID), and payload/metadata nonces/tags.                                                                                 |
 | `serialize.rs`         | CDR serialization helpers via the `cdr-encoding` crate.                                                                                                                                                                                                                                                                                                                                                            |
 | `wait.rs`              | `epoll`-based wait set multiplexing subscription, service, and guard-condition eventfds, with optional timerfd polling.                                                                                                                                                                                                                                                                                            |
 
@@ -516,7 +516,7 @@ create a topic ring owns its slot size and depth; later endpoints attach to
 that existing header instead of unlinking and splitting the topic. A configured
 `max_message_size` below the 64 KiB default keeps the requested QoS depth for
 explicitly small rings. Slot metadata lives in a separate array, so payload
-slots are one contiguous region. Ring layout v7 adds an encrypted creator
+slots are one contiguous region. Ring layout v8 adds an encrypted creator
 enclave/direction record in the header, a 32-byte encryption key id, and
 separate payload/metadata nonces and tags in each `SlotMeta`. When
 `QAXON_SHM_ENCRYPTION` is enabled (default), each payload span is sealed in
@@ -686,7 +686,9 @@ wait set.
   (`QAXON_DDS_DATA_TAGS`), and governance protection kinds are enforced;
   per-endpoint partition/tag metadata travels through SHM and `QXSYNC03` graph
   sync and is exposed in graph RPC endpoint info. PKI enrollment supports direct
-  CSR POST and EST; ACME/SCEP are not implemented.
+  CSR POST, EST (`/cacerts`, `/csrattrs`, multipart), ACME v2 http-01, and
+  SCEP (encrypted PKCS#7/CertRep) are implemented, with Certificate
+  Transparency SCT enforcement and ML-DSA X.509/TLS/CMS opt-in.
 - Multiple service servers with the same name in one session share the request
   ring but claim each request through unique server tokens, so each request is
   handled by exactly one server.

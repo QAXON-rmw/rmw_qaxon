@@ -1,3 +1,4 @@
+pub mod dds;
 pub mod direct;
 pub mod events;
 pub mod graph;

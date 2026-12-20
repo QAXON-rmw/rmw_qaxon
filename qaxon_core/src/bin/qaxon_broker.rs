@@ -277,6 +277,9 @@ fn main() -> Result<(), String> {
         libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
     }
     qaxon_core::quic_transport::install_quic_crypto();
+    if let Err(error) = qaxon_core::hardening::harden_process_from_env() {
+        return Err(format!("process hardening failed: {error}"));
+    }
     qaxon_core::security_config::warn_if_unauthenticated();
     let _ocsp_responder = match qaxon_core::ocsp_responder::spawn_from_env() {
         Ok(Some((addr, handle))) => {

@@ -680,6 +680,164 @@ pub extern "C" fn qaxon_session_publish_with_gid(
         }
     }
 }
+fn parse_tag_list(raw: &str) -> Result<Vec<(String, String)>, String> {
+    let mut tags = Vec::new();
+    for item in raw.split(';') {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let Some((name, value)) = item.split_once('=') else {
+            return Err(format!(
+                "invalid data tag entry '{item}': expected name=value"
+            ));
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.is_empty() || value.is_empty() {
+            return Err("data tag name/value must not be empty".into());
+        }
+        if tags
+            .iter()
+            .any(|(existing, _): &(String, String)| existing == name)
+        {
+            return Err(format!("duplicate data tag name '{name}'"));
+        }
+        tags.push((name.to_string(), value.to_string()));
+    }
+    Ok(tags)
+}
+
+#[no_mangle]
+pub extern "C" fn qaxon_session_publish_with_tags(
+    session_id: u64,
+    topic_name: *const c_char,
+    publisher_gid: *const u8,
+    data: *const u8,
+    len: u32,
+    tags: *const c_char,
+) -> i64 {
+    if topic_name.is_null() || data.is_null() || tags.is_null() {
+        return -1;
+    }
+    let Ok(name) = (unsafe { CStr::from_ptr(topic_name) }).to_str() else {
+        return -1;
+    };
+    let Ok(tag_text) = (unsafe { CStr::from_ptr(tags) }).to_str() else {
+        return -1;
+    };
+    let tags = match parse_tag_list(tag_text) {
+        Ok(tags) => tags,
+        Err(error) => {
+            eprintln!("[rmw_qaxon] qaxon_session_publish_with_tags('{name}'): {error}");
+            return -1;
+        }
+    };
+    let hash = partitioned_fxhash(name);
+    let data_slice = unsafe { std::slice::from_raw_parts(data, len as usize) };
+    let mut gid = [0u8; 16];
+    if !publisher_gid.is_null() {
+        unsafe {
+            std::ptr::copy_nonoverlapping(publisher_gid, gid.as_mut_ptr(), 16);
+        }
+    }
+    match with_session(session_id, |s| {
+        if gid == [0u8; 16] {
+            let gid = make_gid("pub", s.node_id, hash);
+            s.publish_with_gid_and_sample_tags_public(hash, data_slice, gid, &tags)
+        } else {
+            s.publish_with_gid_and_sample_tags_public(hash, data_slice, gid, &tags)
+        }
+    }) {
+        Ok(seq) => seq as i64,
+        Err(error) => {
+            eprintln!("[rmw_qaxon] qaxon_session_publish_with_tags('{name}'): {error}");
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn qaxon_session_sample_data_tags(
+    session_id: u64,
+    topic_name: *const c_char,
+    seq: u64,
+) -> *mut c_char {
+    if topic_name.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Ok(name) = (unsafe { CStr::from_ptr(topic_name) }).to_str() else {
+        return std::ptr::null_mut();
+    };
+    let hash = partitioned_fxhash(name);
+    match with_session(session_id, |s| s.message_data_tags_for_seq(hash, seq)) {
+        Ok(tags) => {
+            let rendered = tags
+                .into_iter()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect::<Vec<_>>()
+                .join(";");
+            match std::ffi::CString::new(rendered) {
+                Ok(text) => text.into_raw(),
+                Err(_) => std::ptr::null_mut(),
+            }
+        }
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn qaxon_session_set_dds_partition_qos(
+    session_id: u64,
+    partitions: *const c_char,
+) -> i32 {
+    if partitions.is_null() {
+        return -1;
+    }
+    let Ok(raw) = (unsafe { CStr::from_ptr(partitions) }).to_str() else {
+        return -1;
+    };
+    let parts: Vec<String> = raw
+        .split([',', ';'])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect();
+    match with_session(session_id, |s| s.set_dds_partition_qos(&parts)) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("[rmw_qaxon] qaxon_session_set_dds_partition_qos: {error}");
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn qaxon_session_set_dds_data_tags_qos(session_id: u64, tags: *const c_char) -> i32 {
+    if tags.is_null() {
+        return -1;
+    }
+    let Ok(raw) = (unsafe { CStr::from_ptr(tags) }).to_str() else {
+        return -1;
+    };
+    let tags = match parse_tag_list(raw) {
+        Ok(tags) => tags
+            .into_iter()
+            .collect::<std::collections::HashMap<_, _>>(),
+        Err(error) => {
+            eprintln!("[rmw_qaxon] qaxon_session_set_dds_data_tags_qos: {error}");
+            return -1;
+        }
+    };
+    match with_session(session_id, |s| s.set_dds_data_tags_qos(tags)) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("[rmw_qaxon] qaxon_session_set_dds_data_tags_qos: {error}");
+            -1
+        }
+    }
+}
+
 /// Publish a message by serializing directly into a reserved ring slot.
 ///
 /// Returns 0 on success, 1 when the caller must use the normal publish path,

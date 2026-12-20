@@ -25,7 +25,12 @@ out of this repository.
   authenticated QKD control datagrams with replay/freshness/sender pinning and
   persistent/per-sender replay/key files, revocation-push chunking/per-peer ACK
   tracking, durable bounded remote-audit retry/spooling and symlink-safe local
-  audit logs,
+  audit logs, Certificate Transparency embedded SCT/log pinning/enforcement,
+  ML-DSA-65 X.509/TLS CertificateVerify/standard CMS and SROS2 p7s, ACME v2
+  http-01/EST `/cacerts`/`/csrattrs`/multipart/SCEP enrollment, native TPM2
+  quote/PCR/key-certification and PKCS#11 token identity/attestation, process
+  hardening, and per-topic selective crypto/per-sample tags/dynamic DDS
+  partitions,
   daemon discovery, daemon-restart registration recovery, session APIs,
   external-PSK `psk_dhe_ke` QKD, QUIC transport, stall recovery, and the broker
   link/bridge/gateway/integration/lifecycle/registry paths.

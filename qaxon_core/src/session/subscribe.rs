@@ -84,6 +84,13 @@ impl Session {
         if !self.acl_allows_topic_name(AclDirection::Subscribe, topic_name, topic_hash) {
             return Err("access denied".into());
         }
+        let crypto_policy = crate::security_config::TopicCryptoPolicy::for_topic(topic_name)?;
+        if let Some(policy) = self.security_policy() {
+            policy.validate_topic_crypto(
+                &crate::security_config::dds_topic_name(topic_name),
+                crypto_policy,
+            )?;
+        }
         let name = super::local_channel_name(self.domain_id, topic_hash);
         let (slot_size, effective_depth) = topic_ring_layout(qos, qos.max_message_size);
         let slot_size = slot_size.min(u32::MAX as usize) as u32;
@@ -97,7 +104,7 @@ impl Session {
         let pubsub = match existing {
             Some(pubsub) => pubsub,
             _ => Arc::new(
-                LocalPubSub::create_or_attach_with_creator(
+                LocalPubSub::create_or_attach_with_creator_and_crypto(
                     &name,
                     effective_depth as u32,
                     slot_size,
@@ -105,6 +112,7 @@ impl Session {
                     creator
                         .as_ref()
                         .map(|(enclave, direction)| (enclave.as_str(), *direction)),
+                    crypto_policy,
                 )
                 .map_err(|e| {
                     format!(
@@ -333,6 +341,47 @@ impl Session {
         Ok(())
     }
 
+    fn enforce_sample_data_tags_map(
+        &self,
+        topic_hash: TopicHash,
+        direction: AclDirection,
+        tags: &[(String, String)],
+    ) -> Result<(), String> {
+        let Some(policy) = self.security_policy() else {
+            return Ok(());
+        };
+        let map: HashMap<String, String> = if tags.is_empty() {
+            crate::security_config::dds_data_tags()
+        } else {
+            tags.iter().cloned().collect()
+        };
+        let topic_name = self
+            .topic_name_cache
+            .read()
+            .unwrap()
+            .get(&topic_hash)
+            .cloned()
+            .unwrap_or_else(|| format!("{:x}", topic_hash));
+        let dds_topic = crate::security_config::dds_topic_name(&topic_name);
+        if policy.allows_dds_with_sample_tags(&dds_topic, direction, &map) {
+            Ok(())
+        } else {
+            Err("access denied by per-sample DDS data tags".into())
+        }
+    }
+
+    fn enforce_sample_tags_on_take(
+        &self,
+        topic_hash: TopicHash,
+        seq: u64,
+        pubsub: &LocalPubSub,
+    ) -> Result<(), String> {
+        let tags = pubsub
+            .sample_data_tags(seq)
+            .map_err(|error| error.to_string())?;
+        self.enforce_sample_data_tags_map(topic_hash, AclDirection::Subscribe, &tags)
+    }
+
     /// Receive a message from the given topic by sequence number.
     ///
     /// # Arguments
@@ -379,6 +428,7 @@ impl Session {
             }
         }
         if let Some((size, ts)) = remote_data {
+            self.enforce_sample_data_tags_map(topic_hash, AclDirection::Subscribe, &[])?;
             let qos_cache = self.subscription_qos_cache.read().unwrap();
             if let Some(rq) = qos_cache.get(&(self.node_id, topic_hash)) {
                 let qos: QosProfile = (*rq).into();
@@ -486,6 +536,7 @@ impl Session {
                 .retain(|&s, _| s >= oldest);
         }
 
+        self.enforce_sample_tags_on_take(topic_hash, seq, pubsub)?;
         let result = pubsub.receive(seq, out);
         if let (Ok(_), Some(ref em)) = (&result, &self.event_monitor) {
             let gid = pubsub
@@ -792,6 +843,7 @@ impl Session {
             }
         }
         if let Some((size, actual_seq, ts)) = remote_data {
+            self.enforce_sample_data_tags_map(topic_hash, AclDirection::Subscribe, &[])?;
             let c = TRACE_RECV_NEXT.fetch_add(1, Ordering::Relaxed);
             if crate::trace::enabled() || c.is_multiple_of(30) {
                 let queue_us = ts.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
@@ -933,6 +985,7 @@ impl Session {
             }
         };
         actual_seq = start;
+        self.enforce_sample_tags_on_take(topic_hash, actual_seq, &pubsub)?;
 
         {
             if let Some(remote_qos) = self.subscription_qos_for(topic_hash, reader_token) {
@@ -1052,7 +1105,7 @@ impl Session {
         };
         for _retry in 0..4 {
             match pubsub.receive_view_resolved(actual_seq) {
-                Err("slot is encrypted") => {
+                Err("slot is encrypted") | Err("slot is authenticated") => {
                     let size = match pubsub.message_size(actual_seq) {
                         Ok(size) if size > 0 => size,
                         Ok(_) => return Ok(DirectTake::Empty),
@@ -1088,6 +1141,14 @@ impl Session {
                         }
                         return Ok(DirectTake::Skipped { next_seq });
                     }
+                    if let Err(error) = self.enforce_sample_tags_on_take(topic_hash, start, &pubsub)
+                    {
+                        pubsub.commit_view(start, len);
+                        if reader_token != 0 {
+                            pubsub.update_reader_token(reader_token, next_seq);
+                        }
+                        return Err(error);
+                    }
                     let accepted = deserialize(&plain[..len])?;
                     pubsub.commit_view(start, len);
                     if reader_token != 0 {
@@ -1122,6 +1183,14 @@ impl Session {
                             pubsub.update_reader_token(reader_token, next_seq);
                         }
                         return Ok(DirectTake::Skipped { next_seq });
+                    }
+                    if let Err(error) = self.enforce_sample_tags_on_take(topic_hash, start, &pubsub)
+                    {
+                        pubsub.commit_view(start, size);
+                        if reader_token != 0 {
+                            pubsub.update_reader_token(reader_token, next_seq);
+                        }
+                        return Err(error);
                     }
                     let slice = unsafe { std::slice::from_raw_parts(ptr, size) };
                     let accepted = deserialize(slice)?;
@@ -1192,8 +1261,18 @@ impl Session {
 
     /// Take a loaned message from a subscription.
     pub fn take_loaned(&self, topic_hash: TopicHash, seq: u64) -> Option<(*const u8, usize)> {
-        let subs = self.subscriptions.lock().unwrap();
-        let pubsub = subs.get(&topic_hash)?;
+        let pubsub = self
+            .subscriptions
+            .lock()
+            .unwrap()
+            .get(&topic_hash)
+            .cloned()?;
+        if self
+            .enforce_sample_tags_on_take(topic_hash, seq, &pubsub)
+            .is_err()
+        {
+            return None;
+        }
         pubsub.take_loaned(seq)
     }
 

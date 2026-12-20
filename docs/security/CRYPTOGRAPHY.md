@@ -59,7 +59,7 @@ Explicit configuration:
 | `QAXON_REVOCATION_PUSH_TTL_SECS` | Lifetime of in-memory pushed revocation entries (default `3600`). |
 | `QAXON_TLS_REVOCATION_HANDSHAKE_WAIT_MS` | Handshake wait budget for online revocation (default `400` ms); single-flight fetches continue in the background, resolved IPs are pinned against DNS rebinding, and URL counts are capped. |
 | `QAXON_OCSP_RESPONDER_LISTEN` | Optional `host:port` where `qaxon_daemon`/standalone `qaxon_broker` hosts an OCSP HTTP responder (daemon-spawned brokers disable themselves to avoid a bind race). Requires `QAXON_OCSP_RESPONDER_CA_CERT`, `QAXON_OCSP_RESPONDER_CERT`, `QAXON_OCSP_RESPONDER_KEY`, and `QAXON_OCSP_RESPONDER_INDEX`. Key permissions/matching and responder chain/EKU are validated; HTTP must remain on a private management network. |
-| `QAXON_PKI_ENROLL_URL` | Optional HTTPS certificate enrollment/renewal endpoint. QAXON generates a fresh P-256 key and CSR, validates the returned chain/CN/SAN/EKU/key match and CRL status, and installs cert/key transactionally. `QAXON_PKI_PROTOCOL=csr|est` selects direct PKCS#10 POST or RFC 7030 EST simple enrollment. With a keystore it auto-enrolls the selected enclave's cert/key; SAN mismatch and revoked/rotated-CA certificates fail closed. ACME/SCEP are not implemented. |
+| `QAXON_PKI_ENROLL_URL` | Optional HTTPS certificate enrollment/renewal endpoint. QAXON generates a fresh P-256 key and CSR, validates the returned chain/CN/DNS+IP SAN/EKU/key match and CRL/online-revocation status, and installs cert/key transactionally. `QAXON_PKI_PROTOCOL=csr|est|acme|scep` selects direct PKCS#10 POST, RFC 7030 EST (`/cacerts`, `/csrattrs`, multipart), ACME v2 http-01, or SCEP encrypted PKCS#7/CertRep. With a keystore it auto-enrolls the selected enclave's cert/key; SAN mismatch and revoked/rotated-CA certificates fail closed. Certificate Transparency SCT enforcement is configured with `QAXON_CT_LOG_TRUST_FILE`/`QAXON_CT_REQUIRE`. |
 | `QAXON_PKI_CA_FILE` / `QAXON_PKI_CERT_FILE` / `QAXON_PKI_KEY_FILE` | Enrollment trust and target files (fall back to `QAXON_TLS_CA_FILE`/`CERT_FILE`/`KEY_FILE`, keystore CA/enclave paths). |
 | `QAXON_PKI_TOKEN_FILE` | Optional bearer token file for the enrollment endpoint (mode `0600`, no symlinks). |
 | `QAXON_PKI_RENEW_BEFORE_SECS` / `QAXON_PKI_CRL_FILE` | Renewal window (default `30` days) and optional CRL bundle checked against existing/issued certificates. |
@@ -145,10 +145,15 @@ Behavior:
   token auth (`QAXON_OCSP_RESPONDER_AUTH_TOKEN_FILE`; matching
   `QAXON_TLS_OCSP_AUTH_TOKEN_FILE` for online OCSP fetch over HTTPS) are
   supported; the managed handle provides graceful shutdown. The
-  `qaxon_core::pki` module provides private-PKI enrollment/renewal via a
-  transactional CSR POST or RFC 7030 EST simpleenroll/simplereenroll adapter
-  with chain/CN/SAN/EKU/key-match/CRL validation, install locking/rollback, and
-  keystore enclave auto-enrollment.
+  `qaxon_core::pki` module provides private-PKI enrollment/renewal via
+  transactional CSR POST, RFC 7030 EST (`/cacerts`, `/csrattrs`, multipart,
+  simpleenroll/simplereenroll, 202 polling, PKCS#7 signer verification), ACME
+  v2 (http-01 challenge directory/listener, ES256 JWS, replay-nonce handling,
+  account key persistence, optional EAB), and SCEP (RFC 8894 PKCSReq/RenewalReq
+  encrypted PKCS#7, CertRep signature/signer-chain/attribute verification)
+  with chain/CN/DNS+IP SAN/EKU/key-match/CRL+online-revocation validation,
+  install locking/rollback, and keystore enclave auto-enrollment. SCEP key
+  transport requires an RSA CA/RA encryption certificate.
 - Authenticated revocation pushes travel as signed `0x54` discovery UDP control
   datagrams (TLS certificate signature, optional ML-DSA composite trailer, or
   HMAC-SHA256 with `QAXON_REVOCATION_PUSH_KEY_FILE`). The daemon validates the
@@ -175,8 +180,28 @@ Behavior:
   enables optional/fail-closed ML-DSA sidecar assertions (`permissions.pqsig`,
   `governance.pqsig`) binding signed SROS2 CMS artifacts to a pinned ML-DSA CA
   key per permissions CA fingerprint (`QAXON_PQ_REQUIRE_KEYSTORE=1` requires
-  them). TLS certificate-chain and CertificateVerify signatures themselves
-  remain classical on the current rustls/OpenSSL stack.
+  them). In addition, `QAXON_TLS_KEY_PROVIDER=mldsa` supports ML-DSA-65 X.509
+  certificate chains (custom DER parser/builder, chain/signature/SAN/EKU/time
+  verification), TLS 1.3 `ML_DSA_65` CertificateVerify in both server and
+  client roles, and standard RFC 5652 CMS SignedData/S/MIME signatures with
+  ML-DSA-65 signed attributes (`QAXON_TLS_PQ_KEY_FILE`); SROS2 `p7s` artifacts
+  may use standard ML-DSA CMS directly instead of a `.pqsig` sidecar.
+- Certificate Transparency (RFC 6962) verifies embedded SCTs in server
+  certificates and PKI-issued certificates. `QAXON_CT_LOG_TRUST_FILE` pins CT
+  log SPKIs keyed by log id; the verifier reconstructs the precertificate
+  TBSCertificate with the SCT extension removed, hashes the issuer SPKI, checks
+  the SCT ECDSA/RSA signature, enforces future-timestamp skew and distinct-log
+  `QAXON_CT_MIN_SCTS`, and fails closed with `QAXON_CT_REQUIRE=1`.
+- Native TPM2 (`QAXON_TLS_KEY_PROVIDER=tpm` + `QAXON_TPM2_DEVICE`) speaks TPM2
+  commands directly (`TPM2_CreatePrimary`, `Sign`, `Quote`, `PCR_Read`,
+  `ReadPublic`, `Certify`, `FlushContext`) and provides TPM quote/PCR
+  verification plus key-provenance certification verified against pinned AK
+  certificate chains (`QAXON_TPM2_AK_CERT_FILE`/`QAXON_TPM2_TRUST_FILE`,
+  `QAXON_TPM2_REQUIRE_ATTESTATION=1`). Native PKCS#11 enforces optional token
+  identity pinning (`CK_TOKEN_INFO` label/manufacturer/model/serial) and
+  optional key-provenance attestation certificate chains
+  (`QAXON_PKCS11_KEY_ATTESTATION_FILE`/`QAXON_PKCS11_ATTESTATION_CA_FILE`,
+  `QAXON_PKCS11_REQUIRE_ATTESTATION=1`).
 - Private key files are opened with `O_NOFOLLOW`, must be owned by the current
   Unix user (or be read by root), and world-writable files are rejected.
   Explicit `QAXON_TLS_KEY_FILE` and passphrase files are strict (`0600`) by
@@ -297,7 +322,7 @@ associated data binds `start_sequence`, total length, and the 32-byte key
 identifier recorded in the ring header, so moving ciphertext between slots or
 rings fails authentication.
 
-Ring layout v7 also encrypts and authenticates metadata:
+Ring layout v8 also encrypts and authenticates metadata:
 
 - The creator enclave path and direction are sealed in
   `RingBufferHeader::creator_cipher` with a random nonce/tag bound to the ring
@@ -474,14 +499,14 @@ Connection setup rejects:
 
 ## Residual limitations and claims not supported
 
-- **TLS certificate signatures remain classical.** QAXON implements composite
-  ML-DSA-65 signatures (pinned per daemon id) for discovery HELLOs and
-  revocation pushes, while X.509 certificate-chain authentication, TLS
-  CertificateVerify, and SROS2 CMS signatures use the system OpenSSL/rustls
-  classical algorithms. A fully post-quantum X.509 identity chain requires
-  ML-DSA-capable CA tooling and stable rustls/webpki certificate signature
-  support; configure `QAXON_PQ_REQUIRE=1` to require QAXON composite signatures
-  on control messages in addition to classical TLS.
+- **Post-quantum X.509/TLS is opt-in.** The default OpenSSL/rustls/webpki path
+  uses classical X.509 certificate-chain and CertificateVerify signatures
+  alongside hybrid X25519+ML-KEM-768 key establishment. ML-DSA-65 X.509 chains,
+  TLS 1.3 CertificateVerify, and standard CMS SignedData are implemented and
+  selected with `QAXON_TLS_KEY_PROVIDER=mldsa`/`QAXON_TLS_PQ_KEY_FILE` (or
+  standard ML-DSA SROS2 CMS p7s); ML-DSA certificate verification is handled by
+  QAXON's DER verifier rather than webpki and does not support OpenSSL-based
+  CRL/OCSP/stapled-OCSP checks, and default PKI key generation remains P-256.
 - **Revocation/rotation bounds.** Configured CRLs (including delta CRLs),
   stapled OCSP, opt-in online CRL-DP/AIA fetching, hosted OCSP responder,
   authenticated push revocation, event-driven TLS/keystore reload, and periodic
@@ -498,20 +523,35 @@ Connection setup rejects:
   ownership/mode checks warn or enforce (`QAXON_STRICT_KEY_PERMISSIONS`), but
   mutually hostile same-UID processes require separate Unix accounts or OS
   sandboxes. Structural ring headers and ring/topic names remain plaintext.
-- **HSM/TPM hardware is external.** QAXON integrates external signers through
-  the `QAXON_EXTERNAL_SIGNER_CMD` protocol, performs startup self-tests, and
-  fail-closes when the bridge is missing or mismatched. It does not bundle
-  PKCS#11/TPM drivers or make a hardware key's security claims; the operator
-  must supply and secure the device/service bridge (and local SHM keystore key
-  files remain file-backed). Production CA enrollment/renewal uses the
-  authenticated PKI endpoint configured by `QAXON_PKI_ENROLL_URL`; certificate
-  transparency checking is not implemented.
+- **Physical hardware/OS and production services remain external.** QAXON
+  implements native PKCS#11/TPM2 providers (tested with compiled mock
+  modules/software TPM), external signer bridge support, startup self-tests,
+  quote/PCR and key-provenance verification, PKI EST/ACME/SCEP clients, and CT
+  enforcement. Physical HSM/TPM2 devices and drivers, production CA/KME/SAE
+  services and secrets, and same-UID kernel isolation (use distinct service
+  accounts/user namespaces; `QAXON_HARDEN_PROCESS=1` disables dumpable/ptrace
+  and sets `no_new_privs`, while `QAXON_REQUIRE_UID_ISOLATION=1` requires
+  hardened startup and `qaxon_core::hardening::verify_peer_uid_isolation`
+  provides fail-closed same-UID peer checks for integrations that invoke it)
+  remain deployment components. OCSP response generation still
+  invokes the system `openssl` CLI. ML-DSA revocation uses classical X.509
+  revocation infrastructure and is not supported by the custom ML-DSA verifier
+  when CRL/OCSP stapling is configured (it fails closed).
 - **DDS-Security coverage.** Standard ROS topics, services, action topics,
   named partitions (`QAXON_DDS_PARTITION`), static data tags
   (`QAXON_DDS_DATA_TAGS`), governance protection kinds, and SROS2 permission
-  criteria are enforced. ROS 2 does not expose per-sample DDS data tags or
-  dynamic partition QoS, so data tags are static endpoint configuration and
-  partition changes require restart.
+  criteria are enforced. QAXON adds per-topic selective SHM cryptography
+  (`QAXON_DDS_TOPIC_CRYPTO`: legacy encrypt, per-topic AES-256-GCM/ChaCha20,
+  HMAC-authenticated sign mode, or explicit plaintext with
+  `QAXON_DDS_ALLOW_PLAINTEXT=1`, using per-topic derived ring keys),
+  per-sample DDS data tags (`Session::publish_with_tags` /
+  `qaxon_session_publish_with_tags`, stored authenticated/encrypted in SHM and
+  rechecked on take; remote/broker tagged publication fails closed rather than
+  dropping tags), and dynamic partition/data-tag QoS
+  (`QAXON_DDS_DYNAMIC_PARTITIONS=1` + `set_dds_partition_qos`/
+  `set_dds_data_tags_qos`, stable topic hash with live partition matching).
+  Standard ROS 2 QoS has no partition field, so these are QAXON extension
+  APIs/C ABI and static environment defaults remain the ROS-facing fallback.
 - **QKD external trust boundaries.** QKD uses KME-derived PSKs with TLS 1.3
   `psk_dhe_ke` forward secrecy and authenticated pre-session control datagrams.
   Physical QKD hardware, KME HTTPS security, SAE credential provisioning, and
@@ -558,6 +598,11 @@ Connection setup rejects:
   hardening/symlink rejection, keystore per-enclave SHM key discovery and
   encrypted-vs-plain key-seed equivalence, tamper-evident local and remote audit
   anchoring, and authenticated pre-session QKD control datagrams.
+- `security_ct`, `security_pq_x509`, `security_pki`, `security_dds`,
+  `security_audit`, and `security_env` integration tests cover CT SCT
+  enforcement, ML-DSA X.509/TLS/CMS handshakes and keystore p7s, ACME/EST/SCEP
+  enrollment, per-topic crypto/per-sample tags/dynamic partitions, remote audit
+  durability/hardening, and QKD persistent replay/peer keys.
 - `security_tls` integration tests perform real QUIC and TCP/TLS handshakes for
   valid mTLS, wrong CA, wrong server name, expired certificates, missing client
   certificates, pinned-only success, pin mismatch, expired pins, CRL

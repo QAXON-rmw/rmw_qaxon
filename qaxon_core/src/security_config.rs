@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use glob::Pattern;
@@ -445,10 +445,27 @@ fn load_provider_signer(
     leaf_der: &[u8],
     certificate_path: &str,
 ) -> Result<(Arc<dyn rustls::sign::SigningKey>, rustls::SignatureScheme), String> {
+    let mldsa_cert = crate::pq_x509::is_ml_dsa_certificate(leaf_der);
+    if mldsa_cert {
+        if matches!(provider, "mldsa" | "ml-dsa" | "pq") {
+            return crate::pq_x509::load_ml_dsa_tls_signer(leaf_der, certificate_path);
+        }
+        return Err(format!(
+            "certificate {certificate_path} uses ML-DSA; set QAXON_TLS_KEY_PROVIDER=mldsa and QAXON_TLS_PQ_KEY_FILE"
+        ));
+    }
+    if matches!(provider, "mldsa" | "ml-dsa" | "pq") {
+        return Err(format!(
+            "QAXON_TLS_KEY_PROVIDER={provider} requires an ML-DSA certificate at {certificate_path}"
+        ));
+    }
     let native_pkcs11 =
         matches!(provider, "pkcs11" | "hsm") && env_nonempty("QAXON_PKCS11_MODULE").is_some();
     if native_pkcs11 {
         return crate::hsm::load_pkcs11_signer(leaf_der, certificate_path);
+    }
+    if provider == "tpm" && env_nonempty("QAXON_TPM2_DEVICE").is_some() {
+        return crate::tpm::load_tpm2_tls_signer(leaf_der, certificate_path);
     }
     load_external_signer(leaf_der, certificate_path)
 }
@@ -636,10 +653,10 @@ impl TlsCredentials {
             .to_ascii_lowercase();
         let external_provider = match key_provider.as_str() {
             "file" => false,
-            "external" | "command" | "hsm" | "tpm" | "pkcs11" => true,
+            "external" | "command" | "hsm" | "tpm" | "pkcs11" | "mldsa" | "ml-dsa" | "pq" => true,
             other => {
                 return Err(format!(
-                    "invalid QAXON_TLS_KEY_PROVIDER '{other}'; expected file, external, hsm, tpm, pkcs11, or command"
+                    "invalid QAXON_TLS_KEY_PROVIDER '{other}'; expected file, external, hsm, tpm, pkcs11, mldsa, or command"
                 ))
             }
         };
@@ -888,7 +905,7 @@ impl TlsCredentials {
         &self,
         provider: Arc<CryptoProvider>,
     ) -> Result<Arc<dyn ServerCertVerifier>, String> {
-        let inner = if self.pinned_only {
+        let inner = if self.pinned_only || self.roots.roots.is_empty() {
             None
         } else {
             Some(
@@ -910,6 +927,7 @@ impl TlsCredentials {
             provider,
             expected_name: expected,
             pins: self.pins.clone(),
+            pinned_only: self.pinned_only,
             crls: self.crls.clone(),
             require_ocsp: self.require_ocsp,
             online_revocation: self.online_revocation,
@@ -924,23 +942,25 @@ impl TlsCredentials {
         &self,
         provider: Arc<CryptoProvider>,
     ) -> Result<Arc<dyn ClientCertVerifier>, String> {
-        let inner: Option<Arc<dyn ClientCertVerifier>> = if self.pinned_only {
-            None
-        } else {
-            Some(
-                rustls::server::WebPkiClientVerifier::builder_with_provider(
-                    self.roots.clone(),
-                    provider.clone(),
+        let inner: Option<Arc<dyn ClientCertVerifier>> =
+            if self.pinned_only || self.roots.roots.is_empty() {
+                None
+            } else {
+                Some(
+                    rustls::server::WebPkiClientVerifier::builder_with_provider(
+                        self.roots.clone(),
+                        provider.clone(),
+                    )
+                    .build()
+                    .map_err(|error| format!("build TLS client verifier: {error}"))?,
                 )
-                .build()
-                .map_err(|error| format!("build TLS client verifier: {error}"))?,
-            )
-        };
+            };
         Ok(Arc::new(QaxonClientVerifier {
             inner,
             root_certs_der: self.root_certs_der.clone(),
             provider,
             pins: self.pins.clone(),
+            pinned_only: self.pinned_only,
             crls: self.crls.clone(),
             online_revocation: self.online_revocation,
             revocation_allow_private: self.revocation_allow_private,
@@ -954,6 +974,12 @@ impl TlsCredentials {
         let Some(leaf) = self.cert_chain.first() else {
             return Err("OCSP response configured without a certificate".into());
         };
+        if crate::pq_x509::is_ml_dsa_certificate(leaf.as_ref()) {
+            return Err(
+                "stapled OCSP with ML-DSA certificates is not supported; remove QAXON_TLS_OCSP_RESPONSE_FILE"
+                    .into(),
+            );
+        }
         validate_ocsp_response(
             &self.ocsp_response,
             leaf.as_ref(),
@@ -1225,9 +1251,11 @@ fn load_root_store(path: &Path) -> Result<(RootCertStore, Vec<Vec<u8>>), String>
     for cert in CertificateDer::pem_slice_iter(&bytes) {
         let cert =
             cert.map_err(|error| format!("parse CA certificate {}: {error}", path.display()))?;
-        roots
-            .add(cert.clone())
-            .map_err(|error| format!("add CA certificate {}: {error}", path.display()))?;
+        if !crate::pq_x509::is_ml_dsa_certificate(cert.as_ref()) {
+            roots
+                .add(cert.clone())
+                .map_err(|error| format!("add CA certificate {}: {error}", path.display()))?;
+        }
         root_certs_der.push(cert.as_ref().to_vec());
     }
     if root_certs_der.is_empty() {
@@ -3517,6 +3545,9 @@ fn verify_revocation_material(
 }
 
 fn ensure_certificate_current(der: &[u8]) -> Result<(), String> {
+    if crate::pq_x509::is_ml_dsa_certificate(der) {
+        return crate::pq_x509::certificate_current(der);
+    }
     let cert = X509::from_der(der).map_err(|error| format!("parse certificate: {error}"))?;
     let now = Asn1Time::days_from_now(0).map_err(|error| format!("read current time: {error}"))?;
     if cert
@@ -3538,6 +3569,30 @@ fn ensure_certificate_current(der: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+fn verify_certificate_ct_chain(
+    leaf_der: &[u8],
+    intermediates: &[CertificateDer<'_>],
+    roots_der: &[Vec<u8>],
+) -> Result<(), String> {
+    let intermediates: Vec<Vec<u8>> = intermediates
+        .iter()
+        .map(|cert| cert.as_ref().to_vec())
+        .collect();
+    crate::ct::verify_certificate_ct(leaf_der, &intermediates, roots_der).map(|_| ())
+}
+
+fn verify_client_certificate_ct_chain(
+    leaf_der: &[u8],
+    intermediates: &[CertificateDer<'_>],
+    roots_der: &[Vec<u8>],
+) -> Result<(), String> {
+    let intermediates: Vec<Vec<u8>> = intermediates
+        .iter()
+        .map(|cert| cert.as_ref().to_vec())
+        .collect();
+    crate::ct::verify_client_certificate_ct(leaf_der, &intermediates, roots_der).map(|_| ())
+}
+
 #[derive(Debug)]
 struct QaxonServerVerifier {
     inner: Option<Arc<rustls::client::WebPkiServerVerifier>>,
@@ -3546,6 +3601,7 @@ struct QaxonServerVerifier {
     provider: Arc<CryptoProvider>,
     expected_name: ServerName<'static>,
     pins: Vec<[u8; 32]>,
+    pinned_only: bool,
     crls: Vec<Vec<u8>>,
     require_ocsp: bool,
     online_revocation: bool,
@@ -3562,7 +3618,7 @@ impl ServerCertVerifier for QaxonServerVerifier {
         ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, RustlsError> {
-        if self.pins.is_empty() && self.inner.is_none() {
+        if self.pins.is_empty() && self.inner.is_none() && self.root_certs_der.is_empty() {
             return Err(RustlsError::General(
                 "pinned-only TLS verifier has no pins configured".into(),
             ));
@@ -3575,9 +3631,51 @@ impl ServerCertVerifier for QaxonServerVerifier {
                 ));
             }
         }
+        let pq_cert = crate::pq_x509::is_ml_dsa_certificate(end_entity.as_ref());
+        if pq_cert {
+            if self.pinned_only {
+                crate::pq_x509::certificate_current(end_entity.as_ref())
+                    .map_err(RustlsError::General)?;
+            } else {
+                if !self.crls.is_empty()
+                    || self.online_revocation
+                    || self.require_ocsp
+                    || !ocsp_response.is_empty()
+                {
+                    return Err(RustlsError::General(
+                        "revocation checking is not supported for ML-DSA certificates".into(),
+                    ));
+                }
+                let intermediates_der: Vec<Vec<u8>> = intermediates
+                    .iter()
+                    .map(|cert| cert.as_ref().to_vec())
+                    .collect();
+                let expected = self.expected_name.to_str().into_owned();
+                crate::pq_x509::verify_ml_dsa_server_chain(
+                    end_entity.as_ref(),
+                    &intermediates_der,
+                    &self.root_certs_der,
+                    &expected,
+                    now.as_secs() as i64,
+                    self.allow_cn_fallback,
+                )
+                .map_err(RustlsError::General)?;
+            }
+            verify_certificate_ct_chain(end_entity.as_ref(), intermediates, &self.root_certs_der)
+                .map_err(RustlsError::General)?;
+            return Ok(ServerCertVerified::assertion());
+        }
         let Some(inner) = self.inner.as_ref() else {
+            if !self.pinned_only {
+                return Err(RustlsError::General(
+                    "classical certificate received but no classical trust anchors are configured"
+                        .into(),
+                ));
+            }
             ensure_certificate_current(end_entity.as_ref()).map_err(RustlsError::General)?;
             self.verify_revocation(end_entity.as_ref(), intermediates, ocsp_response)
+                .map_err(RustlsError::General)?;
+            verify_certificate_ct_chain(end_entity.as_ref(), intermediates, &self.root_certs_der)
                 .map_err(RustlsError::General)?;
             return Ok(ServerCertVerified::assertion());
         };
@@ -3621,6 +3719,8 @@ impl ServerCertVerifier for QaxonServerVerifier {
         };
         self.verify_revocation(end_entity.as_ref(), intermediates, ocsp_response)
             .map_err(RustlsError::General)?;
+        verify_certificate_ct_chain(end_entity.as_ref(), intermediates, &self.root_certs_der)
+            .map_err(RustlsError::General)?;
         Ok(verified)
     }
 
@@ -3630,6 +3730,11 @@ impl ServerCertVerifier for QaxonServerVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, RustlsError> {
+        if dss.scheme == SignatureScheme::ML_DSA_65 {
+            return Err(RustlsError::General(
+                "ML-DSA-65 signatures are only supported with TLS 1.3".into(),
+            ));
+        }
         match self.inner.as_ref() {
             Some(inner) => inner.verify_tls12_signature(message, cert, dss),
             None => rustls::crypto::verify_tls12_signature(
@@ -3647,6 +3752,15 @@ impl ServerCertVerifier for QaxonServerVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, RustlsError> {
+        if dss.scheme == SignatureScheme::ML_DSA_65 {
+            return crate::pq_x509::verify_tls13_ml_dsa_signature(
+                cert.as_ref(),
+                message,
+                dss.signature(),
+            )
+            .map(|_| HandshakeSignatureValid::assertion())
+            .map_err(RustlsError::General);
+        }
         match self.inner.as_ref() {
             Some(inner) => inner.verify_tls13_signature(message, cert, dss),
             None => rustls::crypto::verify_tls13_signature(
@@ -3659,13 +3773,17 @@ impl ServerCertVerifier for QaxonServerVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        match self.inner.as_ref() {
+        let mut schemes = match self.inner.as_ref() {
             Some(inner) => inner.supported_verify_schemes(),
             None => self
                 .provider
                 .signature_verification_algorithms
                 .supported_schemes(),
+        };
+        if !schemes.contains(&SignatureScheme::ML_DSA_65) {
+            schemes.push(SignatureScheme::ML_DSA_65);
         }
+        schemes
     }
 }
 
@@ -3695,9 +3813,16 @@ struct QaxonClientVerifier {
     root_certs_der: Vec<Vec<u8>>,
     provider: Arc<CryptoProvider>,
     pins: Vec<[u8; 32]>,
+    pinned_only: bool,
     crls: Vec<Vec<u8>>,
     online_revocation: bool,
     revocation_allow_private: bool,
+}
+
+impl QaxonClientVerifier {
+    fn pins_in_only_mode(&self) -> bool {
+        self.pinned_only
+    }
 }
 
 impl ClientCertVerifier for QaxonClientVerifier {
@@ -3728,7 +3853,7 @@ impl ClientCertVerifier for QaxonClientVerifier {
         intermediates: &[CertificateDer<'_>],
         now: UnixTime,
     ) -> Result<ClientCertVerified, RustlsError> {
-        if self.pins.is_empty() && self.inner.is_none() {
+        if self.pins.is_empty() && self.inner.is_none() && self.root_certs_der.is_empty() {
             return Err(RustlsError::General(
                 "pinned-only TLS verifier has no pins configured".into(),
             ));
@@ -3741,9 +3866,47 @@ impl ClientCertVerifier for QaxonClientVerifier {
                 ));
             }
         }
+        let pq_cert = crate::pq_x509::is_ml_dsa_certificate(end_entity.as_ref());
+        if pq_cert {
+            let pinned_only = self.pins_in_only_mode();
+            if pinned_only {
+                crate::pq_x509::certificate_current(end_entity.as_ref())
+                    .map_err(RustlsError::General)?;
+            } else {
+                if !self.crls.is_empty() || self.online_revocation {
+                    return Err(RustlsError::General(
+                        "revocation checking is not supported for ML-DSA certificates".into(),
+                    ));
+                }
+                let intermediates_der: Vec<Vec<u8>> = intermediates
+                    .iter()
+                    .map(|cert| cert.as_ref().to_vec())
+                    .collect();
+                crate::pq_x509::verify_ml_dsa_client_chain(
+                    end_entity.as_ref(),
+                    &intermediates_der,
+                    &self.root_certs_der,
+                    now.as_secs() as i64,
+                )
+                .map_err(RustlsError::General)?;
+            }
+            verify_client_certificate_ct_chain(
+                end_entity.as_ref(),
+                intermediates,
+                &self.root_certs_der,
+            )
+            .map_err(RustlsError::General)?;
+            return Ok(ClientCertVerified::assertion());
+        }
         let verified = match self.inner.as_ref() {
             Some(inner) => inner.verify_client_cert(end_entity, intermediates, now)?,
             None => {
+                if !self.pins_in_only_mode() {
+                    return Err(RustlsError::General(
+                        "classical client certificate received but no classical trust anchors are configured"
+                            .into(),
+                    ));
+                }
                 ensure_certificate_current(end_entity.as_ref()).map_err(RustlsError::General)?;
                 ClientCertVerified::assertion()
             }
@@ -3759,6 +3922,12 @@ impl ClientCertVerifier for QaxonClientVerifier {
             &self.root_certs_der,
         )
         .map_err(RustlsError::General)?;
+        verify_client_certificate_ct_chain(
+            end_entity.as_ref(),
+            intermediates,
+            &self.root_certs_der,
+        )
+        .map_err(RustlsError::General)?;
         Ok(verified)
     }
 
@@ -3768,6 +3937,11 @@ impl ClientCertVerifier for QaxonClientVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, RustlsError> {
+        if dss.scheme == SignatureScheme::ML_DSA_65 {
+            return Err(RustlsError::General(
+                "ML-DSA-65 signatures are only supported with TLS 1.3".into(),
+            ));
+        }
         match self.inner.as_ref() {
             Some(inner) => inner.verify_tls12_signature(message, cert, dss),
             None => rustls::crypto::verify_tls12_signature(
@@ -3785,6 +3959,15 @@ impl ClientCertVerifier for QaxonClientVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, RustlsError> {
+        if dss.scheme == SignatureScheme::ML_DSA_65 {
+            return crate::pq_x509::verify_tls13_ml_dsa_signature(
+                cert.as_ref(),
+                message,
+                dss.signature(),
+            )
+            .map(|_| HandshakeSignatureValid::assertion())
+            .map_err(RustlsError::General);
+        }
         match self.inner.as_ref() {
             Some(inner) => inner.verify_tls13_signature(message, cert, dss),
             None => rustls::crypto::verify_tls13_signature(
@@ -3797,13 +3980,17 @@ impl ClientCertVerifier for QaxonClientVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        match self.inner.as_ref() {
+        let mut schemes = match self.inner.as_ref() {
             Some(inner) => inner.supported_verify_schemes(),
             None => self
                 .provider
                 .signature_verification_algorithms
                 .supported_schemes(),
+        };
+        if !schemes.contains(&SignatureScheme::ML_DSA_65) {
+            schemes.push(SignatureScheme::ML_DSA_65);
         }
+        schemes
     }
 }
 
@@ -3854,6 +4041,7 @@ pub fn tls_source_fingerprint(enclave_hint: Option<&str>) -> Result<Option<[u8; 
         "QAXON_REVOCATION_PUSH_KEY_FILE",
         "QAXON_REVOCATION_PUSH_ALLOWED_SENDERS",
         "QAXON_TLS_KEY_PROVIDER",
+        "QAXON_TLS_PQ_KEY_FILE",
         "QAXON_EXTERNAL_SIGNER_CMD",
         "QAXON_EXTERNAL_SIGNER_TIMEOUT_MS",
         "QAXON_PKCS11_MODULE",
@@ -3908,6 +4096,9 @@ pub fn tls_source_fingerprint(enclave_hint: Option<&str>) -> Result<Option<[u8; 
         add_file(&mut context, Path::new(&path));
     }
     if let Some(path) = env_nonempty("QAXON_TLS_KEY_FILE") {
+        add_file(&mut context, Path::new(&path));
+    }
+    if let Some(path) = env_nonempty("QAXON_TLS_PQ_KEY_FILE") {
         add_file(&mut context, Path::new(&path));
     }
     if let Some(path) = env_nonempty("QAXON_TLS_CRL_FILE") {
@@ -4121,6 +4312,39 @@ pub fn verify_tls_hello_auth(
         .iter()
         .map(|cert| CertificateDer::from(cert.clone()))
         .collect();
+    if crate::pq_x509::is_ml_dsa_certificate(leaf) {
+        if !credentials.pinned_only {
+            if !credentials.crls.is_empty()
+                || credentials.online_revocation
+                || credentials.require_ocsp
+                || !ocsp_response.is_empty()
+            {
+                return Err(
+                    "revocation material is not supported for ML-DSA HELLO certificates".into(),
+                );
+            }
+            let intermediates_der: Vec<Vec<u8>> = certificate_chain[1..].to_vec();
+            crate::pq_x509::verify_ml_dsa_server_chain(
+                leaf,
+                &intermediates_der,
+                &credentials.root_certs_der,
+                &credentials.server_name,
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0),
+                credentials.allow_cn_fallback,
+            )?;
+        }
+        crate::ct::verify_certificate_ct(
+            leaf,
+            &certificate_chain[1..],
+            &credentials.root_certs_der,
+        )?;
+        crate::pq_x509::verify_tls13_ml_dsa_signature(leaf, base, signature)
+            .map_err(|error| format!("invalid ML-DSA HELLO/control signature: {error}"))?;
+        return Ok(());
+    }
     if !credentials.pinned_only {
         let leaf_der = CertificateDer::from(leaf.clone());
         let cert = webpki::EndEntityCert::try_from(&leaf_der)
@@ -5523,6 +5747,170 @@ fn derive_user_shm_key(algorithm: &str) -> Result<ShmKeyMaterial, String> {
     Ok(ShmKeyMaterial { key, key_id })
 }
 
+fn derive_enclave_shm_key_for_ring_with_legacy(
+    keystore: &Path,
+    enclave: &str,
+    algorithm: &str,
+    ring_name: &str,
+    policy_label: &str,
+    legacy_raw_pem: bool,
+) -> Result<ShmKeyMaterial, String> {
+    validate_enclave_name(enclave)?;
+    let normalized = normalize_enclave(enclave);
+    let path = enclave_dir(keystore, &normalized).join("key.pem");
+    let pem = read_private_key_bytes(&path, "enclave SHM key")?;
+    let seed = if legacy_raw_pem {
+        pem.clone()
+    } else if is_pem_private_key(&pem) {
+        parse_private_key_pkey(&pem, &path)?
+            .private_key_to_pkcs8()
+            .map_err(|error| format!("encode enclave key {}: {error}", path.display()))?
+    } else {
+        pem.clone()
+    };
+    let context = format!("enclave:{normalized}:{algorithm}:topic:{ring_name}:{policy_label}");
+    let key = hkdf_sha256(&seed, b"QAXON-SHM-v1-salt", context.as_bytes())?;
+    let key_id = key_id_for(&context, &key);
+    Ok(ShmKeyMaterial { key, key_id })
+}
+
+fn derive_user_shm_key_for_ring(
+    algorithm: &str,
+    ring_name: &str,
+    policy_label: &str,
+) -> Result<ShmKeyMaterial, String> {
+    let seed = load_or_create_user_shm_key()?;
+    let context = format!("uid:{algorithm}:topic:{ring_name}:{policy_label}");
+    let key = hkdf_sha256(&seed, b"QAXON-SHM-v1-salt", context.as_bytes())?;
+    let key_id = key_id_for(&context, &key);
+    Ok(ShmKeyMaterial { key, key_id })
+}
+
+/// Load the SHM key for one ring under an explicit (possibly per-topic) crypto
+/// policy. Legacy policy preserves the per-enclave/per-user key behavior.
+pub fn load_shm_key_for_ring(
+    enclave: Option<&str>,
+    ring_name: &str,
+    policy: TopicCryptoPolicy,
+) -> Result<Option<ShmKeyMaterial>, String> {
+    if policy.mode == TopicCryptoMode::Plaintext {
+        if !env_flag("QAXON_DDS_ALLOW_PLAINTEXT") {
+            return Err("plaintext SHM ring requires QAXON_DDS_ALLOW_PLAINTEXT=1".into());
+        }
+        return Ok(None);
+    }
+    if !shm_encryption_enabled() {
+        if policy.mode == TopicCryptoMode::LegacyEncrypt {
+            return Ok(None);
+        }
+        return Err(format!(
+            "SHM encryption is disabled but topic policy '{}' requires cryptographic protection",
+            policy.label()
+        ));
+    }
+    if !policy.uses_per_topic_key() {
+        return load_shm_key(enclave);
+    }
+    let algorithm = policy.key_algorithm();
+    let label = policy.label();
+    if let Some(keystore) = env_nonempty("ROS_SECURITY_KEYSTORE") {
+        Ok(Some(derive_enclave_shm_key_for_ring_with_legacy(
+            Path::new(&keystore),
+            enclave.unwrap_or("/"),
+            algorithm,
+            ring_name,
+            label,
+            false,
+        )?))
+    } else {
+        Ok(Some(derive_user_shm_key_for_ring(
+            algorithm, ring_name, label,
+        )?))
+    }
+}
+
+/// Candidate per-topic ring keys for an attaching endpoint (keystore mode tries
+/// every enclave key so the creator enclave does not need to be known first).
+pub fn load_shm_key_candidates_for_ring(
+    ring_name: &str,
+    policy: TopicCryptoPolicy,
+) -> Result<Vec<ShmKeyMaterial>, String> {
+    if policy.mode == TopicCryptoMode::Plaintext {
+        if !env_flag("QAXON_DDS_ALLOW_PLAINTEXT") {
+            return Err("plaintext SHM ring requires QAXON_DDS_ALLOW_PLAINTEXT=1".into());
+        }
+        return Ok(Vec::new());
+    }
+    if !shm_encryption_enabled() {
+        return Ok(Vec::new());
+    }
+    let algorithm = policy.key_algorithm();
+    let label = policy.label();
+    if !policy.uses_per_topic_key() {
+        if let Some(keystore) = env_nonempty("ROS_SECURITY_KEYSTORE") {
+            let keystore_path = Path::new(&keystore);
+            let mut candidates = Vec::new();
+            let configured = env_nonempty("QAXON_TLS_ENCLAVE")
+                .or_else(|| env_nonempty("ROS_SECURITY_ENCLAVE_OVERRIDE"))
+                .unwrap_or_else(|| "/".to_string());
+            candidates.push((normalize_enclave(&configured), PathBuf::new()));
+            candidates.extend(collect_enclave_keys(keystore_path));
+            let mut seen = std::collections::HashSet::new();
+            let mut out = Vec::new();
+            for (enclave, _) in candidates {
+                if !seen.insert(enclave.clone()) {
+                    continue;
+                }
+                for legacy in [false, true] {
+                    if let Ok(material) = derive_enclave_shm_key_with_legacy(
+                        keystore_path,
+                        &enclave,
+                        algorithm,
+                        legacy,
+                    ) {
+                        out.push(material);
+                    }
+                }
+            }
+            Ok(out)
+        } else {
+            Ok(vec![derive_user_shm_key(algorithm)?])
+        }
+    } else if let Some(keystore) = env_nonempty("ROS_SECURITY_KEYSTORE") {
+        let keystore_path = Path::new(&keystore);
+        let mut candidates = Vec::new();
+        let configured = env_nonempty("QAXON_TLS_ENCLAVE")
+            .or_else(|| env_nonempty("ROS_SECURITY_ENCLAVE_OVERRIDE"))
+            .unwrap_or_else(|| "/".to_string());
+        candidates.push((normalize_enclave(&configured), PathBuf::new()));
+        candidates.extend(collect_enclave_keys(keystore_path));
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for (enclave, _) in candidates {
+            if !seen.insert(enclave.clone()) {
+                continue;
+            }
+            for legacy in [false, true] {
+                if let Ok(material) = derive_enclave_shm_key_for_ring_with_legacy(
+                    keystore_path,
+                    &enclave,
+                    algorithm,
+                    ring_name,
+                    label,
+                    legacy,
+                ) {
+                    out.push(material);
+                }
+            }
+        }
+        Ok(out)
+    } else {
+        Ok(vec![derive_user_shm_key_for_ring(
+            algorithm, ring_name, label,
+        )?])
+    }
+}
+
 fn collect_enclave_keys(root: &Path) -> Vec<(String, PathBuf)> {
     let enclaves_root = root.join("enclaves");
     let mut stack = vec![enclaves_root.clone()];
@@ -5802,32 +6190,227 @@ impl PermissionRule {
 /// configured.
 pub const QAXON_DDS_PARTITION: &str = "";
 
+/// Per-topic DDS data protection policy configured with
+/// `QAXON_DDS_TOPIC_CRYPTO=pattern=mode;...`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TopicCryptoMode {
+    /// Default uniform QAXON SHM encryption (backward compatible).
+    #[default]
+    LegacyEncrypt,
+    /// Per-topic key with AES-256-GCM SHM payload encryption.
+    EncryptAes256Gcm,
+    /// Per-topic key with ChaCha20-Poly1305 SHM payload encryption.
+    EncryptChaCha20Poly1305,
+    /// Per-topic key with authenticated-only (HMAC-SHA256) payload protection.
+    SignHmacSha256,
+    /// Explicit plaintext (requires `QAXON_DDS_ALLOW_PLAINTEXT=1`).
+    Plaintext,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct TopicCryptoPolicy {
+    pub mode: TopicCryptoMode,
+}
+
+impl TopicCryptoPolicy {
+    pub fn legacy() -> Self {
+        Self {
+            mode: TopicCryptoMode::LegacyEncrypt,
+        }
+    }
+
+    pub fn for_topic(topic_name: &str) -> Result<Self, String> {
+        let Some(raw) = env_nonempty("QAXON_DDS_TOPIC_CRYPTO") else {
+            return Ok(Self::legacy());
+        };
+        let mut seen = std::collections::HashSet::new();
+        for item in raw.split(';') {
+            let item = item.trim();
+            if item.is_empty() {
+                continue;
+            }
+            let Some((pattern_text, mode_text)) = item.split_once('=') else {
+                return Err(format!(
+                    "invalid QAXON_DDS_TOPIC_CRYPTO entry '{item}': expected pattern=mode"
+                ));
+            };
+            let pattern_text = pattern_text.trim();
+            let mode_text = mode_text.trim().to_ascii_lowercase();
+            if pattern_text.is_empty()
+                || pattern_text.chars().any(|c| c.is_control())
+                || !seen.insert(pattern_text.to_string())
+            {
+                return Err(format!(
+                    "invalid or duplicate QAXON_DDS_TOPIC_CRYPTO pattern '{pattern_text}'"
+                ));
+            }
+            let pattern = glob::Pattern::new(pattern_text).map_err(|error| {
+                format!("invalid DDS topic crypto glob '{pattern_text}': {error}")
+            })?;
+            let mode = match mode_text.as_str() {
+                "encrypt" | "encrypt-legacy" | "default" => TopicCryptoMode::LegacyEncrypt,
+                "aes256-gcm" | "aes" => TopicCryptoMode::EncryptAes256Gcm,
+                "chacha20-poly1305" | "chacha" | "chacha20" => {
+                    TopicCryptoMode::EncryptChaCha20Poly1305
+                }
+                "sign" | "hmac" | "hmac-sha256" => TopicCryptoMode::SignHmacSha256,
+                "none" | "plain" | "plaintext" => {
+                    if !env_flag("QAXON_DDS_ALLOW_PLAINTEXT") {
+                        return Err(
+                            "QAXON_DDS_TOPIC_CRYPTO plaintext/none requires QAXON_DDS_ALLOW_PLAINTEXT=1"
+                                .into(),
+                        );
+                    }
+                    TopicCryptoMode::Plaintext
+                }
+                other => {
+                    return Err(format!(
+                        "unsupported QAXON_DDS_TOPIC_CRYPTO mode '{other}' (supported: encrypt, aes256-gcm, chacha20-poly1305, sign, none)"
+                    ))
+                }
+            };
+            let matches = pattern.matches(topic_name)
+                || topic_name
+                    .strip_prefix('/')
+                    .is_some_and(|trimmed| pattern.matches(trimmed));
+            if matches {
+                return Ok(Self { mode });
+            }
+        }
+        Ok(Self::legacy())
+    }
+
+    pub fn requires_encryption(self) -> bool {
+        matches!(
+            self.mode,
+            TopicCryptoMode::LegacyEncrypt
+                | TopicCryptoMode::EncryptAes256Gcm
+                | TopicCryptoMode::EncryptChaCha20Poly1305
+        )
+    }
+
+    pub fn requires_authentication(self) -> bool {
+        self.mode != TopicCryptoMode::Plaintext
+    }
+
+    pub fn uses_per_topic_key(self) -> bool {
+        matches!(
+            self.mode,
+            TopicCryptoMode::EncryptAes256Gcm
+                | TopicCryptoMode::EncryptChaCha20Poly1305
+                | TopicCryptoMode::SignHmacSha256
+        )
+    }
+
+    pub fn label(self) -> &'static str {
+        match self.mode {
+            TopicCryptoMode::LegacyEncrypt => "legacy-encrypt",
+            TopicCryptoMode::EncryptAes256Gcm => "aes256-gcm",
+            TopicCryptoMode::EncryptChaCha20Poly1305 => "chacha20-poly1305",
+            TopicCryptoMode::SignHmacSha256 => "hmac-sha256",
+            TopicCryptoMode::Plaintext => "plaintext",
+        }
+    }
+
+    pub fn key_algorithm(self) -> &'static str {
+        match self.mode {
+            TopicCryptoMode::LegacyEncrypt => shm_key_algorithm(),
+            TopicCryptoMode::EncryptAes256Gcm => "aes256-gcm",
+            TopicCryptoMode::EncryptChaCha20Poly1305 => "chacha20-poly1305",
+            TopicCryptoMode::SignHmacSha256 => "hmac-sha256",
+            TopicCryptoMode::Plaintext => "none",
+        }
+    }
+}
+
+static RUNTIME_DDS_PARTITIONS: OnceLock<RwLock<Option<Vec<String>>>> = OnceLock::new();
+static RUNTIME_DDS_DATA_TAGS: OnceLock<RwLock<Option<HashMap<String, String>>>> = OnceLock::new();
+
+fn runtime_dds_partitions_lock() -> &'static RwLock<Option<Vec<String>>> {
+    RUNTIME_DDS_PARTITIONS.get_or_init(|| RwLock::new(None))
+}
+
+fn runtime_dds_data_tags_lock() -> &'static RwLock<Option<HashMap<String, String>>> {
+    RUNTIME_DDS_DATA_TAGS.get_or_init(|| RwLock::new(None))
+}
+
+/// Canonicalize a DDS partition list (validates control characters, sorts, and
+/// deduplicates).
+pub fn canonicalize_dds_partitions(partitions: &[String]) -> Result<Vec<String>, String> {
+    let mut parts: Vec<String> = partitions
+        .iter()
+        .map(|part| part.trim().to_string())
+        .collect();
+    if parts.is_empty() {
+        parts.push(QAXON_DDS_PARTITION.to_string());
+    }
+    for part in &parts {
+        if part.len() > 255 || part.chars().any(|c| c.is_control()) {
+            return Err("DDS partition name is invalid or contains a control character".into());
+        }
+    }
+    parts.sort();
+    parts.dedup();
+    Ok(parts)
+}
+
+/// Install or clear a runtime DDS partition QoS override for this process.
+/// Subsequent endpoint registration and graph visibility use the new list;
+/// `QAXON_DDS_DYNAMIC_PARTITIONS=1` keeps the data-plane topic namespace stable
+/// so existing endpoints re-match dynamically.
+pub fn set_runtime_dds_partitions(partitions: Option<Vec<String>>) -> Result<(), String> {
+    let normalized = match partitions {
+        Some(parts) => Some(canonicalize_dds_partitions(&parts)?),
+        None => None,
+    };
+    *runtime_dds_partitions_lock().write().unwrap() = normalized;
+    Ok(())
+}
+
+pub fn set_runtime_dds_data_tags(tags: Option<HashMap<String, String>>) -> Result<(), String> {
+    if let Some(tags) = tags.as_ref() {
+        if tags.len() > 32 {
+            return Err("DDS data tag map exceeds 32 entries".into());
+        }
+        for (name, value) in tags {
+            if name.is_empty()
+                || value.is_empty()
+                || name.len() > 255
+                || value.len() > 512
+                || name.chars().any(|c| c.is_control())
+                || value.chars().any(|c| c.is_control())
+            {
+                return Err("invalid DDS data tag name or value".into());
+            }
+        }
+    }
+    *runtime_dds_data_tags_lock().write().unwrap() = tags;
+    Ok(())
+}
+
+pub fn dds_dynamic_partitions_enabled() -> bool {
+    env_flag("QAXON_DDS_DYNAMIC_PARTITIONS")
+}
+
 /// DDS partitions configured for this process. `QAXON_DDS_PARTITION` accepts a
 /// comma/semicolon-separated list; unset/empty selects the DDS default
 /// partition `""`. Named partitions are matched against SROS2 `<partitions>`
 /// patterns and are mixed into topic/service hashes so different partition
 /// namespaces cannot share rings, graph entries, or broker frames.
 pub fn dds_partitions_checked() -> Result<Vec<String>, String> {
+    if let Some(runtime) = runtime_dds_partitions_lock().read().unwrap().clone() {
+        return Ok(runtime);
+    }
     let Some(raw) = env_nonempty("QAXON_DDS_PARTITION") else {
         return Ok(vec![QAXON_DDS_PARTITION.to_string()]);
     };
-    let mut parts: Vec<String> = raw
+    let parts: Vec<String> = raw
         .split([',', ';'])
         .map(str::trim)
         .filter(|part| !part.is_empty())
         .map(str::to_string)
         .collect();
-    if parts.is_empty() {
-        parts.push(QAXON_DDS_PARTITION.to_string());
-    }
-    for part in &parts {
-        if part.chars().any(|c| c.is_control()) {
-            return Err("QAXON_DDS_PARTITION contains a control character".into());
-        }
-    }
-    parts.sort();
-    parts.dedup();
-    Ok(parts)
+    canonicalize_dds_partitions(&parts)
 }
 
 pub fn dds_partitions() -> Vec<String> {
@@ -5845,6 +6428,9 @@ pub fn dds_partition() -> String {
 /// per-sample DDS data tags, so QAXON authorizes endpoints against these
 /// statically configured tags.
 pub fn dds_data_tags_checked() -> Result<HashMap<String, String>, String> {
+    if let Some(runtime) = runtime_dds_data_tags_lock().read().unwrap().clone() {
+        return Ok(runtime);
+    }
     let mut tags = HashMap::new();
     let Some(raw) = env_nonempty("QAXON_DDS_DATA_TAGS") else {
         return Ok(tags);
@@ -5896,7 +6482,7 @@ pub fn validate_endpoint_dds_metadata() -> Result<(), String> {
 /// different partition environments cannot share rings, graph matches, or
 /// broker frames.
 fn partitioned_fxhash_for(name: &str, partitions: &[String]) -> u64 {
-    if partitions.len() == 1 && partitions[0].is_empty() {
+    if dds_dynamic_partitions_enabled() || (partitions.len() == 1 && partitions[0].is_empty()) {
         crate::types::fxhash(name)
     } else {
         crate::types::fxhash(&format!("{name}\0{}", partitions.join("\x1f")))
@@ -6244,6 +6830,95 @@ impl Governance {
     }
 }
 
+impl Governance {
+    fn required_topic_protection(
+        &self,
+        domain: u32,
+        dds_topic: &str,
+    ) -> Result<Option<ProtectionKind>, String> {
+        if !self.accepts_domain(domain) {
+            return Err(format!("governance does not accept ROS domain {domain}"));
+        }
+        let mut required: Option<ProtectionKind> = None;
+        if !self.domain_rules.is_empty() {
+            for rule in self
+                .domain_rules
+                .iter()
+                .filter(|rule| rule.contains_domain(domain))
+            {
+                for kind in [
+                    rule.discovery_protection_kind,
+                    rule.liveliness_protection_kind,
+                    rule.rtps_protection_kind,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    combine_protection_kind(&mut required, Some(kind));
+                }
+                for topic_rule in rule
+                    .topic_rules
+                    .iter()
+                    .filter(|rule| rule.matches(dds_topic))
+                {
+                    for (enabled, kind) in [
+                        (
+                            topic_rule.enable_discovery_protection,
+                            topic_rule.metadata_protection_kind,
+                        ),
+                        (
+                            topic_rule.enable_liveliness_protection,
+                            topic_rule.liveliness_protection_kind,
+                        ),
+                        (true, topic_rule.readability_protection_kind),
+                        (true, topic_rule.topic_protection_kind),
+                        (true, topic_rule.data_protection_kind),
+                    ] {
+                        if let Some(kind) = kind.filter(|_| enabled) {
+                            combine_protection_kind(&mut required, Some(kind));
+                        }
+                    }
+                }
+            }
+            return Ok(required);
+        }
+        for kind in [
+            self.discovery_protection_kind,
+            self.liveliness_protection_kind,
+            self.rtps_protection_kind,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            combine_protection_kind(&mut required, Some(kind));
+        }
+        for topic_rule in self
+            .topic_rules
+            .iter()
+            .filter(|rule| rule.matches(dds_topic))
+        {
+            for (enabled, kind) in [
+                (
+                    topic_rule.enable_discovery_protection,
+                    topic_rule.metadata_protection_kind,
+                ),
+                (
+                    topic_rule.enable_liveliness_protection,
+                    topic_rule.liveliness_protection_kind,
+                ),
+                (true, topic_rule.readability_protection_kind),
+                (true, topic_rule.topic_protection_kind),
+                (true, topic_rule.data_protection_kind),
+            ] {
+                if let Some(kind) = kind.filter(|_| enabled) {
+                    combine_protection_kind(&mut required, Some(kind));
+                }
+            }
+        }
+        Ok(required)
+    }
+}
+
 /// Parsed SROS2 keystore with governance and per-enclave permissions.
 ///
 /// The parsed state is shared behind an `Arc`, and every security check
@@ -6426,76 +7101,101 @@ fn verify_smime_signed_file(
     }
     let smime = std::fs::read(signed_path)
         .map_err(|error| format!("read signed {label} {}: {error}", signed_path.display()))?;
-    let (p7s, cleartext) = Pkcs7::from_smime(&smime)
-        .map_err(|error| format!("parse signed {label} {}: {error}", signed_path.display()))?;
-    let cleartext = cleartext.ok_or_else(|| {
-        format!(
-            "signed {label} {} is not a clear-signed S/MIME message",
-            signed_path.display()
-        )
-    })?;
-    let store = X509StoreBuilder::new()
-        .map_err(|error| format!("create certificate store: {error}"))?
-        .build();
-    let certs = Stack::new().map_err(|error| format!("create certificate stack: {error}"))?;
-    let mut verified = Vec::new();
-    p7s.verify(
-        &certs,
-        &store,
-        Some(&cleartext),
-        Some(&mut verified),
-        Pkcs7Flags::NOVERIFY | Pkcs7Flags::TEXT,
-    )
-    .map_err(|error| {
-        format!(
-            "verify signature on {label} {}: {error}",
-            signed_path.display()
-        )
-    })?;
-    let signers = p7s.signers(&certs, Pkcs7Flags::empty()).map_err(|error| {
-        format!(
-            "inspect signers of {label} {}: {error}",
-            signed_path.display()
-        )
-    })?;
-    if signers.len() != 1 {
-        return Err(format!(
-            "signed {label} {} must have exactly one signer (found {})",
-            signed_path.display(),
-            signers.len()
-        ));
-    }
-    let signer = signers
-        .iter()
-        .next()
-        .ok_or_else(|| format!("signed {label} has no signer"))?;
-    let signer_der = signer
-        .to_der()
-        .map_err(|error| format!("encode signer certificate of {label}: {error}"))?;
-    if !permissions_ca
-        .iter()
-        .any(|ca| ca.as_slice() == signer_der.as_slice())
-    {
-        return Err(format!(
-            "{label} {} was not signed by the keystore permissions CA",
-            signed_path.display()
-        ));
-    }
-    ensure_certificate_current(&signer_der)
-        .map_err(|error| format!("permissions CA certificate for {label} is invalid: {error}"))?;
     let canonical = canonicalize_crlf(unsigned);
-    if verified != canonical {
-        return Err(format!(
-            "{label} does not match the signed content in {}",
-            signed_path.display()
-        ));
-    }
+    let classical = (|| -> Result<Vec<u8>, String> {
+        let (p7s, cleartext) = Pkcs7::from_smime(&smime)
+            .map_err(|error| format!("parse signed {label} {}: {error}", signed_path.display()))?;
+        let cleartext = cleartext.ok_or_else(|| {
+            format!(
+                "signed {label} {} is not a clear-signed S/MIME message",
+                signed_path.display()
+            )
+        })?;
+        let store = X509StoreBuilder::new()
+            .map_err(|error| format!("create certificate store: {error}"))?
+            .build();
+        let certs = Stack::new().map_err(|error| format!("create certificate stack: {error}"))?;
+        let mut verified = Vec::new();
+        p7s.verify(
+            &certs,
+            &store,
+            Some(&cleartext),
+            Some(&mut verified),
+            Pkcs7Flags::NOVERIFY | Pkcs7Flags::TEXT,
+        )
+        .map_err(|error| {
+            format!(
+                "verify signature on {label} {}: {error}",
+                signed_path.display()
+            )
+        })?;
+        let signers = p7s.signers(&certs, Pkcs7Flags::empty()).map_err(|error| {
+            format!(
+                "inspect signers of {label} {}: {error}",
+                signed_path.display()
+            )
+        })?;
+        if signers.len() != 1 {
+            return Err(format!(
+                "signed {label} {} must have exactly one signer (found {})",
+                signed_path.display(),
+                signers.len()
+            ));
+        }
+        let signer = signers
+            .iter()
+            .next()
+            .ok_or_else(|| format!("signed {label} has no signer"))?;
+        let signer_der = signer
+            .to_der()
+            .map_err(|error| format!("encode signer certificate of {label}: {error}"))?;
+        if !permissions_ca
+            .iter()
+            .any(|ca| ca.as_slice() == signer_der.as_slice())
+        {
+            return Err(format!(
+                "{label} {} was not signed by the keystore permissions CA",
+                signed_path.display()
+            ));
+        }
+        ensure_certificate_current(&signer_der).map_err(|error| {
+            format!("permissions CA certificate for {label} is invalid: {error}")
+        })?;
+        if verified != canonical {
+            return Err(format!(
+                "{label} does not match the signed content in {}",
+                signed_path.display()
+            ));
+        }
+        Ok(verified)
+    })();
+    let verified = match classical {
+        Ok(verified) => verified,
+        Err(classical_error) => {
+            // Standard CMS SignedData carrying an ML-DSA-65 signature is a
+            // complete post-quantum replacement for the classical CMS +
+            // `.pqsig` sidecar scheme; accept it when the signer certificate
+            // is the keystore permissions CA.
+            match crate::pq_x509::verify_ml_dsa_smime_clear_signed(
+                &smime,
+                &canonical,
+                permissions_ca,
+            ) {
+                Ok(()) => return Ok(canonical),
+                Err(pq_error) => {
+                    return Err(format!(
+                        "{classical_error}; ML-DSA CMS fallback failed: {pq_error}"
+                    ))
+                }
+            }
+        }
+    };
     let pq_trust = crate::pq::sros2_pq_trust_configured();
     let pq_required = crate::pq::sros2_pq_required();
     if pq_trust || pq_required {
         if !pq_trust {
             return Err(format!(
-                "QAXON_PQ_REQUIRE_KEYSTORE=1 requires QAXON_PQ_CA_TRUST_FILE pins for {label}"
+                "QAXON_PQ_REQUIRE_KEYSTORE=1 requires QAXON_PQ_CA_TRUST_FILE pins or standard ML-DSA CMS signatures for {label}"
             ));
         }
         let sidecar_path = signed_path.with_extension("pqsig");
@@ -6511,7 +7211,22 @@ fn verify_smime_signed_file(
                 sidecar_path.display()
             ));
         }
-        let allowed = crate::pq::trusted_sros2_pq_keys_for_ca(&signer_der)?;
+        let signer_der = permissions_ca
+            .iter()
+            .find(|ca| {
+                Pkcs7::from_smime(&smime).is_ok_and(|_| {
+                    let certs = Stack::new().ok();
+                    certs.is_some_and(|certs| {
+                        Pkcs7::from_smime(&smime)
+                            .ok()
+                            .and_then(|(p7s, _)| p7s.signers(&certs, Pkcs7Flags::empty()).ok())
+                            .and_then(|signers| signers.iter().next().and_then(|s| s.to_der().ok()))
+                            .is_some_and(|der| der == **ca)
+                    })
+                })
+            })
+            .ok_or_else(|| format!("could not identify signer certificate for {label}"))?;
+        let allowed = crate::pq::trusted_sros2_pq_keys_for_ca(signer_der)?;
         if allowed.is_empty() {
             return Err(format!(
                 "QAXON_PQ_CA_TRUST_FILE has no ML-DSA key pinned for the permissions CA signing {label}"
@@ -6917,6 +7632,44 @@ impl Keystore {
             || self.allows(enclave, domain_id, dds_topic, AclDirection::Subscribe)
     }
 
+    /// Validate that a topic's selected per-topic crypto policy satisfies the
+    /// signed governance protection requirements for this enclave/domain.
+    pub fn validate_topic_crypto(
+        &self,
+        enclave: &str,
+        domain_id: u32,
+        dds_topic: &str,
+        policy: TopicCryptoPolicy,
+    ) -> Result<(), String> {
+        self.maybe_reload();
+        let state = self.state.read().unwrap();
+        if let Some(error) = state.invalid_error.as_ref() {
+            return Err(format!(
+                "keystore is fail-closed after reload error: {error}"
+            ));
+        }
+        if let Some(error) = state.enclave_errors.get(&normalize_enclave(enclave)) {
+            return Err(format!("enclave is fail-closed: {error}"));
+        }
+        let required = state
+            .governance
+            .required_topic_protection(domain_id, dds_topic)?;
+        if let Some(required) = required {
+            if required.requires_encryption() && !policy.requires_encryption() {
+                return Err(format!(
+                    "governance requires encryption for {dds_topic}, but QAXON_DDS_TOPIC_CRYPTO selects '{}'",
+                    policy.label()
+                ));
+            }
+            if required.requires_authentication() && !policy.requires_authentication() {
+                return Err(format!(
+                    "governance requires authenticated protection for {dds_topic}, but QAXON_DDS_TOPIC_CRYPTO selects plaintext"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn has_enclave(&self, enclave: &str) -> bool {
         self.maybe_reload();
         let enclave = normalize_enclave(enclave);
@@ -7084,6 +7837,31 @@ pub struct EnclavePolicy {
 }
 
 impl EnclavePolicy {
+    pub fn allows_dds_with_sample_tags(
+        &self,
+        dds_topic: &str,
+        direction: AclDirection,
+        tags: &HashMap<String, String>,
+    ) -> bool {
+        self.keystore.allows_with_context(
+            &self.enclave,
+            self.domain_id,
+            dds_topic,
+            direction,
+            &dds_partitions(),
+            tags,
+        )
+    }
+
+    pub fn validate_topic_crypto(
+        &self,
+        dds_topic: &str,
+        policy: TopicCryptoPolicy,
+    ) -> Result<(), String> {
+        self.keystore
+            .validate_topic_crypto(&self.enclave, self.domain_id, dds_topic, policy)
+    }
+
     pub fn allows_topic(&self, ros_topic: &str, direction: AclDirection) -> bool {
         let dds_topic = dds_topic_name(ros_topic);
         self.allows_dds(&dds_topic, direction)

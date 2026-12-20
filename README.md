@@ -377,7 +377,7 @@ over the existing discovery segment, so live nodes and rings survive; deleting
 
 ## Limitations
 
-- Local SHM payload spans and creator/slot metadata (layout v7: enclave path,
+- Local SHM payload spans and creator/slot metadata (layout v8: enclave path,
   direction, timestamps, source QoS, GIDs) are ChaCha20-Poly1305/AES-256-GCM
   encrypted by default; structural ring header fields, key id, and ring/topic
   names remain in plaintext. The encryption key is derived per enclave from the

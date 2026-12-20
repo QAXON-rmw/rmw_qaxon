@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -254,6 +255,13 @@ impl Session {
         if !self.acl_allows_topic_name(AclDirection::Publish, topic_name, topic_hash) {
             return Err("access denied".into());
         }
+        let crypto_policy = crate::security_config::TopicCryptoPolicy::for_topic(topic_name)?;
+        if let Some(policy) = self.security_policy() {
+            policy.validate_topic_crypto(
+                &crate::security_config::dds_topic_name(topic_name),
+                crypto_policy,
+            )?;
+        }
         let (slot_size, effective_depth) = topic_ring_layout(qos, qos.max_message_size);
         let name = super::local_channel_name(self.domain_id, topic_hash);
         let slot_size = slot_size.min(u32::MAX as usize) as u32;
@@ -271,7 +279,7 @@ impl Session {
             // different slot size.
             Some(pubsub) => pubsub,
             _ => Arc::new(
-                LocalPubSub::create_or_attach_with_creator(
+                LocalPubSub::create_or_attach_with_creator_and_crypto(
                     &name,
                     effective_depth as u32,
                     slot_size,
@@ -279,6 +287,7 @@ impl Session {
                     creator
                         .as_ref()
                         .map(|(enclave, direction)| (enclave.as_str(), *direction)),
+                    crypto_policy,
                 )
                 .map_err(|e| {
                     format!(
@@ -489,8 +498,83 @@ impl Session {
         data: &[u8],
         publisher_gid: [u8; 16],
     ) -> Result<u64, String> {
+        self.publish_with_gid_and_sample_tags(topic_hash, data, publisher_gid, None)
+    }
+
+    /// Publish a sample carrying per-sample DDS data tags. Tags are
+    /// authenticated/encrypted in the SHM slot and enforced against SROS2
+    /// permissions on publish and subscribe.
+    pub fn publish_with_tags(
+        &self,
+        topic_hash: TopicHash,
+        data: &[u8],
+        tags: &[(String, String)],
+    ) -> Result<u64, String> {
+        let name = self
+            .topic_name_cache
+            .read()
+            .unwrap()
+            .get(&topic_hash)
+            .cloned()
+            .unwrap_or_else(|| format!("{:x}", topic_hash));
+        let gid = self.publisher_gid(&name).unwrap_or([0u8; 16]);
+        self.publish_with_gid_and_sample_tags(topic_hash, data, gid, Some(tags))
+    }
+
+    pub(crate) fn publish_with_gid_and_sample_tags_public(
+        &self,
+        topic_hash: TopicHash,
+        data: &[u8],
+        publisher_gid: [u8; 16],
+        tags: &[(String, String)],
+    ) -> Result<u64, String> {
+        self.publish_with_gid_and_sample_tags(topic_hash, data, publisher_gid, Some(tags))
+    }
+
+    fn publish_with_gid_and_sample_tags(
+        &self,
+        topic_hash: TopicHash,
+        data: &[u8],
+        publisher_gid: [u8; 16],
+        sample_tags: Option<&[(String, String)]>,
+    ) -> Result<u64, String> {
         if !self.acl_allows(AclDirection::Publish, topic_hash) {
             return Err("access denied".into());
+        }
+        if let Some(tags) = sample_tags {
+            if !tags.is_empty()
+                && (self.broker_wake.is_some()
+                    || self.quic_transport.is_some()
+                    || !self.remote_routes.lock().unwrap().is_empty())
+            {
+                return Err(
+                    "per-sample DDS data tags are not supported across remote/broker transport; refusing to publish degraded sample"
+                        .into(),
+                );
+            }
+            let mut map: HashMap<String, String> = tags
+                .iter()
+                .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
+                .collect();
+            if map.len() != tags.len() {
+                return Err("duplicate per-sample DDS data tag name".into());
+            }
+            if map.is_empty() {
+                map = crate::security_config::dds_data_tags();
+            }
+            if let Some(policy) = self.security_policy() {
+                let topic_name = self
+                    .topic_name_cache
+                    .read()
+                    .unwrap()
+                    .get(&topic_hash)
+                    .cloned()
+                    .unwrap_or_else(|| format!("{:x}", topic_hash));
+                let dds_topic = crate::security_config::dds_topic_name(&topic_name);
+                if !policy.allows_dds_with_sample_tags(&dds_topic, AclDirection::Publish, &map) {
+                    return Err("access denied by per-sample DDS data tags".into());
+                }
+            }
         }
         let mut budget_exceeded = false;
         {
@@ -537,9 +621,14 @@ impl Session {
         if reliable && !streaming {
             let _ = pubsub.wait_for_space(data.len(), super::reliable_backpressure_timeout());
         }
-        let seq = pubsub
-            .publish_with_gid_and_source(data, publisher_gid, source_qos)
-            .map_err(|e| e.to_string())?;
+        let seq = match sample_tags {
+            Some(tags) if !tags.is_empty() => pubsub
+                .publish_with_tags_and_source(data, publisher_gid, source_qos, tags)
+                .map_err(|e| e.to_string())?,
+            _ => pubsub
+                .publish_with_gid_and_source(data, publisher_gid, source_qos)
+                .map_err(|e| e.to_string())?,
+        };
 
         // Gateway mode: wake the host broker's relay loop so it drains this
         // topic immediately. The signal is a no-op (and syscall-free) while no
@@ -1238,6 +1327,26 @@ impl Session {
                     .map(|e| e.gid)
             });
         Ok((timestamp, gid))
+    }
+
+    /// Read the per-sample DDS data tags stored with a sample.
+    pub fn message_data_tags_for_seq(
+        &self,
+        topic_hash: TopicHash,
+        seq: u64,
+    ) -> Result<Vec<(String, String)>, String> {
+        let pubsub = {
+            let pubs = self.publishers.lock().unwrap();
+            if let Some(p) = pubs.get(&topic_hash) {
+                Some(p.clone())
+            } else {
+                self.subscriptions.lock().unwrap().get(&topic_hash).cloned()
+            }
+        }
+        .ok_or("topic endpoint not found")?;
+        pubsub
+            .sample_data_tags(seq)
+            .map_err(|error| error.to_string())
     }
 
     /// Get the wall-clock publish timestamp (ns since the Unix epoch) recorded

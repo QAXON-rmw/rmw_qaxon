@@ -8,29 +8,46 @@
 //! atomically installs the key/certificate files. Existing valid certificates
 //! are left alone until they enter `QAXON_PKI_RENEW_BEFORE_SECS` of expiry.
 
+use std::collections::HashMap;
 use std::io::Read;
 use std::net::IpAddr;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 
 use openssl::asn1::Asn1Time;
-use openssl::bn::BigNum;
+use openssl::bn::{BigNum, BigNumRef};
 use openssl::ec::{EcGroup, EcKey};
-use openssl::hash::MessageDigest;
+use openssl::hash::{hash, MessageDigest};
 use openssl::nid::Nid;
+use openssl::pkcs7::{Pkcs7, Pkcs7Flags};
 use openssl::pkey::{PKey, Private};
+use openssl::sign::Signer;
 use openssl::stack::Stack;
-use openssl::x509::extension::{
-    BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectAlternativeName,
-};
+use openssl::symm::Cipher;
+use openssl::x509::extension::{BasicConstraints, ExtendedKeyUsage, KeyUsage};
 use openssl::x509::store::X509StoreBuilder;
-use openssl::x509::{X509Builder, X509NameBuilder, X509ReqBuilder, X509StoreContext, X509};
+use openssl::x509::{X509Builder, X509NameBuilder, X509StoreContext, X509};
 
 const MAX_ENROLL_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_TOKEN_BYTES: usize = 16 * 1024;
+const MAX_PKI_CERT_BYTES: usize = 1024 * 1024;
+const OID_ECDSA_SHA256: &str = "1.2.840.10045.4.3.2";
+const OID_SHA256: &str = "2.16.840.1.101.3.4.2.1";
+const OID_CHALLENGE_PASSWORD: &str = "1.2.840.113549.1.9.7";
+const OID_EXTENSION_REQUEST: &str = "1.2.840.113549.1.9.14";
+const OID_SAN: &str = "2.5.29.17";
+const SCEP_OID_MESSAGE_TYPE: &str = "2.16.840.1.113733.1.9.2";
+const SCEP_OID_PKI_STATUS: &str = "2.16.840.1.113733.1.9.3";
+const SCEP_OID_SENDER_NONCE: &str = "2.16.840.1.113733.1.9.5";
+const SCEP_OID_RECIPIENT_NONCE: &str = "2.16.840.1.113733.1.9.6";
+const SCEP_OID_TRANSACTION_ID: &str = "2.16.840.1.113733.1.9.7";
+const SCEP_MSG_CERTREP: &str = "3";
+const SCEP_MSG_RENEWAL_REQ: &str = "17";
+const SCEP_MSG_PKCS_REQ: &str = "19";
 
 fn env_nonempty(name: &str) -> Option<String> {
     std::env::var(name)
@@ -57,6 +74,10 @@ enum PkiProtocol {
     CsrPost,
     /// RFC 7030 EST simple enrollment/re-enrollment endpoint.
     Est,
+    /// ACME v2 (RFC 8555) client with http-01 challenges.
+    Acme,
+    /// SCEP (RFC 8894) PKCSReq/RenewalReq client.
+    Scep,
 }
 
 #[derive(Clone, Debug)]
@@ -83,6 +104,21 @@ struct PkiConfig {
     retry_backoff: Duration,
     online_revocation: bool,
     revocation_allow_private: bool,
+    est_fetch_cacerts: bool,
+    est_fetch_csrattrs: bool,
+    est_multipart: bool,
+    est_challenge_password_file: Option<PathBuf>,
+    acme_account_key_file: PathBuf,
+    acme_contact_email: Option<String>,
+    acme_challenge_dir: Option<PathBuf>,
+    acme_http01_listen: Option<String>,
+    acme_eab_kid: Option<String>,
+    acme_eab_hmac_file: Option<PathBuf>,
+    acme_poll_interval: Duration,
+    acme_poll_timeout: Duration,
+    scep_challenge_file: Option<PathBuf>,
+    scep_ca_identifier: Option<String>,
+    scep_fetch_caps: bool,
 }
 
 impl PkiConfig {
@@ -97,9 +133,11 @@ impl PkiConfig {
         {
             "csr" | "post" | "qaxon" => PkiProtocol::CsrPost,
             "est" | "est-simple" => PkiProtocol::Est,
+            "acme" | "acme-v2" | "acme2" => PkiProtocol::Acme,
+            "scep" | "scep-v2" | "pkcsreq" => PkiProtocol::Scep,
             other => {
                 return Err(format!(
-                    "unsupported QAXON_PKI_PROTOCOL '{other}' (supported: csr, est)"
+                    "unsupported QAXON_PKI_PROTOCOL '{other}' (supported: csr, est, acme, scep)"
                 ))
             }
         };
@@ -188,6 +226,90 @@ impl PkiConfig {
                 return Err(format!("PKI CRL file is missing: {}", path.display()));
             }
         }
+        let est_fetch_cacerts = env_flag("QAXON_PKI_EST_FETCH_CACERTS");
+        let est_fetch_csrattrs = !std::env::var("QAXON_PKI_EST_FETCH_CSRATTRS")
+            .ok()
+            .map(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "0" | "off" | "false" | "no"
+                )
+            })
+            .unwrap_or(false);
+        let est_multipart = env_flag("QAXON_PKI_EST_MULTIPART");
+        let est_challenge_password_file =
+            env_nonempty("QAXON_PKI_EST_CHALLENGE_PASSWORD_FILE").map(PathBuf::from);
+        if let Some(path) = &est_challenge_password_file {
+            if !path.is_file() {
+                return Err(format!(
+                    "PKI EST challenge password file is missing: {}",
+                    path.display()
+                ));
+            }
+        }
+        let acme_account_key_file = env_nonempty("QAXON_PKI_ACME_ACCOUNT_KEY_FILE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| key_file.with_extension("acme-account.key"));
+        let acme_contact_email = env_nonempty("QAXON_PKI_ACME_CONTACT_EMAIL");
+        if let Some(email) = &acme_contact_email {
+            if email.len() > 320
+                || !email.contains('@')
+                || email.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err(format!("invalid QAXON_PKI_ACME_CONTACT_EMAIL '{email}'"));
+            }
+        }
+        let acme_challenge_dir = env_nonempty("QAXON_PKI_ACME_CHALLENGE_DIR").map(PathBuf::from);
+        let acme_http01_listen = env_nonempty("QAXON_PKI_ACME_HTTP01_LISTEN");
+        if protocol == PkiProtocol::Acme
+            && acme_challenge_dir.is_none()
+            && acme_http01_listen.is_none()
+        {
+            return Err(
+                "ACME http-01 enrollment requires QAXON_PKI_ACME_CHALLENGE_DIR or QAXON_PKI_ACME_HTTP01_LISTEN"
+                    .into(),
+            );
+        }
+        let acme_eab_kid = env_nonempty("QAXON_PKI_ACME_EAB_KID");
+        let acme_eab_hmac_file = env_nonempty("QAXON_PKI_ACME_EAB_HMAC_FILE").map(PathBuf::from);
+        match (&acme_eab_kid, &acme_eab_hmac_file) {
+            (Some(_), Some(path)) => {
+                if !path.is_file() {
+                    return Err(format!(
+                        "PKI ACME EAB HMAC file is missing: {}",
+                        path.display()
+                    ));
+                }
+            }
+            (None, None) => {}
+            _ => {
+                return Err(
+                    "QAXON_PKI_ACME_EAB_KID and QAXON_PKI_ACME_EAB_HMAC_FILE must be set together"
+                        .into(),
+                )
+            }
+        }
+        let acme_poll_interval_ms = std::env::var("QAXON_PKI_ACME_POLL_INTERVAL_MS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(200)
+            .clamp(20, 5000);
+        let acme_poll_timeout_secs = std::env::var("QAXON_PKI_ACME_POLL_TIMEOUT_SECS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(30)
+            .clamp(1, 600);
+        let scep_challenge_file = env_nonempty("QAXON_PKI_SCEP_CHALLENGE_FILE").map(PathBuf::from);
+        if let Some(path) = &scep_challenge_file {
+            if !path.is_file() {
+                return Err(format!(
+                    "PKI SCEP challenge file is missing: {}",
+                    path.display()
+                ));
+            }
+        }
+        let scep_ca_identifier = env_nonempty("QAXON_PKI_SCEP_CA_IDENTIFIER");
+        let scep_fetch_caps = env_flag("QAXON_PKI_SCEP_FETCH_CAPS");
         let san_ips: Vec<IpAddr> = match env_nonempty("QAXON_PKI_SAN_IPS") {
             Some(raw) => raw
                 .split([',', ';'])
@@ -320,6 +442,21 @@ impl PkiConfig {
             retry_backoff: Duration::from_millis(retry_backoff_ms),
             online_revocation,
             revocation_allow_private,
+            est_fetch_cacerts,
+            est_fetch_csrattrs,
+            est_multipart,
+            est_challenge_password_file,
+            acme_account_key_file,
+            acme_contact_email,
+            acme_challenge_dir,
+            acme_http01_listen,
+            acme_eab_kid,
+            acme_eab_hmac_file,
+            acme_poll_interval: Duration::from_millis(acme_poll_interval_ms),
+            acme_poll_timeout: Duration::from_secs(acme_poll_timeout_secs),
+            scep_challenge_file,
+            scep_ca_identifier,
+            scep_fetch_caps,
         }))
     }
 }
@@ -457,77 +594,487 @@ fn generate_key() -> Result<PKey<Private>, String> {
     PKey::from_ec_key(ec).map_err(|error| format!("wrap P-256 key: {error}"))
 }
 
-fn build_csr(key: &PKey<Private>, config: &PkiConfig) -> Result<Vec<u8>, String> {
-    let mut name = X509NameBuilder::new().map_err(|error| format!("create CSR name: {error}"))?;
-    name.append_entry_by_text("CN", &config.subject_cn)
-        .map_err(|error| format!("set CSR CN: {error}"))?;
-    let name = name.build();
-    let mut builder =
-        X509ReqBuilder::new().map_err(|error| format!("create CSR builder: {error}"))?;
-    builder
-        .set_version(0)
-        .map_err(|error| format!("set CSR version: {error}"))?;
-    builder
-        .set_subject_name(&name)
-        .map_err(|error| format!("set CSR subject: {error}"))?;
-    builder
-        .set_pubkey(key)
-        .map_err(|error| format!("set CSR key: {error}"))?;
-    if !config.san_dns.is_empty() || !config.san_ips.is_empty() {
-        let mut san = SubjectAlternativeName::new();
-        for dns in &config.san_dns {
-            san.dns(dns);
-        }
-        for ip in &config.san_ips {
-            san.ip(&ip.to_string());
-        }
-        let ext = san
-            .build(&builder.x509v3_context(None))
-            .map_err(|error| format!("build CSR SAN extension: {error}"))?;
-        let mut stack =
-            Stack::new().map_err(|error| format!("create CSR extension stack: {error}"))?;
-        stack
-            .push(ext)
-            .map_err(|error| format!("push CSR extension: {error}"))?;
-        builder
-            .add_extensions(&stack)
-            .map_err(|error| format!("add CSR extensions: {error}"))?;
-    }
-    builder
-        .sign(key, MessageDigest::sha256())
-        .map_err(|error| format!("sign CSR: {error}"))?;
-    builder
-        .build()
-        .to_pem()
-        .map_err(|error| format!("encode CSR PEM: {error}"))
+fn pki_der_oid(oid: &str) -> Result<Vec<u8>, String> {
+    crate::der::encode_oid(oid)
 }
 
-fn pkcs7_certificates_to_pem(p7: &openssl::pkcs7::Pkcs7) -> Result<Vec<u8>, String> {
+fn pki_der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+    crate::der::tlv(tag, content)
+}
+
+fn pki_der_sequence(parts: &[&[u8]]) -> Vec<u8> {
+    crate::der::sequence(parts)
+}
+
+fn build_csr_der(
+    key: &PKey<Private>,
+    config: &PkiConfig,
+    challenge_password: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
+    if key.id() != openssl::pkey::Id::EC {
+        return Err("PKI CSR generation requires an EC P-256 key".into());
+    }
+    let mut name_builder =
+        X509NameBuilder::new().map_err(|error| format!("create CSR name: {error}"))?;
+    name_builder
+        .append_entry_by_text("CN", &config.subject_cn)
+        .map_err(|error| format!("set CSR CN: {error}"))?;
+    let name = name_builder.build();
+    let name_der = name
+        .to_der()
+        .map_err(|error| format!("encode CSR subject: {error}"))?;
+    let spki_der = key
+        .public_key_to_der()
+        .map_err(|error| format!("encode CSR public key: {error}"))?;
+    let version = crate::der::encode_integer_u64(0);
+    let mut attributes: Vec<Vec<u8>> = Vec::new();
+    if !config.san_dns.is_empty() || !config.san_ips.is_empty() {
+        let mut names: Vec<Vec<u8>> = Vec::new();
+        for dns in &config.san_dns {
+            if dns.is_empty() || dns.len() > 253 || dns.contains('\0') {
+                return Err(format!("invalid PKI SAN DNS name '{dns}'"));
+            }
+            names.push(pki_der_tlv(0x82, dns.as_bytes()));
+        }
+        for ip in &config.san_ips {
+            let bytes = match ip {
+                IpAddr::V4(v4) => v4.octets().to_vec(),
+                IpAddr::V6(v6) => v6.octets().to_vec(),
+            };
+            names.push(pki_der_tlv(0x87, &bytes));
+        }
+        let refs: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
+        let san = pki_der_sequence(&refs);
+        let ext = pki_der_sequence(&[&pki_der_oid(OID_SAN)?, &pki_der_tlv(0x04, &san)]);
+        let extensions = pki_der_sequence(&[&ext]);
+        let attr = pki_der_sequence(&[
+            &pki_der_oid(OID_EXTENSION_REQUEST)?,
+            &pki_der_tlv(0x31, &extensions),
+        ]);
+        attributes.push(attr);
+    }
+    if let Some(password) = challenge_password {
+        if !password.is_empty() {
+            if password.len() > 255 {
+                return Err("PKI challenge password is too long".into());
+            }
+            let ascii_printable = password.iter().all(|byte| (0x20..=0x7e).contains(byte));
+            let value = if ascii_printable {
+                pki_der_tlv(0x13, password)
+            } else {
+                pki_der_tlv(0x0c, password)
+            };
+            let attr = pki_der_sequence(&[
+                &pki_der_oid(OID_CHALLENGE_PASSWORD)?,
+                &pki_der_tlv(0x31, &value),
+            ]);
+            attributes.push(attr);
+        }
+    }
+    let mut attributes_content = Vec::new();
+    for attr in attributes {
+        attributes_content.extend_from_slice(&attr);
+    }
+    let attributes_wrapper = pki_der_tlv(0xa0, &attributes_content);
+    let request_info = pki_der_sequence(&[&version, &name_der, &spki_der, &attributes_wrapper]);
+    let mut signer = Signer::new(MessageDigest::sha256(), key)
+        .map_err(|error| format!("create CSR signer: {error}"))?;
+    signer
+        .update(&request_info)
+        .map_err(|error| format!("sign CSR: {error}"))?;
+    let signature = signer
+        .sign_to_vec()
+        .map_err(|error| format!("sign CSR: {error}"))?;
+    let mut sig_bits = Vec::with_capacity(1 + signature.len());
+    sig_bits.push(0);
+    sig_bits.extend_from_slice(&signature);
+    let algorithm = pki_der_sequence(&[&pki_der_oid(OID_ECDSA_SHA256)?]);
+    Ok(pki_der_sequence(&[
+        &request_info,
+        &algorithm,
+        &pki_der_tlv(0x03, &sig_bits),
+    ]))
+}
+
+fn read_optional_secret(path: &Option<PathBuf>, label: &str) -> Result<Option<Vec<u8>>, String> {
+    match path {
+        Some(path) => {
+            let bytes = read_token(path)?;
+            Ok(Some(bytes))
+        }
+        None => {
+            let _ = label;
+            Ok(None)
+        }
+    }
+}
+
+fn protocol_challenge_password(config: &PkiConfig) -> Result<Option<Vec<u8>>, String> {
+    match config.protocol {
+        PkiProtocol::Est => read_optional_secret(
+            &config.est_challenge_password_file,
+            "PKI EST challenge password",
+        ),
+        PkiProtocol::Scep => {
+            read_optional_secret(&config.scep_challenge_file, "PKI SCEP challenge password")
+        }
+        _ => Ok(None),
+    }
+}
+
+#[derive(Clone)]
+struct PkiHttpAuth {
+    token: Option<String>,
+    username: Option<String>,
+    password: Option<String>,
+}
+
+impl PkiHttpAuth {
+    fn from_inputs(
+        token: Option<Vec<u8>>,
+        username: Option<String>,
+        password: Option<Vec<u8>>,
+    ) -> Result<Self, String> {
+        let token = match token {
+            Some(token) => Some(
+                String::from_utf8(token).map_err(|_| "PKI token is not valid UTF-8".to_string())?,
+            ),
+            None => None,
+        };
+        let password = match password {
+            Some(password) => Some(
+                String::from_utf8(password)
+                    .map_err(|_| "PKI password is not valid UTF-8".to_string())?,
+            ),
+            None => None,
+        };
+        Ok(Self {
+            token,
+            username,
+            password,
+        })
+    }
+
+    fn apply(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if let (Some(username), Some(password)) =
+            (self.username.as_deref(), self.password.as_deref())
+        {
+            request.basic_auth(username, Some(password))
+        } else if let Some(token) = self.token.as_deref() {
+            request.bearer_auth(token)
+        } else {
+            request
+        }
+    }
+}
+
+struct EnrollmentMaterial {
+    chain_pem: Vec<u8>,
+    extra_ca_certs: Vec<X509>,
+}
+
+fn current_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn header_param(value: &str, name: &str) -> Option<String> {
+    let lower = value.to_ascii_lowercase();
+    let name_lower = name.to_ascii_lowercase();
+    let mut search_from = 0usize;
+    while let Some(relative) = lower[search_from..].find(&name_lower) {
+        let start = search_from + relative;
+        let after = &value[start + name.len()..];
+        let trimmed = after.trim_start();
+        if let Some(rest) = trimmed.strip_prefix('=') {
+            let rest = rest.trim_start();
+            if let Some(stripped) = rest.strip_prefix('"') {
+                let end = stripped.find('"')?;
+                return Some(stripped[..end].to_string());
+            }
+            let end = rest
+                .find(|c: char| c == ';' || c.is_whitespace())
+                .unwrap_or(rest.len());
+            if end > 0 {
+                return Some(rest[..end].to_string());
+            }
+        }
+        search_from = start + name.len();
+    }
+    None
+}
+
+fn parse_multipart_parts(body: &[u8], boundary: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
+    if boundary.is_empty() || boundary.len() > 200 {
+        return Err("invalid multipart boundary".into());
+    }
+    let delimiter = format!("--{boundary}");
+    let delimiter = delimiter.as_bytes();
+    let first = body
+        .windows(delimiter.len())
+        .position(|window| window == delimiter)
+        .ok_or_else(|| "multipart body has no boundary".to_string())?;
+    let mut pos = first + delimiter.len();
+    let mut parts = Vec::new();
+    loop {
+        if body.get(pos..pos + 2) == Some(b"--") {
+            break;
+        }
+        if body.get(pos..pos + 2) == Some(b"\r\n") {
+            pos += 2;
+        } else if body.get(pos..pos + 1) == Some(b"\n") {
+            pos += 1;
+        } else if pos >= body.len() {
+            break;
+        } else {
+            return Err("invalid multipart boundary line".into());
+        }
+        let header_end = body[pos..]
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .map(|offset| (pos + offset, 4))
+            .or_else(|| {
+                body[pos..]
+                    .windows(2)
+                    .position(|window| window == b"\n\n")
+                    .map(|offset| (pos + offset, 2))
+            });
+        let Some((header_end, sep_len)) = header_end else {
+            return Err("truncated multipart part headers".into());
+        };
+        let headers = String::from_utf8_lossy(&body[pos..header_end]).to_string();
+        let content_start = header_end + sep_len;
+        let mut next_delimiter = None;
+        let mut search = content_start;
+        while search < body.len() {
+            if let Some(offset) = find_subslice(&body[search..], delimiter) {
+                let candidate = search + offset;
+                let preceded_by_crlf = candidate >= 2 && &body[candidate - 2..candidate] == b"\r\n";
+                let preceded_by_lf = candidate >= 1 && body[candidate - 1] == b'\n';
+                if preceded_by_crlf {
+                    next_delimiter = Some((candidate - 2, 2));
+                    break;
+                }
+                if preceded_by_lf {
+                    next_delimiter = Some((candidate - 1, 1));
+                    break;
+                }
+                search = candidate + delimiter.len();
+            } else {
+                break;
+            }
+        }
+        let Some((content_end, delimiter_skip)) = next_delimiter else {
+            return Err("multipart part has no terminating boundary".into());
+        };
+        parts.push((headers, body[content_start..content_end].to_vec()));
+        pos = content_end + delimiter_skip + delimiter.len();
+        if parts.len() > 16 {
+            return Err("too many multipart sections".into());
+        }
+    }
+    Ok(parts)
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn header_content_type(headers: &str) -> Option<String> {
+    for line in headers.lines() {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-type") {
+                return Some(value.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+fn pkcs7_has_signers(der: &[u8]) -> bool {
+    use crate::der::{read_exact_tlv, read_tlv};
+    let Ok(outer) = read_exact_tlv(der, 0x30, "PKCS#7 ContentInfo") else {
+        return true;
+    };
+    let mut pos = 0;
+    if read_tlv(outer.content, &mut pos, "ContentInfo type").is_err() {
+        return true;
+    }
+    let Ok(wrapper) = read_tlv(outer.content, &mut pos, "ContentInfo content") else {
+        return true;
+    };
+    if wrapper.tag != 0xa0 {
+        return false;
+    }
+    let Ok(signed_data) = read_exact_tlv(wrapper.content, 0x30, "SignedData") else {
+        return true;
+    };
+    let mut sdp = 0;
+    if read_tlv(signed_data.content, &mut sdp, "version").is_err()
+        || read_tlv(signed_data.content, &mut sdp, "digestAlgorithms").is_err()
+        || read_tlv(signed_data.content, &mut sdp, "encapContentInfo").is_err()
+    {
+        return true;
+    }
+    if sdp < signed_data.content.len()
+        && signed_data.content[sdp] == 0xa0
+        && read_tlv(signed_data.content, &mut sdp, "certificates").is_err()
+    {
+        return true;
+    }
+    if sdp < signed_data.content.len()
+        && signed_data.content[sdp] == 0xa1
+        && read_tlv(signed_data.content, &mut sdp, "crls").is_err()
+    {
+        return true;
+    }
+    match read_tlv(signed_data.content, &mut sdp, "signerInfos") {
+        Ok(signer_infos) if signer_infos.tag == 0x31 => !signer_infos.content.is_empty(),
+        _ => true,
+    }
+}
+
+fn verify_pkcs7_signers(
+    p7: &Pkcs7,
+    certs: &openssl::stack::StackRef<X509>,
+    trust: &[X509],
+    label: &str,
+) -> Result<(), String> {
+    let der = p7
+        .to_der()
+        .map_err(|error| format!("encode {label} PKCS#7 for signer check: {error}"))?;
+    let has_signers = pkcs7_has_signers(&der);
+    let signers = p7.signers(certs, Pkcs7Flags::empty());
+    let signers = match signers {
+        Ok(signers) => signers,
+        Err(_error) if !has_signers => return Ok(()),
+        Err(error) => return Err(format!("inspect {label} PKCS#7 signers: {error}")),
+    };
+    if signers.is_empty() {
+        if has_signers {
+            return Err(format!("{label} PKCS#7 has no identifiable signer"));
+        }
+        return Ok(());
+    }
+    if trust.is_empty() {
+        return Err(format!(
+            "{label} PKCS#7 has signers but no trust anchors configured"
+        ));
+    }
+    let empty_store = X509StoreBuilder::new()
+        .map_err(|error| format!("create {label} empty PKCS#7 store: {error}"))?
+        .build();
+    let flags = Pkcs7Flags::NOVERIFY | Pkcs7Flags::BINARY;
+    if p7.verify(certs, &empty_store, None, None, flags).is_err() {
+        // Detached SignedData carries no encapsulated content; verify the
+        // signature against the empty detached payload if present.
+        p7.verify(certs, &empty_store, Some(&[]), None, flags)
+            .map_err(|error| format!("verify {label} PKCS#7 signature: {error}"))?;
+    }
+    let mut store_builder = X509StoreBuilder::new()
+        .map_err(|error| format!("create {label} PKCS#7 chain store: {error}"))?;
+    for ca in trust {
+        store_builder
+            .add_cert(ca.clone())
+            .map_err(|error| format!("add {label} PKCS#7 trust anchor: {error}"))?;
+    }
+    let store = store_builder.build();
+    for signer in signers.iter() {
+        let signer_der = signer
+            .to_der()
+            .map_err(|error| format!("encode {label} PKCS#7 signer: {error}"))?;
+        let mut chain =
+            Stack::new().map_err(|error| format!("create {label} PKCS#7 chain: {error}"))?;
+        for cert in certs.iter() {
+            let cert_der = cert
+                .to_der()
+                .map_err(|error| format!("encode {label} PKCS#7 cert: {error}"))?;
+            if cert_der != signer_der {
+                let _ = chain.push(cert.to_owned());
+            }
+        }
+        let mut ctx = X509StoreContext::new()
+            .map_err(|error| format!("create {label} PKCS#7 verify context: {error}"))?;
+        let verified = ctx
+            .init(&store, signer, &chain, |ctx| ctx.verify_cert())
+            .map_err(|error| format!("verify {label} PKCS#7 signer chain: {error}"))?;
+        if !verified {
+            return Err(format!(
+                "{label} PKCS#7 signer certificate does not chain to configured trust anchors"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn decode_pkcs7_certificates(bytes: &[u8], trust: &[X509], label: &str) -> Result<Vec<u8>, String> {
+    let p7 = if bytes
+        .windows(b"-----BEGIN".len())
+        .any(|window| window == b"-----BEGIN")
+    {
+        Pkcs7::from_pem(bytes)
+            .or_else(|_| openssl::pkcs7::Pkcs7::from_pem(bytes))
+            .map_err(|error| format!("parse {label} PKCS#7 PEM: {error}"))?
+    } else {
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(
+                bytes
+                    .iter()
+                    .copied()
+                    .filter(|byte| !byte.is_ascii_whitespace())
+                    .collect::<Vec<u8>>(),
+            )
+            .unwrap_or_else(|_| bytes.to_vec());
+        Pkcs7::from_der(&decoded).map_err(|error| format!("parse {label} PKCS#7 DER: {error}"))?
+    };
     let certs = p7
         .signed()
         .and_then(|signed| signed.certificates())
-        .ok_or_else(|| "PKCS#7 response is not a certificates-only signedData".to_string())?;
-    let mut out = Vec::new();
-    for cert in certs {
-        out.extend_from_slice(
+        .ok_or_else(|| format!("{label} PKCS#7 is not a signedData certificate container"))?;
+    let mut chain = certs.iter();
+    let first = chain
+        .next()
+        .ok_or_else(|| format!("{label} PKCS#7 contains no certificates"))?;
+    let mut pem = Vec::new();
+    for cert in certs.iter() {
+        pem.extend_from_slice(
             &cert
                 .to_pem()
-                .map_err(|error| format!("encode PKCS#7 certificate: {error}"))?,
+                .map_err(|error| format!("encode {label} PKCS#7 certificate: {error}"))?,
         );
     }
-    if out.is_empty() {
-        return Err("PKCS#7 response contains no certificates".into());
+    let _ = first;
+    if pem.is_empty() {
+        return Err(format!("{label} PKCS#7 contains no certificates"));
     }
-    Ok(out)
+    // Signers are optional in degenerate certs-only PKCS#7. When signers are
+    // present, verify the signature and signer chain against the configured CA
+    // trust anchors without applying S/MIME purpose constraints.
+    verify_pkcs7_signers(&p7, certs, trust, label)?;
+    Ok(pem)
 }
 
-fn decode_est_or_pem_response(bytes: &[u8], protocol: PkiProtocol) -> Result<Vec<u8>, String> {
+fn decode_est_or_pem_response(
+    bytes: &[u8],
+    protocol: PkiProtocol,
+    trust: &[X509],
+) -> Result<Vec<u8>, String> {
     let looks_pem = bytes
         .windows(b"-----BEGIN".len())
         .any(|window| window == b"-----BEGIN");
     if looks_pem {
-        if let Ok(p7) = openssl::pkcs7::Pkcs7::from_pem(bytes) {
-            return pkcs7_certificates_to_pem(&p7);
+        if bytes
+            .windows(b"-----BEGIN PKCS7".len())
+            .any(|window| window == b"-----BEGIN PKCS7")
+        {
+            return decode_pkcs7_certificates(bytes, trust, "EST");
         }
         if bytes
             .windows(b"-----BEGIN CERTIFICATE".len())
@@ -535,29 +1082,1299 @@ fn decode_est_or_pem_response(bytes: &[u8], protocol: PkiProtocol) -> Result<Vec
         {
             return Ok(bytes.to_vec());
         }
+        if let Ok(pem) = decode_pkcs7_certificates(bytes, trust, "PKCS#7") {
+            return Ok(pem);
+        }
         return Err("unrecognized PEM PKI response".into());
     }
     if protocol == PkiProtocol::CsrPost {
         return Err("PKI response is not a PEM certificate chain".into());
     }
-    let compact: Vec<u8> = bytes
-        .iter()
-        .copied()
-        .filter(|byte| !byte.is_ascii_whitespace())
-        .collect();
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(&compact)
-        .map_err(|error| format!("decode EST PKCS#7 response as base64: {error}"))?;
-    let p7 = openssl::pkcs7::Pkcs7::from_der(&decoded)
-        .map_err(|error| format!("parse EST PKCS#7 response: {error}"))?;
-    pkcs7_certificates_to_pem(&p7)
+    decode_pkcs7_certificates(bytes, trust, "EST")
 }
 
-fn decode_enrollment_response(bytes: &[u8], protocol: PkiProtocol) -> Result<Vec<u8>, String> {
-    decode_est_or_pem_response(bytes, protocol)
+fn decode_enrollment_response(
+    bytes: &[u8],
+    protocol: PkiProtocol,
+    trust: &[X509],
+) -> Result<Vec<u8>, String> {
+    decode_est_or_pem_response(bytes, protocol, trust)
 }
 
-fn request_certificate(config: &PkiConfig, csr_pem: &[u8]) -> Result<Vec<u8>, String> {
+fn decode_est_payload(bytes: &[u8], content_type: &str, trust: &[X509]) -> Result<Vec<u8>, String> {
+    let content_type = content_type.to_ascii_lowercase();
+    if content_type.contains("multipart/") {
+        let boundary = header_param(&content_type, "boundary")
+            .ok_or_else(|| "EST multipart response has no boundary".to_string())?;
+        let parts = parse_multipart_parts(bytes, &boundary)?;
+        let mut last_error = None;
+        for (headers, part_body) in parts {
+            let part_type = header_content_type(&headers).unwrap_or_default();
+            let lower = part_type.to_ascii_lowercase();
+            if lower.contains("pkcs7")
+                || lower.contains("pem-certificate-chain")
+                || lower.contains("x-pem-file")
+                || lower.contains("pkcs10")
+            {
+                match decode_est_payload(&part_body, &part_type, trust) {
+                    Ok(pem) => return Ok(pem),
+                    Err(error) => last_error = Some(error),
+                }
+            }
+        }
+        return Err(
+            last_error.unwrap_or_else(|| "EST multipart response has no certificate part".into())
+        );
+    }
+    if content_type.contains("pkcs7") {
+        return decode_pkcs7_certificates(bytes, trust, "EST");
+    }
+    if content_type.contains("pem-certificate-chain") || content_type.contains("x-pem-file") {
+        return decode_est_or_pem_response(bytes, PkiProtocol::Est, trust);
+    }
+    decode_est_or_pem_response(bytes, PkiProtocol::Est, trust)
+}
+
+async fn http_response_bytes(
+    response: reqwest::Response,
+    label: &str,
+) -> Result<(reqwest::StatusCode, String, Vec<u8>), String> {
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| format!("read {label} response: {error}"))?;
+    if bytes.len() > MAX_ENROLL_RESPONSE_BYTES {
+        return Err(format!("{label} response exceeds maximum size"));
+    }
+    Ok((status, content_type, bytes.to_vec()))
+}
+
+async fn est_request(
+    client: &reqwest::Client,
+    config: &PkiConfig,
+    csr_der: &[u8],
+    renewal: bool,
+    auth: &PkiHttpAuth,
+    ca_certs: &[X509],
+) -> Result<EnrollmentMaterial, String> {
+    let mut parsed = reqwest::Url::parse(config.enroll_url.as_str())
+        .map_err(|error| format!("invalid EST URL: {error}"))?;
+    let trimmed_path = parsed.path().trim_end_matches('/').to_string();
+    let (base_path, explicit_suffix) =
+        if let Some(stripped) = trimmed_path.strip_suffix("/simpleenroll") {
+            (stripped.to_string(), true)
+        } else if let Some(stripped) = trimmed_path.strip_suffix("/simplereenroll") {
+            (stripped.to_string(), true)
+        } else {
+            (trimmed_path.clone(), false)
+        };
+    let mut base_url = parsed.clone();
+    base_url.set_path(if base_path.is_empty() {
+        "/"
+    } else {
+        &base_path
+    });
+    base_url.set_query(None);
+    let mut base = base_url.to_string();
+    if base.ends_with('/') {
+        base.pop();
+    }
+    let mut extra_ca_certs: Vec<X509> = Vec::new();
+    // RFC 7030 optional CSR attributes request.
+    if config.est_fetch_csrattrs {
+        let url = format!("{base}/csrattrs");
+        let response = auth
+            .apply(
+                client
+                    .get(&url)
+                    .header(reqwest::header::ACCEPT, "application/csrattrs"),
+            )
+            .send()
+            .await
+            .map_err(|error| format!("EST /csrattrs request failed: {error}"))?;
+        let status = response.status();
+        let (_, content_type, bytes) = http_response_bytes(response, "EST /csrattrs").await?;
+        if status.is_success() && !bytes.is_empty() {
+            if !content_type.to_ascii_lowercase().contains("csrattrs") && !content_type.is_empty() {
+                return Err(format!(
+                    "EST /csrattrs returned unexpected content type '{content_type}'"
+                ));
+            }
+            let compact: Vec<u8> = bytes
+                .iter()
+                .copied()
+                .filter(|byte| !byte.is_ascii_whitespace())
+                .collect();
+            let der = match base64::engine::general_purpose::STANDARD.decode(&compact) {
+                Ok(decoded) => decoded,
+                Err(_) => bytes.clone(),
+            };
+            if !der.is_empty() {
+                crate::der::read_exact_tlv(&der, 0x30, "EST csrattrs")?;
+            }
+        } else if !status.is_success() && !matches!(status.as_u16(), 204 | 404 | 405) {
+            return Err(format!("EST /csrattrs failed: HTTP {status}"));
+        }
+    }
+    // RFC 7030 optional CA certificates retrieval endpoint.
+    if config.est_fetch_cacerts {
+        let url = format!("{base}/cacerts");
+        let response = auth
+            .apply(
+                client
+                    .get(&url)
+                    .header(reqwest::header::ACCEPT, "application/pkcs7-mime"),
+            )
+            .send()
+            .await
+            .map_err(|error| format!("EST /cacerts request failed: {error}"))?;
+        let status = response.status();
+        let (_, content_type, bytes) = http_response_bytes(response, "EST /cacerts").await?;
+        if !status.is_success() {
+            return Err(format!("EST /cacerts failed: HTTP {status}"));
+        }
+        if bytes.is_empty() {
+            return Err("EST /cacerts response is empty".into());
+        }
+        let pem = if content_type.to_ascii_lowercase().contains("pkcs7")
+            || content_type.to_ascii_lowercase().contains("multipart/")
+        {
+            decode_est_payload(&bytes, &content_type, ca_certs)?
+        } else {
+            decode_est_payload(&bytes, "application/pkcs7-mime", ca_certs)?
+        };
+        let fetched = X509::stack_from_pem(&pem)
+            .map_err(|error| format!("parse EST /cacerts certificates: {error}"))?;
+        if fetched.is_empty() {
+            return Err("EST /cacerts returned no certificates".into());
+        }
+        extra_ca_certs.extend(fetched);
+    }
+    // Enrollment POST.
+    let enroll_path = if explicit_suffix {
+        trimmed_path
+    } else if renewal {
+        format!("{}/simplereenroll", base_path.trim_end_matches('/'))
+    } else {
+        format!("{}/simpleenroll", base_path.trim_end_matches('/'))
+    };
+    let enroll_path = if enroll_path.starts_with('/') {
+        enroll_path
+    } else {
+        format!("/{enroll_path}")
+    };
+    parsed.set_path(&enroll_path);
+    let request_url = parsed.to_string();
+    let body = if config.est_multipart {
+        let boundary = format!(
+            "qaxon-est-{}-{}",
+            std::process::id(),
+            NEXT_PKI_BOUNDARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let encoded = base64::engine::general_purpose::STANDARD.encode(csr_der);
+        let mut multipart = Vec::new();
+        multipart.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        multipart.extend_from_slice(
+            b"Content-Type: application/pkcs10\r\nContent-Transfer-Encoding: base64\r\n\r\n",
+        );
+        for chunk in encoded.as_bytes().chunks(64) {
+            multipart.extend_from_slice(chunk);
+            multipart.extend_from_slice(b"\r\n");
+        }
+        multipart.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        (
+            format!("multipart/mixed; boundary=\"{boundary}\""),
+            multipart,
+        )
+    } else {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(csr_der);
+        ("application/pkcs10".to_string(), encoded.into_bytes())
+    };
+    let mut attempt = 0u32;
+    let mut accepted_retries = 0u32;
+    loop {
+        let mut request = client
+            .post(&request_url)
+            .header(reqwest::header::CONTENT_TYPE, &body.0)
+            .header(
+                reqwest::header::ACCEPT,
+                "application/pkcs7-mime, application/pem-certificate-chain, multipart/mixed",
+            )
+            .body(body.1.clone());
+        request = auth.apply(request);
+        let retry_reason = match request.send().await {
+            Ok(response) => {
+                let retry_after = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.trim().parse::<u64>().ok());
+                match http_response_bytes(response, "EST enrollment").await {
+                    Ok((status, content_type, bytes)) => {
+                        if status.is_success() {
+                            if bytes.is_empty() {
+                                return Err("EST enrollment response is empty".into());
+                            }
+                            let mut trust = ca_certs.to_vec();
+                            trust.extend(extra_ca_certs.iter().cloned());
+                            let pem = decode_est_payload(&bytes, &content_type, &trust)?;
+                            return Ok(EnrollmentMaterial {
+                                chain_pem: pem,
+                                extra_ca_certs,
+                            });
+                        }
+                        if status.as_u16() == 202 {
+                            if accepted_retries >= 8 {
+                                return Err(
+                                    "EST enrollment timed out waiting after 202 Accepted".into()
+                                );
+                            }
+                            accepted_retries += 1;
+                            let delay_ms = retry_after.unwrap_or(1).clamp(1, 10) * 1000;
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            continue;
+                        }
+                        let retryable =
+                            status.is_server_error() || matches!(status.as_u16(), 408 | 425 | 429);
+                        let error = format!("EST enrollment failed: HTTP {status}");
+                        if !retryable {
+                            return Err(error);
+                        }
+                        error
+                    }
+                    Err(error) => error,
+                }
+            }
+            Err(error) => format!("EST enrollment request failed: {error}"),
+        };
+        if attempt >= config.max_retries {
+            return Err(retry_reason);
+        }
+        let delay_ms = (config.retry_backoff.as_millis() as u64)
+            .saturating_mul(1u64 << attempt.min(10))
+            .min(30_000);
+        tracing::warn!(
+            target: "qaxon_pki",
+            event = "pki_enroll_retry",
+            detail = %format!("attempt {} failed: {retry_reason}; retrying in {delay_ms} ms", attempt + 1)
+        );
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        attempt += 1;
+    }
+}
+
+static NEXT_PKI_BOUNDARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+async fn csr_post_request(
+    client: &reqwest::Client,
+    config: &PkiConfig,
+    csr_pem: &[u8],
+    auth: &PkiHttpAuth,
+    ca_certs: &[X509],
+) -> Result<EnrollmentMaterial, String> {
+    let url = config.enroll_url.to_string();
+    let mut attempt = 0u32;
+    loop {
+        let request = auth.apply(
+            client
+                .post(&url)
+                .header(reqwest::header::CONTENT_TYPE, "application/pkcs10")
+                .header(
+                    reqwest::header::ACCEPT,
+                    "application/x-pem-file, application/pem-certificate-chain",
+                )
+                .body(csr_pem.to_vec()),
+        );
+        let retry_reason = match request.send().await {
+            Ok(response) => match http_response_bytes(response, "PKI enrollment").await {
+                Ok((status, _, bytes)) => {
+                    if status.is_success() {
+                        if bytes.is_empty() {
+                            return Err("PKI enrollment response is empty".into());
+                        }
+                        let pem =
+                            decode_enrollment_response(&bytes, PkiProtocol::CsrPost, ca_certs)?;
+                        return Ok(EnrollmentMaterial {
+                            chain_pem: pem,
+                            extra_ca_certs: Vec::new(),
+                        });
+                    }
+                    let retryable =
+                        status.is_server_error() || matches!(status.as_u16(), 408 | 425 | 429);
+                    let error = format!("PKI enrollment failed: HTTP {status}");
+                    if !retryable {
+                        return Err(error);
+                    }
+                    error
+                }
+                Err(error) => error,
+            },
+            Err(error) => format!("PKI enrollment request failed: {error}"),
+        };
+        if attempt >= config.max_retries {
+            return Err(retry_reason);
+        }
+        let delay_ms = (config.retry_backoff.as_millis() as u64)
+            .saturating_mul(1u64 << attempt.min(10))
+            .min(30_000);
+        tracing::warn!(
+            target: "qaxon_pki",
+            event = "pki_enroll_retry",
+            detail = %format!("attempt {} failed: {retry_reason}; retrying in {delay_ms} ms", attempt + 1)
+        );
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        attempt += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ACME v2 client
+// ---------------------------------------------------------------------------
+
+fn b64url(data: &[u8]) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data)
+}
+
+fn pad_be_32<const N: usize>(value: &BigNumRef, label: &str) -> Result<[u8; N], String> {
+    let bytes = value.to_vec();
+    if bytes.len() > N {
+        return Err(format!("{label} exceeds {N} bytes"));
+    }
+    let mut out = [0u8; N];
+    out[N - bytes.len()..].copy_from_slice(&bytes);
+    Ok(out)
+}
+
+fn ec_jwk_and_thumbprint(key: &PKey<Private>) -> Result<(serde_json::Value, String), String> {
+    if key.id() != openssl::pkey::Id::EC {
+        return Err("ACME account key must be an EC P-256 key".into());
+    }
+    let ec = key
+        .ec_key()
+        .map_err(|error| format!("read ACME account key: {error}"))?;
+    if ec.group().curve_name() != Some(Nid::X9_62_PRIME256V1) {
+        return Err("ACME account key must use P-256".into());
+    }
+    let mut x = BigNum::new().map_err(|error| format!("create ACME EC x: {error}"))?;
+    let mut y = BigNum::new().map_err(|error| format!("create ACME EC y: {error}"))?;
+    let mut ctx =
+        openssl::bn::BigNumContext::new().map_err(|error| format!("create BN context: {error}"))?;
+    ec.public_key()
+        .affine_coordinates(ec.group(), &mut x, &mut y, &mut ctx)
+        .map_err(|error| format!("read ACME EC coordinates: {error}"))?;
+    let x = pad_be_32::<32>(&x, "ACME EC x")?;
+    let y = pad_be_32::<32>(&y, "ACME EC y")?;
+    let jwk = serde_json::json!({
+        "crv": "P-256",
+        "kty": "EC",
+        "x": b64url(&x),
+        "y": b64url(&y),
+    });
+    let thumbprint_input = format!(
+        "{{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"{}\",\"y\":\"{}\"}}",
+        b64url(&x),
+        b64url(&y)
+    );
+    let digest = hash(MessageDigest::sha256(), thumbprint_input.as_bytes())
+        .map_err(|error| format!("hash ACME JWK thumbprint: {error}"))?;
+    Ok((jwk, b64url(digest.as_ref())))
+}
+
+fn acme_es256_sign(key: &PKey<Private>, message: &[u8]) -> Result<String, String> {
+    let mut signer = Signer::new(MessageDigest::sha256(), key)
+        .map_err(|error| format!("create ACME JWS signer: {error}"))?;
+    signer
+        .update(message)
+        .map_err(|error| format!("sign ACME JWS: {error}"))?;
+    let der = signer
+        .sign_to_vec()
+        .map_err(|error| format!("sign ACME JWS: {error}"))?;
+    let sig = openssl::ecdsa::EcdsaSig::from_der(&der)
+        .map_err(|error| format!("decode ACME ES256 signature: {error}"))?;
+    let r = pad_be_32::<32>(sig.r(), "ACME ES256 r")?;
+    let s = pad_be_32::<32>(sig.s(), "ACME ES256 s")?;
+    let mut raw = Vec::with_capacity(64);
+    raw.extend_from_slice(&r);
+    raw.extend_from_slice(&s);
+    Ok(b64url(&raw))
+}
+
+fn load_or_create_acme_account_key(path: &Path) -> Result<PKey<Private>, String> {
+    if path.exists() {
+        let bytes = crate::security_config::read_private_key_bytes(path, "PKI ACME account key")?;
+        let key = PKey::private_key_from_pem(&bytes)
+            .or_else(|_| PKey::private_key_from_der(&bytes))
+            .map_err(|error| format!("parse PKI ACME account key {}: {error}", path.display()))?;
+        if key.id() != openssl::pkey::Id::EC {
+            return Err("PKI ACME account key is not an EC P-256 key".into());
+        }
+        return Ok(key);
+    }
+    let key = generate_key()?;
+    let pem = key
+        .private_key_to_pem_pkcs8()
+        .map_err(|error| format!("encode PKI ACME account key: {error}"))?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                format!(
+                    "create PKI ACME key directory {}: {error}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(mut file) => {
+            use std::io::Write;
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+            file.write_all(&pem)
+                .and_then(|_| file.sync_all())
+                .map_err(|error| {
+                    format!("write PKI ACME account key {}: {error}", path.display())
+                })?;
+            Ok(key)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let bytes =
+                crate::security_config::read_private_key_bytes(path, "PKI ACME account key")?;
+            PKey::private_key_from_pem(&bytes)
+                .map_err(|error| format!("parse PKI ACME account key {}: {error}", path.display()))
+        }
+        Err(error) => Err(format!(
+            "create PKI ACME account key {}: {error}",
+            path.display()
+        )),
+    }
+}
+
+struct AcmeHttpResponse {
+    status: reqwest::StatusCode,
+    headers: reqwest::header::HeaderMap,
+    body: Vec<u8>,
+}
+
+impl AcmeHttpResponse {
+    fn json(&self) -> Result<serde_json::Value, String> {
+        serde_json::from_slice(&self.body)
+            .map_err(|error| format!("parse ACME JSON response: {error}"))
+    }
+    fn header(&self, name: &str) -> Option<String> {
+        self.headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string)
+    }
+}
+
+struct AcmeClient<'a> {
+    http: &'a reqwest::Client,
+    key: &'a PKey<Private>,
+    jwk: serde_json::Value,
+    kid: Option<String>,
+    nonce: Option<String>,
+    new_nonce_url: String,
+    poll_interval: Duration,
+    poll_timeout: Duration,
+}
+
+impl<'a> AcmeClient<'a> {
+    async fn fetch_nonce(&mut self) -> Result<String, String> {
+        let response = self
+            .http
+            .head(&self.new_nonce_url)
+            .send()
+            .await
+            .map_err(|error| format!("ACME newNonce request failed: {error}"))?;
+        let nonce = response
+            .headers()
+            .get("replay-nonce")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string)
+            .ok_or_else(|| "ACME newNonce response has no Replay-Nonce header".to_string())?;
+        Ok(nonce)
+    }
+
+    async fn post(
+        &mut self,
+        url: &str,
+        payload: Option<&serde_json::Value>,
+        use_jwk: bool,
+    ) -> Result<AcmeHttpResponse, String> {
+        for attempt in 0..2 {
+            let nonce = match self.nonce.take() {
+                Some(nonce) => nonce,
+                None => self.fetch_nonce().await?,
+            };
+            let mut protected = serde_json::Map::new();
+            protected.insert("alg".into(), serde_json::json!("ES256"));
+            protected.insert("nonce".into(), serde_json::json!(nonce));
+            protected.insert("url".into(), serde_json::json!(url));
+            if use_jwk {
+                protected.insert("jwk".into(), self.jwk.clone());
+            } else {
+                protected.insert(
+                    "kid".into(),
+                    serde_json::json!(self
+                        .kid
+                        .clone()
+                        .ok_or_else(|| "ACME account kid is not available".to_string())?),
+                );
+            }
+            let protected_b64 = b64url(
+                serde_json::to_vec(&serde_json::Value::Object(protected))
+                    .map_err(|error| format!("encode ACME protected header: {error}"))?
+                    .as_slice(),
+            );
+            let payload_b64 = match payload {
+                Some(value) => b64url(
+                    serde_json::to_vec(value)
+                        .map_err(|error| format!("encode ACME payload: {error}"))?
+                        .as_slice(),
+                ),
+                None => String::new(),
+            };
+            let signing_input = format!("{protected_b64}.{payload_b64}");
+            let signature = acme_es256_sign(self.key, signing_input.as_bytes())?;
+            let request_body = serde_json::json!({
+                "protected": protected_b64,
+                "payload": payload_b64,
+                "signature": signature,
+            });
+            let response = self
+                .http
+                .post(url)
+                .header(reqwest::header::CONTENT_TYPE, "application/jose+json")
+                .body(
+                    serde_json::to_vec(&request_body)
+                        .map_err(|error| format!("encode ACME JWS body: {error}"))?,
+                )
+                .send()
+                .await
+                .map_err(|error| format!("ACME POST {url} failed: {error}"))?;
+            let status = response.status();
+            let headers = response.headers().clone();
+            if let Some(nonce) = headers
+                .get("replay-nonce")
+                .and_then(|value| value.to_str().ok())
+            {
+                self.nonce = Some(nonce.to_string());
+            }
+            let body = response
+                .bytes()
+                .await
+                .map_err(|error| format!("read ACME response from {url}: {error}"))?
+                .to_vec();
+            if body.len() > MAX_ENROLL_RESPONSE_BYTES {
+                return Err("ACME response exceeds maximum size".into());
+            }
+            let response = AcmeHttpResponse {
+                status,
+                headers,
+                body,
+            };
+            if attempt == 0
+                && status.as_u16() == 400
+                && String::from_utf8_lossy(&response.body).contains("badNonce")
+            {
+                self.nonce = None;
+                continue;
+            }
+            return Ok(response);
+        }
+        Err("ACME request exhausted badNonce retries".into())
+    }
+
+    async fn expect_order_valid(
+        &mut self,
+        order_url: &str,
+        timeout_label: &str,
+    ) -> Result<serde_json::Value, String> {
+        let deadline = tokio::time::Instant::now() + self.poll_timeout;
+        loop {
+            let response = self.post(order_url, None, false).await?;
+            if !response.status.is_success() {
+                return Err(format!(
+                    "ACME order poll failed with HTTP {}: {}",
+                    response.status,
+                    String::from_utf8_lossy(&response.body)
+                ));
+            }
+            let order = response.json()?;
+            match order
+                .get("status")
+                .and_then(|value| value.as_str())
+                .unwrap_or("")
+            {
+                "valid" => return Ok(order),
+                "invalid" => {
+                    return Err(format!(
+                        "{timeout_label} became invalid: {}",
+                        String::from_utf8_lossy(&response.body)
+                    ))
+                }
+                _ => {}
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(format!("{timeout_label} polling timed out"));
+            }
+            tokio::time::sleep(self.poll_interval).await;
+        }
+    }
+}
+
+struct AcmeHttp01Server {
+    tokens: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AcmeHttp01Server {
+    fn start(listen: &str) -> Result<Self, String> {
+        let listener = std::net::TcpListener::bind(listen)
+            .map_err(|error| format!("bind ACME http-01 listener {listen}: {error}"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|error| format!("configure ACME http-01 listener: {error}"))?;
+        let tokens: Arc<std::sync::Mutex<HashMap<String, String>>> =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let tokens_thread = tokens.clone();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let handle = std::thread::Builder::new()
+            .name("qaxon-acme-http01".into())
+            .spawn(move || {
+                while !stop_thread.load(std::sync::atomic::Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut buf = [0u8; 4096];
+                            let Ok(n) = std::io::Read::read(&mut stream, &mut buf) else {
+                                continue;
+                            };
+                            let request = String::from_utf8_lossy(&buf[..n]);
+                            let first_line = request.lines().next().unwrap_or("");
+                            let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                            let token = path.strip_prefix("/.well-known/acme-challenge/");
+                            let value = token.and_then(|token| {
+                                tokens_thread.lock().unwrap().get(token).cloned()
+                            });
+                            let response = if let Some(value) = value {
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{value}",
+                                    value.len()
+                                )
+                            } else {
+                                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                            };
+                            use std::io::Write;
+                            let _ = stream.write_all(response.as_bytes());
+                            let _ = stream.flush();
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+            .map_err(|error| format!("spawn ACME http-01 server: {error}"))?;
+        Ok(Self {
+            tokens,
+            stop,
+            handle: Some(handle),
+        })
+    }
+}
+
+impl Drop for AcmeHttp01Server {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn validate_acme_token(token: &str) -> Result<(), String> {
+    if token.is_empty()
+        || token.len() > 256
+        || !token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Err("ACME challenge token contains unsafe characters".into());
+    }
+    Ok(())
+}
+
+fn acme_cleanup_challenge(path: &Path, server: Option<&AcmeHttp01Server>, token: &str) {
+    let _ = std::fs::remove_file(path);
+    if let Some(server) = server {
+        server.tokens.lock().unwrap().remove(token);
+    }
+}
+
+async fn acme_request(
+    client: &reqwest::Client,
+    config: &PkiConfig,
+    csr_der: &[u8],
+) -> Result<EnrollmentMaterial, String> {
+    let directory_response = client
+        .get(config.enroll_url.to_string())
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send()
+        .await
+        .map_err(|error| format!("ACME directory request failed: {error}"))?;
+    if !directory_response.status().is_success() {
+        return Err(format!(
+            "ACME directory request failed: HTTP {}",
+            directory_response.status()
+        ));
+    }
+    let directory_bytes = directory_response
+        .bytes()
+        .await
+        .map_err(|error| format!("read ACME directory: {error}"))?;
+    if directory_bytes.len() > MAX_ENROLL_RESPONSE_BYTES {
+        return Err("ACME directory response is too large".into());
+    }
+    let directory: serde_json::Value = serde_json::from_slice(&directory_bytes)
+        .map_err(|error| format!("parse ACME directory JSON: {error}"))?;
+    let directory_url = |name: &str| -> Result<String, String> {
+        directory
+            .get(name)
+            .and_then(|value| value.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| format!("ACME directory is missing '{name}'"))
+    };
+    let new_nonce_url = directory_url("newNonce")?;
+    let new_account_url = directory_url("newAccount")?;
+    let new_order_url = directory_url("newOrder")?;
+    let account_key = load_or_create_acme_account_key(&config.acme_account_key_file)?;
+    let (jwk, thumbprint) = ec_jwk_and_thumbprint(&account_key)?;
+    let mut acme = AcmeClient {
+        http: client,
+        key: &account_key,
+        jwk: jwk.clone(),
+        kid: None,
+        nonce: None,
+        new_nonce_url,
+        poll_interval: config.acme_poll_interval,
+        poll_timeout: config.acme_poll_timeout,
+    };
+    let mut account_payload = serde_json::json!({
+        "termsOfServiceAgreed": true,
+    });
+    if let Some(email) = &config.acme_contact_email {
+        account_payload["contact"] = serde_json::json!([format!("mailto:{email}")]);
+    }
+    if let (Some(kid), Some(hmac_path)) = (
+        config.acme_eab_kid.as_deref(),
+        config.acme_eab_hmac_file.as_deref(),
+    ) {
+        let hmac_bytes = read_token(hmac_path)?;
+        let hmac_key = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(
+                hmac_bytes
+                    .iter()
+                    .copied()
+                    .filter(|byte| !byte.is_ascii_whitespace())
+                    .collect::<Vec<u8>>(),
+            )
+            .or_else(|_| base64::engine::general_purpose::STANDARD.decode(&hmac_bytes))
+            .map_err(|error| format!("decode ACME EAB HMAC key: {error}"))?;
+        let eab_protected = b64url(
+            serde_json::to_vec(&serde_json::json!({
+                "alg": "HS256",
+                "kid": kid,
+                "url": new_account_url,
+            }))
+            .map_err(|error| format!("encode ACME EAB protected header: {error}"))?
+            .as_slice(),
+        );
+        let eab_payload = b64url(
+            serde_json::to_vec(&jwk)
+                .map_err(|error| format!("encode ACME EAB payload: {error}"))?
+                .as_slice(),
+        );
+        let signing_input = format!("{eab_protected}.{eab_payload}");
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &hmac_key);
+        let tag = ring::hmac::sign(&key, signing_input.as_bytes());
+        account_payload["externalAccountBinding"] = serde_json::json!({
+            "protected": eab_protected,
+            "payload": eab_payload,
+            "signature": b64url(tag.as_ref()),
+        });
+    }
+    let account_response = acme
+        .post(&new_account_url, Some(&account_payload), true)
+        .await?;
+    if !account_response.status.is_success() {
+        return Err(format!(
+            "ACME newAccount failed with HTTP {}: {}",
+            account_response.status,
+            String::from_utf8_lossy(&account_response.body)
+        ));
+    }
+    acme.kid = Some(
+        account_response
+            .header("location")
+            .ok_or_else(|| "ACME newAccount response has no Location header".to_string())?,
+    );
+    let mut identifiers = Vec::new();
+    for dns in &config.san_dns {
+        if dns.starts_with('/') || dns.is_empty() {
+            return Err(format!(
+                "ACME requires a DNS SAN, but QAXON_PKI_SAN_DNS contains '{dns}'"
+            ));
+        }
+        identifiers.push(serde_json::json!({"type": "dns", "value": dns}));
+    }
+    for ip in &config.san_ips {
+        identifiers.push(serde_json::json!({"type": "ip", "value": ip.to_string()}));
+    }
+    if identifiers.is_empty() {
+        return Err("ACME enrollment requires at least one SAN DNS name or IP".into());
+    }
+    let order_payload = serde_json::json!({ "identifiers": identifiers });
+    let order_response = acme
+        .post(&new_order_url, Some(&order_payload), false)
+        .await?;
+    if !order_response.status.is_success() {
+        return Err(format!(
+            "ACME newOrder failed with HTTP {}: {}",
+            order_response.status,
+            String::from_utf8_lossy(&order_response.body)
+        ));
+    }
+    let order_url = order_response
+        .header("location")
+        .ok_or_else(|| "ACME newOrder response has no Location header".to_string())?;
+    let mut order = order_response.json()?;
+    let http01_server = match config.acme_http01_listen.as_deref() {
+        Some(listen) => Some(AcmeHttp01Server::start(listen)?),
+        None => None,
+    };
+    if let Some(challenge_dir) = config.acme_challenge_dir.as_deref() {
+        std::fs::create_dir_all(challenge_dir).map_err(|error| {
+            format!(
+                "create ACME challenge directory {}: {error}",
+                challenge_dir.display()
+            )
+        })?;
+    }
+    let authorizations = order
+        .get("authorizations")
+        .and_then(|value| value.as_array())
+        .cloned()
+        .ok_or_else(|| "ACME order has no authorizations".to_string())?;
+    for authz in authorizations {
+        let authz_url = authz
+            .as_str()
+            .ok_or_else(|| "ACME authorization URL is not a string".to_string())?
+            .to_string();
+        let authz_response = acme.post(&authz_url, None, false).await?;
+        if !authz_response.status.is_success() {
+            return Err(format!(
+                "ACME authorization fetch failed with HTTP {}: {}",
+                authz_response.status,
+                String::from_utf8_lossy(&authz_response.body)
+            ));
+        }
+        let authz_json = authz_response.json()?;
+        if authz_json.get("status").and_then(|value| value.as_str()) == Some("valid") {
+            continue;
+        }
+        if authz_json.get("status").and_then(|value| value.as_str()) != Some("pending") {
+            return Err(format!(
+                "ACME authorization is not pending/valid: {}",
+                String::from_utf8_lossy(&authz_response.body)
+            ));
+        }
+        let challenges = authz_json
+            .get("challenges")
+            .and_then(|value| value.as_array())
+            .cloned()
+            .ok_or_else(|| "ACME authorization has no challenges".to_string())?;
+        let challenge = challenges
+            .iter()
+            .find(|challenge| challenge.get("type").and_then(|v| v.as_str()) == Some("http-01"))
+            .ok_or_else(|| "ACME authorization offers no http-01 challenge".to_string())?;
+        let token = challenge
+            .get("token")
+            .and_then(|value| value.as_str())
+            .ok_or_else(|| "ACME http-01 challenge has no token".to_string())?
+            .to_string();
+        validate_acme_token(&token)?;
+        let challenge_url = challenge
+            .get("url")
+            .and_then(|value| value.as_str())
+            .ok_or_else(|| "ACME http-01 challenge has no URL".to_string())?
+            .to_string();
+        let key_authorization = format!("{token}.{}", thumbprint);
+        let mut challenge_file: Option<PathBuf> = None;
+        if let Some(dir) = config.acme_challenge_dir.as_deref() {
+            let path = dir.join(&token);
+            let _ = std::fs::remove_file(&path);
+            std::fs::write(&path, key_authorization.as_bytes()).map_err(|error| {
+                format!("write ACME challenge file {}: {error}", path.display())
+            })?;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644));
+            challenge_file = Some(path);
+        }
+        if let Some(server) = http01_server.as_ref() {
+            server
+                .tokens
+                .lock()
+                .unwrap()
+                .insert(token.clone(), key_authorization);
+        }
+        let challenge_response = acme
+            .post(&challenge_url, Some(&serde_json::json!({})), false)
+            .await?;
+        if !challenge_response.status.is_success() {
+            if let Some(path) = challenge_file.as_deref() {
+                acme_cleanup_challenge(path, http01_server.as_ref(), &token);
+            }
+            return Err(format!(
+                "ACME http-01 challenge trigger failed with HTTP {}: {}",
+                challenge_response.status,
+                String::from_utf8_lossy(&challenge_response.body)
+            ));
+        }
+        let deadline = tokio::time::Instant::now() + acme.poll_timeout;
+        loop {
+            let poll = acme.post(&authz_url, None, false).await?;
+            if !poll.status.is_success() {
+                if let Some(path) = challenge_file.as_deref() {
+                    acme_cleanup_challenge(path, http01_server.as_ref(), &token);
+                }
+                return Err(format!(
+                    "ACME authorization poll failed with HTTP {}",
+                    poll.status
+                ));
+            }
+            let status = poll
+                .json()?
+                .get("status")
+                .and_then(|value| value.as_str())
+                .unwrap_or("")
+                .to_string();
+            if status == "valid" {
+                break;
+            }
+            if status == "invalid" {
+                if let Some(path) = challenge_file.as_deref() {
+                    acme_cleanup_challenge(path, http01_server.as_ref(), &token);
+                }
+                return Err(format!(
+                    "ACME http-01 challenge failed: {}",
+                    String::from_utf8_lossy(&poll.body)
+                ));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                if let Some(path) = challenge_file.as_deref() {
+                    acme_cleanup_challenge(path, http01_server.as_ref(), &token);
+                }
+                return Err("ACME authorization polling timed out".into());
+            }
+            tokio::time::sleep(acme.poll_interval).await;
+        }
+        if let Some(path) = challenge_file.as_deref() {
+            acme_cleanup_challenge(path, http01_server.as_ref(), &token);
+        }
+    }
+    if order.get("status").and_then(|value| value.as_str()) != Some("valid") {
+        let finalize_url = order
+            .get("finalize")
+            .and_then(|value| value.as_str())
+            .ok_or_else(|| "ACME order has no finalize URL".to_string())?
+            .to_string();
+        let finalize_response = acme
+            .post(
+                &finalize_url,
+                Some(&serde_json::json!({ "csr": b64url(csr_der) })),
+                false,
+            )
+            .await?;
+        if !finalize_response.status.is_success() {
+            return Err(format!(
+                "ACME finalize failed with HTTP {}: {}",
+                finalize_response.status,
+                String::from_utf8_lossy(&finalize_response.body)
+            ));
+        }
+        order = acme.expect_order_valid(&order_url, "ACME order").await?;
+    }
+    let certificate_url = order
+        .get("certificate")
+        .and_then(|value| value.as_str())
+        .ok_or_else(|| "ACME order has no certificate URL after finalize".to_string())?
+        .to_string();
+    let cert_response = acme.post(&certificate_url, None, false).await?;
+    if !cert_response.status.is_success() {
+        return Err(format!(
+            "ACME certificate download failed with HTTP {}: {}",
+            cert_response.status,
+            String::from_utf8_lossy(&cert_response.body)
+        ));
+    }
+    let chain_pem = cert_response.body;
+    if !chain_pem
+        .windows(b"-----BEGIN CERTIFICATE".len())
+        .any(|window| window == b"-----BEGIN CERTIFICATE")
+    {
+        return Err("ACME certificate response is not a PEM certificate chain".into());
+    }
+    Ok(EnrollmentMaterial {
+        chain_pem,
+        extra_ca_certs: Vec::new(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// SCEP (RFC 8894) client
+// ---------------------------------------------------------------------------
+
+fn random_bytes(length: usize) -> Result<Vec<u8>, String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut bytes = vec![0u8; length];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| "generate random bytes failed".to_string())?;
+    Ok(bytes)
+}
+
+fn hex_string(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn build_scep_requester_cert(key: &PKey<Private>, config: &PkiConfig) -> Result<X509, String> {
+    let mut name =
+        X509NameBuilder::new().map_err(|error| format!("create SCEP requester name: {error}"))?;
+    name.append_entry_by_text("CN", &config.subject_cn)
+        .map_err(|error| format!("set SCEP requester CN: {error}"))?;
+    let name = name.build();
+    let serial_value = (current_unix_secs().max(0) as u32)
+        .wrapping_add(std::process::id().wrapping_mul(2654435761))
+        | 1;
+    let serial = BigNum::from_u32(serial_value)
+        .and_then(|bn| bn.to_asn1_integer())
+        .map_err(|error| format!("SCEP requester serial: {error}"))?;
+    let now = current_unix_secs();
+    let mut builder =
+        X509Builder::new().map_err(|error| format!("SCEP requester builder: {error}"))?;
+    builder
+        .set_version(2)
+        .map_err(|error| format!("SCEP requester version: {error}"))?;
+    builder
+        .set_serial_number(&serial)
+        .map_err(|error| format!("SCEP requester serial: {error}"))?;
+    builder
+        .set_subject_name(&name)
+        .map_err(|error| format!("SCEP requester subject: {error}"))?;
+    builder
+        .set_issuer_name(&name)
+        .map_err(|error| format!("SCEP requester issuer: {error}"))?;
+    builder
+        .set_pubkey(key)
+        .map_err(|error| format!("SCEP requester key: {error}"))?;
+    let not_before =
+        Asn1Time::from_unix(now - 60).map_err(|error| format!("SCEP notBefore: {error}"))?;
+    let not_after = Asn1Time::from_unix(now + 365 * 86_400)
+        .map_err(|error| format!("SCEP notAfter: {error}"))?;
+    builder
+        .set_not_before(&not_before)
+        .map_err(|error| format!("SCEP notBefore: {error}"))?;
+    builder
+        .set_not_after(&not_after)
+        .map_err(|error| format!("SCEP notAfter: {error}"))?;
+    let bc = BasicConstraints::new()
+        .build()
+        .map_err(|error| format!("SCEP basic constraints: {error}"))?;
+    builder
+        .append_extension(bc)
+        .map_err(|error| format!("SCEP basic constraints: {error}"))?;
+    let ku = KeyUsage::new()
+        .critical()
+        .digital_signature()
+        .key_encipherment()
+        .build()
+        .map_err(|error| format!("SCEP key usage: {error}"))?;
+    builder
+        .append_extension(ku)
+        .map_err(|error| format!("SCEP key usage: {error}"))?;
+    builder
+        .sign(key, MessageDigest::sha256())
+        .map_err(|error| format!("sign SCEP requester cert: {error}"))?;
+    Ok(builder.build())
+}
+
+fn scep_attribute(oid: &str, value: Vec<u8>) -> Result<Vec<u8>, String> {
+    Ok(pki_der_sequence(&[
+        &pki_der_oid(oid)?,
+        &pki_der_tlv(0x31, &value),
+    ]))
+}
+
+fn build_scep_signed_data_ecdsa(
+    cert_der: &[u8],
+    key: &PKey<Private>,
+    content: &[u8],
+    extra_attributes: &[Vec<u8>],
+) -> Result<Vec<u8>, String> {
+    let cert_fields = crate::pq_x509::parse_certificate(cert_der)
+        .map_err(|error| format!("parse SCEP requester certificate: {error}"))?;
+    let digest = hash(MessageDigest::sha256(), content)
+        .map_err(|error| format!("hash SCEP signed content: {error}"))?;
+    let sha256_alg = pki_der_sequence(&[&pki_der_oid(OID_SHA256)?]);
+    let attr_content_type = pki_der_sequence(&[
+        &pki_der_oid(OID_CONTENT_TYPE)?,
+        &pki_der_tlv(0x31, &pki_der_oid(OID_DATA)?),
+    ]);
+    let attr_message_digest = pki_der_sequence(&[
+        &pki_der_oid(OID_MESSAGE_DIGEST)?,
+        &pki_der_tlv(0x31, &pki_der_tlv(0x04, digest.as_ref())),
+    ]);
+    let mut attrs_content = Vec::new();
+    attrs_content.extend_from_slice(&attr_content_type);
+    attrs_content.extend_from_slice(&attr_message_digest);
+    for attribute in extra_attributes {
+        attrs_content.extend_from_slice(attribute);
+    }
+    let signed_attrs_set = pki_der_tlv(0x31, &attrs_content);
+    let mut signer = Signer::new(MessageDigest::sha256(), key)
+        .map_err(|error| format!("create SCEP signer: {error}"))?;
+    signer
+        .update(&signed_attrs_set)
+        .map_err(|error| format!("sign SCEP request: {error}"))?;
+    let signature = signer
+        .sign_to_vec()
+        .map_err(|error| format!("sign SCEP request: {error}"))?;
+    let ecdsa_alg = pki_der_sequence(&[&pki_der_oid(OID_ECDSA_SHA256)?]);
+    let content_octet = pki_der_tlv(0x04, content);
+    let encap = pki_der_sequence(&[&pki_der_oid(OID_DATA)?, &pki_der_tlv(0xa0, &content_octet)]);
+    let digest_set = pki_der_tlv(0x31, &sha256_alg);
+    let certs = pki_der_tlv(0xa0, cert_der);
+    let issuer_and_serial = pki_der_sequence(&[&cert_fields.issuer_raw, &cert_fields.serial_raw]);
+    let version_integer = crate::der::encode_integer_u64(1);
+    let signer_info = pki_der_sequence(&[
+        &version_integer,
+        &issuer_and_serial,
+        &sha256_alg,
+        &pki_der_tlv(0xa0, &attrs_content),
+        &ecdsa_alg,
+        &pki_der_tlv(0x04, &signature),
+    ]);
+    let signer_infos = pki_der_tlv(0x31, &signer_info);
+    let signed_data =
+        pki_der_sequence(&[&version_integer, &digest_set, &encap, &certs, &signer_infos]);
+    Ok(pki_der_sequence(&[
+        &pki_der_oid(OID_SIGNED_DATA)?,
+        &pki_der_tlv(0xa0, &signed_data),
+    ]))
+}
+
+const OID_CONTENT_TYPE: &str = "1.2.840.113549.1.9.3";
+const OID_MESSAGE_DIGEST: &str = "1.2.840.113549.1.9.4";
+const OID_DATA: &str = "1.2.840.113549.1.7.1";
+const OID_SIGNED_DATA: &str = "1.2.840.113549.1.7.2";
+
+fn parse_scep_signed_attributes(cms_der: &[u8]) -> Result<HashMap<String, Vec<Vec<u8>>>, String> {
+    use crate::der::{read_exact_tlv, read_tlv};
+    let outer = read_exact_tlv(cms_der, 0x30, "PKCS#7 ContentInfo")?;
+    let mut pos = 0;
+    let content_type = read_tlv(outer.content, &mut pos, "ContentInfo type")?;
+    if content_type.tag != 0x06
+        || !crate::der::oid_content(OID_SIGNED_DATA)
+            .is_ok_and(|expected| expected == content_type.content)
+    {
+        return Err("SCEP response is not SignedData".into());
+    }
+    let wrapper = read_tlv(outer.content, &mut pos, "ContentInfo content")?;
+    if wrapper.tag != 0xa0 || pos != outer.content.len() {
+        return Err("invalid SCEP ContentInfo wrapper".into());
+    }
+    let signed_data = read_exact_tlv(wrapper.content, 0x30, "SCEP SignedData")?;
+    let mut sdp = 0;
+    let _version = read_tlv(signed_data.content, &mut sdp, "SignedData version")?;
+    let _digest_algs = read_tlv(signed_data.content, &mut sdp, "SignedData digestAlgorithms")?;
+    let _encap = read_tlv(signed_data.content, &mut sdp, "SignedData encapContentInfo")?;
+    if sdp < signed_data.content.len() && signed_data.content[sdp] == 0xa0 {
+        let _certs = read_tlv(signed_data.content, &mut sdp, "SignedData certificates")?;
+    }
+    if sdp < signed_data.content.len() && signed_data.content[sdp] == 0xa1 {
+        let _crls = read_tlv(signed_data.content, &mut sdp, "SignedData crls")?;
+    }
+    let signer_infos = read_tlv(signed_data.content, &mut sdp, "SignedData signerInfos")?;
+    if signer_infos.tag != 0x31 || sdp != signed_data.content.len() {
+        return Err("invalid SCEP signerInfos".into());
+    }
+    let mut sip = 0;
+    let signer_info = read_tlv(signer_infos.content, &mut sip, "SignerInfo")?;
+    if signer_info.tag != 0x30 {
+        return Err("invalid SCEP SignerInfo".into());
+    }
+    let mut sp = 0;
+    let _version = read_tlv(signer_info.content, &mut sp, "SignerInfo version")?;
+    let _sid = read_tlv(signer_info.content, &mut sp, "SignerInfo sid")?;
+    let _digest = read_tlv(signer_info.content, &mut sp, "SignerInfo digestAlgorithm")?;
+    let signed_attrs = read_tlv(signer_info.content, &mut sp, "SignerInfo signedAttrs")?;
+    if signed_attrs.tag != 0xa0 {
+        return Err("SCEP SignerInfo has no signedAttrs".into());
+    }
+    let mut attrs: HashMap<String, Vec<Vec<u8>>> = HashMap::new();
+    let mut ap = 0;
+    while ap < signed_attrs.content.len() {
+        let attr = read_tlv(signed_attrs.content, &mut ap, "SCEP attribute")?;
+        if attr.tag != 0x30 {
+            return Err("invalid SCEP signed attribute tag".into());
+        }
+        let mut xp = 0;
+        let oid = read_tlv(attr.content, &mut xp, "SCEP attribute OID")?;
+        if oid.tag != 0x06 {
+            return Err("invalid SCEP attribute OID".into());
+        }
+        let oid_text = crate::pq_x509::oid_to_string_public(oid.content)
+            .ok_or_else(|| "invalid SCEP attribute OID encoding".to_string())?;
+        let values = read_tlv(attr.content, &mut xp, "SCEP attribute values")?;
+        if values.tag != 0x31 || xp != attr.content.len() {
+            return Err("invalid SCEP attribute values SET".into());
+        }
+        let mut vp = 0;
+        let mut parsed_values = Vec::new();
+        while vp < values.content.len() {
+            let value = read_tlv(values.content, &mut vp, "SCEP attribute value")?;
+            parsed_values.push(value.content.to_vec());
+        }
+        attrs.entry(oid_text).or_default().extend(parsed_values);
+    }
+    let _ = sip;
+    Ok(attrs)
+}
+
+fn request_certificate(
+    config: &PkiConfig,
+    csr_der: &[u8],
+    csr_pem: &[u8],
+    renewal: bool,
+    requester_key: Option<&PKey<Private>>,
+) -> Result<EnrollmentMaterial, String> {
     let ca_pem = std::fs::read(&config.ca_file)
         .map_err(|error| format!("read PKI CA file {}: {error}", config.ca_file.display()))?;
     let token = match &config.token_file {
@@ -569,6 +2386,7 @@ fn request_certificate(config: &PkiConfig, csr_pem: &[u8]) -> Result<Vec<u8>, St
         None => None,
     };
     let username = config.username.clone();
+    let auth = PkiHttpAuth::from_inputs(token, username, password)?;
     let identity_pem = match (&config.client_cert_file, &config.client_key_file) {
         (Some(cert_path), Some(key_path)) => {
             let cert = std::fs::read(cert_path).map_err(|error| {
@@ -587,23 +2405,31 @@ fn request_certificate(config: &PkiConfig, csr_pem: &[u8]) -> Result<Vec<u8>, St
         }
         _ => None,
     };
-    let url = config.enroll_url.to_string();
-    let timeout = config.timeout;
+    let ca_certs = load_ca_certs(&config.ca_file)?;
+    let config = config.clone();
+    let csr_der = csr_der.to_vec();
     let csr_pem = csr_pem.to_vec();
-    let protocol = config.protocol;
-    let max_retries = config.max_retries;
-    let retry_backoff = config.retry_backoff;
+    let scep_key_pem = match (config.protocol, requester_key) {
+        (PkiProtocol::Scep, Some(key)) => Some(
+            key.private_key_to_pem_pkcs8()
+                .map_err(|error| format!("encode SCEP requester key: {error}"))?,
+        ),
+        _ => None,
+    };
     let worker = std::thread::Builder::new()
         .name("qaxon-pki-enroll".into())
-        .spawn(move || -> Result<Vec<u8>, String> {
+        .spawn(move || -> Result<EnrollmentMaterial, String> {
+            let scep_key_pem = scep_key_pem;
+            let ca_certs_worker = ca_certs;
+            let config_worker = config;
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_err(|error| format!("create PKI runtime: {error}"))?;
             runtime.block_on(async move {
                 let mut builder = reqwest::Client::builder()
-                    .timeout(timeout)
-                    .connect_timeout(timeout.min(Duration::from_secs(3)))
+                    .timeout(config_worker.timeout)
+                    .connect_timeout(config_worker.timeout.min(Duration::from_secs(3)))
                     .redirect(reqwest::redirect::Policy::none());
                 for cert in reqwest::Certificate::from_pem_bundle(&ca_pem)
                     .map_err(|error| format!("load PKI CA for HTTP client: {error}"))?
@@ -618,113 +2444,174 @@ fn request_certificate(config: &PkiConfig, csr_pem: &[u8]) -> Result<Vec<u8>, St
                 let client = builder
                     .build()
                     .map_err(|error| format!("create PKI HTTP client: {error}"))?;
-                let (request_url, body, content_type, accept) = match protocol {
-                    PkiProtocol::CsrPost => (
-                        url,
-                        csr_pem,
-                        "application/pkcs10",
-                        "application/x-pem-file, application/pem-certificate-chain",
-                    ),
+                match config_worker.protocol {
+                    PkiProtocol::CsrPost => {
+                        csr_post_request(&client, &config_worker, &csr_pem, &auth, &ca_certs_worker)
+                            .await
+                    }
                     PkiProtocol::Est => {
-                        let mut parsed = reqwest::Url::parse(&url)
-                            .map_err(|error| format!("invalid EST URL: {error}"))?;
-                        let path = parsed.path().trim_end_matches('/').to_string();
-                        if !path.ends_with("/simpleenroll") && !path.ends_with("/simplereenroll") {
-                            let new_path = format!("{path}/simpleenroll");
-                            parsed.set_path(&new_path);
-                        }
-                        let req = openssl::x509::X509Req::from_pem(&csr_pem)
-                            .map_err(|error| format!("parse CSR for EST: {error}"))?;
-                        let der = req
-                            .to_der()
-                            .map_err(|error| format!("encode CSR DER for EST: {error}"))?;
-                        (
-                            parsed.to_string(),
-                            base64::engine::general_purpose::STANDARD
-                                .encode(der)
-                                .into_bytes(),
-                            "application/pkcs10",
-                            "application/pkcs7-mime",
+                        est_request(
+                            &client,
+                            &config_worker,
+                            &csr_der,
+                            renewal,
+                            &auth,
+                            &ca_certs_worker,
                         )
+                        .await
                     }
-                };
-                let token = match token {
-                    Some(token) => Some(
-                        String::from_utf8(token)
-                            .map_err(|_| "PKI token is not valid UTF-8".to_string())?,
-                    ),
-                    None => None,
-                };
-                let password = match password {
-                    Some(password) => Some(
-                        String::from_utf8(password)
-                            .map_err(|_| "PKI password is not valid UTF-8".to_string())?,
-                    ),
-                    None => None,
-                };
-                let mut attempt = 0u32;
-                loop {
-                    let mut request = client
-                        .post(&request_url)
-                        .header(reqwest::header::CONTENT_TYPE, content_type)
-                        .header(reqwest::header::ACCEPT, accept)
-                        .body(body.clone());
-                    if let (Some(username), Some(password)) =
-                        (username.as_deref(), password.as_deref())
-                    {
-                        request = request.basic_auth(username, Some(password));
-                    } else if let Some(token) = token.as_deref() {
-                        request = request.bearer_auth(token);
+                    PkiProtocol::Acme => {
+                        acme_request(&client, &config_worker, &csr_der).await
                     }
-                    let retry_reason = match request.send().await {
-                        Ok(response) => {
-                            let status = response.status();
-                            if status.is_success() {
-                                let content_type = response
-                                    .headers()
-                                    .get(reqwest::header::CONTENT_TYPE)
-                                    .and_then(|value| value.to_str().ok())
-                                    .unwrap_or("")
-                                    .to_ascii_lowercase();
-                                let bytes = response.bytes().await.map_err(|error| {
-                                    format!("read PKI enrollment response: {error}")
-                                })?;
-                                if bytes.is_empty() || bytes.len() > MAX_ENROLL_RESPONSE_BYTES {
-                                    return Err(
-                                        "PKI enrollment response is empty or too large".into()
-                                    );
-                                }
-                                return if protocol == PkiProtocol::Est
-                                    && content_type.contains("pkcs7")
-                                {
-                                    decode_est_or_pem_response(&bytes, protocol)
-                                } else {
-                                    decode_enrollment_response(&bytes, protocol)
-                                };
+                    PkiProtocol::Scep => {
+                        let key_pem = scep_key_pem
+                            .ok_or_else(|| "SCEP request is missing requester key".to_string())?;
+                        let key = PKey::private_key_from_pem(&key_pem)
+                            .map_err(|error| format!("parse SCEP requester key: {error}"))?;
+                        let requester_cert = build_scep_requester_cert(&key, &config_worker)?;
+                        let requester_der = requester_cert
+                            .to_der()
+                            .map_err(|error| format!("encode SCEP requester cert: {error}"))?;
+                        let challenge = match config_worker.scep_challenge_file.as_deref() {
+                            Some(path) => Some(read_token(path)?),
+                            None => None,
+                        };
+                        let csr_der = build_csr_der(&key, &config_worker, challenge.as_deref())?;
+                        let sender_nonce = random_bytes(16)?;
+                        let transaction_id = hex_string(&random_bytes(16)?);
+                        let message_type = if renewal {
+                            SCEP_MSG_RENEWAL_REQ
+                        } else {
+                            SCEP_MSG_PKCS_REQ
+                        };
+                        let message_type_attr = scep_attribute(
+                            SCEP_OID_MESSAGE_TYPE,
+                            pki_der_tlv(0x13, message_type.as_bytes()),
+                        )?;
+                        let transaction_attr = scep_attribute(
+                            SCEP_OID_TRANSACTION_ID,
+                            pki_der_tlv(0x13, transaction_id.as_bytes()),
+                        )?;
+                        let nonce_attr = scep_attribute(
+                            SCEP_OID_SENDER_NONCE,
+                            pki_der_tlv(0x04, &sender_nonce),
+                        )?;
+                        let signed = build_scep_signed_data_ecdsa(
+                            &requester_der,
+                            &key,
+                            &csr_der,
+                            &[message_type_attr, transaction_attr, nonce_attr],
+                        )?;
+                        let ca_cert = ca_certs_worker
+                            .first()
+                            .ok_or_else(|| "SCEP requires a CA certificate".to_string())?;
+                        let mut recipients = Stack::new()
+                            .map_err(|error| format!("create SCEP recipient stack: {error}"))?;
+                        recipients
+                            .push(ca_cert.clone())
+                            .map_err(|error| format!("push SCEP CA cert: {error}"))?;
+                        let enveloped = Pkcs7::encrypt(
+                            &recipients,
+                            &signed,
+                            Cipher::aes_256_cbc(),
+                            Pkcs7Flags::BINARY,
+                        )
+                        .map_err(|error| {
+                            format!(
+                                "SCEP encrypt request to CA certificate (RSA CA/RA key transport required): {error}"
+                            )
+                        })?;
+                        let request_body = enveloped
+                            .to_der()
+                            .map_err(|error| format!("encode SCEP PKCSReq: {error}"))?;
+                        let mut base_url = config_worker.enroll_url.clone();
+                        if config_worker.scep_fetch_caps {
+                            let mut caps_url = base_url.clone();
+                            caps_url
+                                .query_pairs_mut()
+                                .append_pair("operation", "GetCACaps")
+                                .append_pair(
+                                    "message",
+                                    config_worker
+                                        .scep_ca_identifier
+                                        .as_deref()
+                                        .unwrap_or(""),
+                                );
+                            let response = client
+                                .get(caps_url)
+                                .send()
+                                .await
+                                .map_err(|error| format!("SCEP GetCACaps failed: {error}"))?;
+                            if !response.status().is_success() {
+                                return Err(format!(
+                                    "SCEP GetCACaps failed: HTTP {}",
+                                    response.status()
+                                ));
                             }
-                            let retryable = status.is_server_error()
-                                || matches!(status.as_u16(), 408 | 425 | 429);
-                            let error = format!("PKI enrollment failed: HTTP {status}");
-                            if !retryable {
-                                return Err(error);
-                            }
-                            error
+                            let _caps = response
+                                .text()
+                                .await
+                                .map_err(|error| format!("read SCEP GetCACaps: {error}"))?;
                         }
-                        Err(error) => format!("PKI enrollment request failed: {error}"),
-                    };
-                    if attempt >= max_retries {
-                        return Err(retry_reason);
+                        base_url.set_query(None);
+                        let mut attempt = 0u32;
+                        loop {
+                            let request = auth.apply(
+                                client
+                                    .post(base_url.as_str())
+                                    .header(
+                                        reqwest::header::CONTENT_TYPE,
+                                        "application/x-pki-message",
+                                    )
+                                    .header(
+                                        reqwest::header::ACCEPT,
+                                        "application/x-pki-message",
+                                    )
+                                    .body(request_body.clone()),
+                            );
+                            let retry_reason = match request.send().await {
+                                Ok(response) => {
+                                    match http_response_bytes(response, "SCEP enrollment").await {
+                                        Ok((status, _, bytes)) => {
+                                            if status.is_success() {
+                                                if bytes.is_empty() {
+                                                    return Err("SCEP response is empty".into());
+                                                }
+                                                return parse_scep_response(
+                                                    &bytes,
+                                                    &config_worker,
+                                                    &key,
+                                                    &requester_cert,
+                                                    &requester_der,
+                                                    &sender_nonce,
+                                                    &transaction_id,
+                                                    &ca_certs_worker,
+                                                );
+                                            }
+                                            let retryable = status.is_server_error()
+                                                || matches!(status.as_u16(), 408 | 425 | 429);
+                                            let error =
+                                                format!("SCEP enrollment failed: HTTP {status}");
+                                            if !retryable {
+                                                return Err(error);
+                                            }
+                                            error
+                                        }
+                                        Err(error) => error,
+                                    }
+                                }
+                                Err(error) => format!("SCEP enrollment request failed: {error}"),
+                            };
+                            if attempt >= config_worker.max_retries {
+                                return Err(retry_reason);
+                            }
+                            let delay_ms = (config_worker.retry_backoff.as_millis() as u64)
+                                .saturating_mul(1u64 << attempt.min(10))
+                                .min(30_000);
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            attempt += 1;
+                        }
                     }
-                    let delay_ms = (retry_backoff.as_millis() as u64)
-                        .saturating_mul(1u64 << attempt.min(10))
-                        .min(30_000);
-                    tracing::warn!(
-                        target: "qaxon_pki",
-                        event = "pki_enroll_retry",
-                        detail = %format!("attempt {} failed: {retry_reason}; retrying in {delay_ms} ms", attempt + 1)
-                    );
-                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                    attempt += 1;
                 }
             })
         })
@@ -732,6 +2619,133 @@ fn request_certificate(config: &PkiConfig, csr_pem: &[u8]) -> Result<Vec<u8>, St
     worker
         .join()
         .map_err(|_| "PKI enrollment worker panicked".to_string())?
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_scep_response(
+    bytes: &[u8],
+    config: &PkiConfig,
+    requester_key: &PKey<Private>,
+    requester_cert: &X509,
+    requester_der: &[u8],
+    sender_nonce: &[u8],
+    transaction_id: &str,
+    ca_certs: &[X509],
+) -> Result<EnrollmentMaterial, String> {
+    if bytes.len() > MAX_PKI_CERT_BYTES {
+        return Err("SCEP response is too large".into());
+    }
+    let mut signed_der = bytes.to_vec();
+    let outer = Pkcs7::from_der(bytes).map_err(|error| format!("parse SCEP response: {error}"))?;
+    if outer.signed().is_none() {
+        let decrypted = outer
+            .decrypt(requester_key, requester_cert, Pkcs7Flags::empty())
+            .map_err(|error| {
+                format!("decrypt SCEP enveloped response with requester key: {error}")
+            })?;
+        signed_der = decrypted;
+    }
+    let signed = Pkcs7::from_der(&signed_der)
+        .map_err(|error| format!("parse SCEP signed response: {error}"))?;
+    let response_certs = signed
+        .signed()
+        .and_then(|signed_ref| signed_ref.certificates())
+        .ok_or_else(|| "SCEP response SignedData contains no certificates".to_string())?;
+    verify_pkcs7_signers(&signed, response_certs, ca_certs, "SCEP CertRep")?;
+    let attrs = match parse_scep_signed_attributes(&signed_der) {
+        Ok(attrs) => attrs,
+        Err(error) => return Err(format!("parse SCEP CertRep attributes: {error}")),
+    };
+    if let Some(values) = attrs.get(SCEP_OID_MESSAGE_TYPE) {
+        let value = values
+            .first()
+            .map(|bytes| String::from_utf8_lossy(bytes).trim().to_string())
+            .unwrap_or_default();
+        if value != SCEP_MSG_CERTREP {
+            return Err(format!(
+                "SCEP CertRep messageType is '{value}', expected '3'"
+            ));
+        }
+    }
+    if let Some(values) = attrs.get(SCEP_OID_PKI_STATUS) {
+        let value = values
+            .first()
+            .map(|bytes| String::from_utf8_lossy(bytes).trim().to_string())
+            .unwrap_or_default();
+        if value != "0" {
+            return Err(format!(
+                "SCEP CertRep pkiStatus is '{value}' (failure/pending)"
+            ));
+        }
+    }
+    if let Some(values) = attrs.get(SCEP_OID_RECIPIENT_NONCE) {
+        if let Some(value) = values.first() {
+            if value.as_slice() != sender_nonce {
+                return Err("SCEP CertRep recipientNonce does not match request nonce".into());
+            }
+        }
+    }
+    if let Some(values) = attrs.get(SCEP_OID_TRANSACTION_ID) {
+        let value = values
+            .first()
+            .map(|bytes| String::from_utf8_lossy(bytes).trim().to_string())
+            .unwrap_or_default();
+        if !value.is_empty() && value != transaction_id {
+            return Err("SCEP CertRep transactionID does not match request".into());
+        }
+    }
+    let certs = response_certs;
+    let csr = openssl::x509::X509Req::from_der(&build_csr_der(
+        requester_key,
+        config,
+        match config.scep_challenge_file.as_deref() {
+            Some(path) => Some(read_token(path)?),
+            None => None,
+        }
+        .as_deref(),
+    )?)
+    .map_err(|error| format!("re-parse SCEP CSR: {error}"))?;
+    let csr_key = csr
+        .public_key()
+        .map_err(|error| format!("read SCEP CSR public key: {error}"))?;
+    let mut issued: Option<X509> = None;
+    let mut intermediates: Vec<X509> = Vec::new();
+    for cert in certs.iter() {
+        let der = cert
+            .to_der()
+            .map_err(|error| format!("encode SCEP response certificate: {error}"))?;
+        if der == requester_der {
+            continue;
+        }
+        let cert_key = cert
+            .public_key()
+            .map_err(|error| format!("read SCEP response certificate key: {error}"))?;
+        if issued.is_none() && cert_key.public_eq(&csr_key) {
+            issued = Some(cert.to_owned());
+            continue;
+        }
+        let issuer_matches = cert.issuer_name().to_der().ok() == cert.subject_name().to_der().ok();
+        if !issuer_matches {
+            intermediates.push(cert.to_owned());
+        }
+    }
+    let issued = issued.ok_or_else(|| {
+        "SCEP response did not contain a certificate matching the CSR key".to_string()
+    })?;
+    let mut pem = issued
+        .to_pem()
+        .map_err(|error| format!("encode SCEP issued certificate: {error}"))?;
+    for cert in intermediates {
+        pem.extend_from_slice(
+            &cert
+                .to_pem()
+                .map_err(|error| format!("encode SCEP intermediate certificate: {error}"))?,
+        );
+    }
+    Ok(EnrollmentMaterial {
+        chain_pem: pem,
+        extra_ca_certs: Vec::new(),
+    })
 }
 
 fn verify_issued_certificate(
@@ -865,6 +2879,20 @@ fn verify_issued_certificate(
             config.revocation_allow_private,
         )?;
     }
+    let leaf_der = leaf
+        .to_der()
+        .map_err(|error| format!("encode issued certificate: {error}"))?;
+    let intermediates: Vec<Vec<u8>> = chain_rest
+        .iter()
+        .map(|cert| cert.to_der())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("encode issued chain certificate: {error}"))?;
+    let roots: Vec<Vec<u8>> = ca_certs
+        .iter()
+        .map(|cert| cert.to_der())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("encode PKI CA certificate: {error}"))?;
+    crate::ct::verify_certificate_ct(&leaf_der, &intermediates, &roots)?;
     Ok(())
 }
 
@@ -1107,23 +3135,61 @@ fn enroll_or_renew(config: &PkiConfig, allow_existing_valid: bool) -> Result<boo
         return Ok(false);
     }
     let key = generate_key()?;
-    let csr = build_csr(&key, config)?;
-    let response_pem = request_certificate(config, &csr)?;
+    let renewal = config.cert_file.is_file();
+    let challenge = protocol_challenge_password(config)?;
+    let csr_der = build_csr_der(&key, config, challenge.as_deref())?;
+    let csr = crate::pq_x509::der_to_pem(&csr_der, "CERTIFICATE REQUEST").into_bytes();
+    let material = request_certificate(config, &csr_der, &csr, renewal, Some(&key))?;
+    let response_pem = material.chain_pem;
     let certs = X509::stack_from_pem(&response_pem)
         .map_err(|error| format!("parse PKI enrollment response: {error}"))?;
-    let leaf = certs
-        .first()
-        .ok_or_else(|| "PKI enrollment response contains no certificates".to_string())?;
-    verify_issued_certificate(config, leaf, &certs[1..], &key)?;
+    if certs.is_empty() {
+        return Err("PKI enrollment response contains no certificates".to_string());
+    }
+    let key_public = key
+        .public_key_to_der()
+        .map_err(|error| format!("encode generated PKI public key: {error}"))?;
+    let leaf_index = certs
+        .iter()
+        .position(|cert| {
+            cert.public_key()
+                .and_then(|public| public.public_key_to_der())
+                .is_ok_and(|spki| spki == key_public)
+        })
+        .unwrap_or(0);
+    let leaf = &certs[leaf_index];
+    let mut chain_rest: Vec<X509> = certs
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != leaf_index)
+        .map(|(_, cert)| cert.clone())
+        .collect();
+    for extra in material.extra_ca_certs {
+        let extra_der = extra
+            .to_der()
+            .map_err(|error| format!("encode fetched PKI CA certificate: {error}"))?;
+        if !chain_rest
+            .iter()
+            .any(|existing| existing.to_der().ok().as_deref() == Some(extra_der.as_slice()))
+        {
+            chain_rest.push(extra);
+        }
+    }
+    verify_issued_certificate(config, leaf, &chain_rest, &key)?;
     let key_pem = key
         .private_key_to_pem_pkcs8()
         .map_err(|error| format!("encode PKI private key: {error}"))?;
     let mut installed_pem = Vec::new();
-    for cert in &certs {
+    installed_pem.extend_from_slice(
+        &leaf
+            .to_pem()
+            .map_err(|error| format!("encode issued certificate: {error}"))?,
+    );
+    for cert in &chain_rest {
         installed_pem.extend_from_slice(
             &cert
                 .to_pem()
-                .map_err(|error| format!("encode issued certificate: {error}"))?,
+                .map_err(|error| format!("encode issued chain certificate: {error}"))?,
         );
     }
     atomic_install(
@@ -1332,7 +3398,14 @@ mod tests {
         .unwrap();
         let der = p7.to_der().unwrap();
         let body = base64::engine::general_purpose::STANDARD.encode(der);
-        let pem = decode_enrollment_response(body.as_bytes(), PkiProtocol::Est).unwrap();
+        // Signed PKCS#7 responses require a configured trust anchor; the test
+        // certificate is self-signed so it is used as its own anchor.
+        let pem = decode_enrollment_response(
+            body.as_bytes(),
+            PkiProtocol::Est,
+            std::slice::from_ref(&leaf),
+        )
+        .unwrap();
         let parsed = X509::stack_from_pem(&pem).unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(
@@ -1346,6 +3419,11 @@ mod tests {
             b"sae-1"
         );
         // Malformed base64 or non-PKCS#7 input fails closed.
-        assert!(decode_enrollment_response(b"not-valid-base64!!", PkiProtocol::Est).is_err());
+        assert!(decode_enrollment_response(
+            b"not-valid-base64!!",
+            PkiProtocol::Est,
+            std::slice::from_ref(&leaf)
+        )
+        .is_err());
     }
 }

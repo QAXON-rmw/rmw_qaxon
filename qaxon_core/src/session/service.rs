@@ -218,6 +218,13 @@ impl Session {
         requested_token: Option<u64>,
     ) -> Result<(u64, u64), String> {
         crate::security_config::validate_endpoint_dds_metadata()?;
+        let crypto_policy = crate::security_config::TopicCryptoPolicy::for_topic(service_name)?;
+        if let Some(policy) = self.security_policy() {
+            policy.validate_topic_crypto(
+                &crate::security_config::dds_topic_name(service_name),
+                crypto_policy,
+            )?;
+        }
         let depth = service_ring_depth(qos, service_type);
         let req_topic = service_request_topic(service_id);
         let res_topic = service_response_topic(service_id);
@@ -246,7 +253,7 @@ impl Session {
         let req_sub_arc = match existing_request_pub {
             Some(pubsub) => pubsub,
             None => Arc::new(
-                LocalPubSub::create_or_open_with_creator(
+                LocalPubSub::create_or_open_with_creator_and_crypto(
                     &req_name,
                     depth,
                     slot_size,
@@ -254,6 +261,7 @@ impl Session {
                     req_creator
                         .as_ref()
                         .map(|(enclave, direction)| (enclave.as_str(), *direction)),
+                    crypto_policy,
                 )
                 .map_err(|e| {
                     service_ring_error("request sub", service_name, service_type, e.to_string())
@@ -278,7 +286,7 @@ impl Session {
         let res_pub = match existing_response_sub {
             Some(pubsub) => pubsub,
             None => Arc::new(
-                LocalPubSub::create_or_open_with_creator(
+                LocalPubSub::create_or_open_with_creator_and_crypto(
                     &res_name,
                     depth,
                     slot_size,
@@ -286,6 +294,7 @@ impl Session {
                     res_creator
                         .as_ref()
                         .map(|(enclave, direction)| (enclave.as_str(), *direction)),
+                    crypto_policy,
                 )
                 .map_err(|e| {
                     service_ring_error("response pub", service_name, service_type, e.to_string())
@@ -472,6 +481,13 @@ impl Session {
         qos: &QosProfile,
     ) -> Result<(), String> {
         crate::security_config::validate_endpoint_dds_metadata()?;
+        let crypto_policy = crate::security_config::TopicCryptoPolicy::for_topic(service_name)?;
+        if let Some(policy) = self.security_policy() {
+            policy.validate_topic_crypto(
+                &crate::security_config::dds_topic_name(service_name),
+                crypto_policy,
+            )?;
+        }
         let depth = service_ring_depth(qos, service_type);
         let req_topic = service_request_topic(service_id);
         let res_topic = service_response_topic(service_id);
@@ -500,7 +516,7 @@ impl Session {
         let req_pub = match existing_request_sub {
             Some(pubsub) => pubsub,
             None => Arc::new(
-                LocalPubSub::create_or_open_with_creator(
+                LocalPubSub::create_or_open_with_creator_and_crypto(
                     &req_name,
                     depth,
                     slot_size,
@@ -508,6 +524,7 @@ impl Session {
                     req_creator
                         .as_ref()
                         .map(|(enclave, direction)| (enclave.as_str(), *direction)),
+                    crypto_policy,
                 )
                 .map_err(|e| {
                     service_ring_error("request pub", service_name, service_type, e.to_string())
@@ -526,7 +543,7 @@ impl Session {
         let res_sub_arc = match existing_response_pub {
             Some(pubsub) => pubsub,
             None => Arc::new(
-                LocalPubSub::create_or_open_with_creator(
+                LocalPubSub::create_or_open_with_creator_and_crypto(
                     &res_name,
                     depth,
                     slot_size,
@@ -534,6 +551,7 @@ impl Session {
                     res_creator
                         .as_ref()
                         .map(|(enclave, direction)| (enclave.as_str(), *direction)),
+                    crypto_policy,
                 )
                 .map_err(|e| {
                     service_ring_error("response sub", service_name, service_type, e.to_string())

@@ -2290,6 +2290,10 @@ fn sweep_stale_topic_rings(shm: &ShmDiscovery) {
 }
 
 fn main() {
+    if let Err(error) = qaxon_core::hardening::harden_process_from_env() {
+        eprintln!("qaxon_daemon: process hardening failed: {error}");
+        process::exit(1);
+    }
     let mut cfg = parse_args();
 
     let broker_idle_ttl = std::env::var("QAXON_BROKER_IDLE_TTL_SECS")

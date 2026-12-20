@@ -6,14 +6,19 @@ pub mod broker;
 pub mod c_bridge;
 /// Message compression for remote transport.
 pub mod compress;
+/// Certificate Transparency (RFC 6962) embedded SCT verification.
+pub mod ct;
 /// QAXON daemon — persistent graph cache with XML-RPC server.
 pub mod daemon;
+mod der;
 /// Event monitoring for deadline and liveliness.
 pub mod events;
 /// Content filtering for subscription messages.
 pub mod filter;
 /// Graph cache for topic/service/node registry.
 pub mod graph_cache;
+/// Process hardening and same-UID isolation checks.
+pub mod hardening;
 mod hsm;
 /// Local shared-memory pub/sub transport.
 pub mod local;
@@ -23,6 +28,8 @@ pub mod ocsp_responder;
 pub mod pki;
 /// Post-quantum ML-DSA-65 composite control-message signatures.
 pub mod pq;
+/// Post-quantum ML-DSA-65 X.509 chains, TLS CertificateVerify, and CMS.
+pub mod pq_x509;
 /// ETSI GS QKD 014 clients, bootstrap session store, and message-key rotation.
 pub mod qkd;
 /// QoS profiles, policies, and compatibility checking.
@@ -44,6 +51,8 @@ pub mod serialize;
 pub mod session;
 /// Per-subscriber queue for remote data delivery.
 pub mod subscriber_queue;
+/// Native TPM2 provider and device attestation verification.
+pub mod tpm;
 /// Opt-in exhaustive metadata tracing for integration runs.
 pub mod trace;
 /// Core types, QoS profiles, and entity metadata.
