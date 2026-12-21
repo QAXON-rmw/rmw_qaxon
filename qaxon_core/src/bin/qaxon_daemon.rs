@@ -2319,6 +2319,42 @@ fn sweep_stale_topic_rings(shm: &ShmDiscovery) {
     }
 }
 
+/// Acquire exclusive ownership of an existing discovery segment.
+///
+/// The kernel can defer dropping the final reference to the previous daemon's
+/// segment mapping/FD briefly after that process exits, so a nonblocking
+/// `flock` can report contention even though the recorded owner is already
+/// gone. Wait for that handoff when the recorded owner is dead, but fail
+/// immediately when the header still names a live daemon.
+fn acquire_existing_daemon_lock(shm: &ShmDiscovery) -> Result<(), String> {
+    use qaxon_core::daemon::discovery_shm::is_process_alive;
+
+    let self_pid = process::id();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match shm.try_lock_daemon() {
+            Ok(true) => return Ok(()),
+            Ok(false) => {
+                let old_pid = shm.header().daemon_pid;
+                let old_start = shm.header().daemon_proc_starttime;
+                if old_pid != 0 && old_pid != self_pid && is_process_alive(old_pid, old_start) {
+                    return Err(format!(
+                        "another daemon (pid {old_pid}) owns the discovery segment"
+                    ));
+                }
+                if Instant::now() >= deadline {
+                    return Err(
+                        "discovery segment lock stayed busy after the previous daemon exited"
+                            .into(),
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(error) => return Err(format!("failed to lock discovery segment: {error}")),
+        }
+    }
+}
+
 fn main() {
     if let Err(error) = qaxon_core::hardening::harden_process_from_env() {
         eprintln!("qaxon_daemon: process hardening failed: {error}");
@@ -2500,18 +2536,9 @@ fn main() {
         loop {
             match ShmDiscovery::open(&shm_name()) {
                 Ok(mut existing) => {
-                    match existing.try_lock_daemon() {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            eprintln!(
-                                "qaxon_daemon: another daemon owns the discovery segment lock"
-                            );
-                            std::process::exit(1);
-                        }
-                        Err(error) => {
-                            eprintln!("qaxon_daemon: failed to lock discovery segment: {error}");
-                            std::process::exit(1);
-                        }
+                    if let Err(error) = acquire_existing_daemon_lock(&existing) {
+                        eprintln!("qaxon_daemon: {error}");
+                        std::process::exit(1);
                     }
                     reused_segment = true;
                     use qaxon_core::daemon::discovery_shm::is_process_alive;
