@@ -1247,7 +1247,11 @@ impl Session {
             .map_err(std::io::Error::other)?;
         }
 
-        // 4. Find free slot and register
+        // 4. Find free slot and register. Read the process identity before
+        // publishing the claim so the claimed slot does not sit in Claiming
+        // while /proc/<pid>/stat is read.
+        let pid = std::process::id();
+        let proc_starttime = crate::daemon::discovery_shm::read_proc_starttime(pid).unwrap_or(0);
         let slot = shm
             .claim_free_slot()
             .ok_or_else(|| std::io::Error::other("no free slots in daemon"))?;
@@ -1256,9 +1260,8 @@ impl Session {
             let entry = &mut shm.node_table_mut()[slot];
             entry.node_id = node_id;
             entry.domain_id = domain_id;
-            entry.pid = std::process::id();
-            entry.proc_starttime =
-                crate::daemon::discovery_shm::read_proc_starttime(entry.pid).unwrap_or(0);
+            entry.pid = pid;
+            entry.proc_starttime = proc_starttime;
             entry.quic_port = quic_port;
             let count = quic_addrs
                 .len()
@@ -1348,6 +1351,11 @@ impl Session {
             advertised_ipv4s()
         };
 
+        // Read the process identity before publishing the claim so the
+        // claimed slot does not sit in Claiming while /proc/<pid>/stat is
+        // read.
+        let pid = std::process::id();
+        let proc_starttime = crate::daemon::discovery_shm::read_proc_starttime(pid).unwrap_or(0);
         let slot = shm
             .claim_free_slot()
             .ok_or_else(|| std::io::Error::other("no free slots in daemon"))?;
@@ -1355,9 +1363,8 @@ impl Session {
             let entry = &mut shm.node_table_mut()[slot];
             entry.node_id = node_id;
             entry.domain_id = domain_id;
-            entry.pid = std::process::id();
-            entry.proc_starttime =
-                crate::daemon::discovery_shm::read_proc_starttime(entry.pid).unwrap_or(0);
+            entry.pid = pid;
+            entry.proc_starttime = proc_starttime;
             entry.quic_port = direct_port;
             let count = direct_addrs.len().min(entry.quic_addrs.len());
             for (index, addr) in direct_addrs.iter().take(count).enumerate() {

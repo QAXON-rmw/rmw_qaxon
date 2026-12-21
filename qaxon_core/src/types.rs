@@ -340,7 +340,7 @@ pub struct RingBufferHeader {
     pub capacity: u32,
     /// Payload bytes per slot (no per-slot header).
     pub slot_size: u32,
-    pub layout_version: u32,
+    pub layout_version: AtomicU32,
     /// Byte offset from the header base to the payload region.
     pub data_offset: u32,
     pub write_index: AtomicU64,

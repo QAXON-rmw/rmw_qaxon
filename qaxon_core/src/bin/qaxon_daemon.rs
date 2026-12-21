@@ -1732,28 +1732,6 @@ fn process_departed_nodes_with_claim_reclaim(
 ) {
     use qaxon_core::daemon::discovery_shm::is_process_alive;
     let node_table = shm.node_table_mut();
-    let mut local_channels_before = std::collections::HashSet::new();
-    for entry in node_table.iter() {
-        if entry.state.load(Ordering::Acquire) == 0 || entry.daemon_origin != 0 {
-            continue;
-        }
-        let domain_id = entry.domain_id;
-        for topic in entry
-            .published_topics
-            .iter()
-            .take((entry.pub_count as usize).min(entry.published_topics.len()))
-            .chain(
-                entry
-                    .subscribed_topics
-                    .iter()
-                    .take((entry.sub_count as usize).min(entry.subscribed_topics.len())),
-            )
-        {
-            if topic.hash != 0 {
-                local_channels_before.insert((domain_id, topic.hash));
-            }
-        }
-    }
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -1837,13 +1815,21 @@ fn process_departed_nodes_with_claim_reclaim(
             // right after Pending before writing last_seen. Such slots never
             // leave Claiming/Pending and would exhaust the table after ~256
             // crash windows. Reclaim conservatively:
-            //  * when a PID is recorded, only if that process is dead;
-            //  * when no PID was recorded (crash between the claim CAS and
-            //    the pid store), only after the slot stays half-registered
-            //    for a grace period, so a live claimant is never stolen from.
+            //  * when a complete PID + starttime identity is recorded, only
+            //    if that process is dead;
+            //  * when no complete identity was recorded (crash between the
+            //    claim CAS and the pid/starttime stores), only after the slot
+            //    stays half-registered for a grace period, so a live claimant
+            //    is never stolen from.
+            // A session publishes its identity fields *after* winning the
+            // claim CAS, so a pid may be visible before proc_starttime is
+            // written. Only trust a complete identity (both pid and
+            // starttime non-zero) for fast reclaim; partial claims fall back
+            // to the grace period so a live claimant is not reclaimed while
+            // it is still filling its slot.
             let pid = entry.pid;
             let proc_starttime = entry.proc_starttime;
-            let reclaim = if pid > 0 {
+            let reclaim = if pid > 0 && proc_starttime > 0 {
                 !is_process_alive(pid, proc_starttime)
             } else {
                 match stuck_claims.entry(idx) {
@@ -1866,7 +1852,7 @@ fn process_departed_nodes_with_claim_reclaim(
                     cleared_node_ids.push(nid);
                 }
                 changed = true;
-            } else if pid > 0 {
+            } else if pid > 0 && proc_starttime > 0 {
                 stuck_claims.remove(&idx);
             }
         } else if state == 1 && entry.last_seen_secs > 0 {
@@ -2174,39 +2160,17 @@ fn process_departed_nodes_with_claim_reclaim(
     stuck_claims.retain(|idx, _| {
         let entry = &node_table[*idx];
         let state = entry.state.load(Ordering::Acquire);
-        (state == 4 || (state == 1 && entry.last_seen_secs == 0)) && entry.pid == 0
+        (state == 4 || (state == 1 && entry.last_seen_secs == 0))
+            && (entry.pid == 0 || entry.proc_starttime == 0)
     });
     for nid in &cleared_node_ids {
         remove_matches_for_node(node_table, *nid);
     }
-    if changed {
-        let mut local_channels_after = std::collections::HashSet::new();
-        for entry in node_table.iter() {
-            if entry.state.load(Ordering::Acquire) == 0 || entry.daemon_origin != 0 {
-                continue;
-            }
-            let domain_id = entry.domain_id;
-            for topic in entry
-                .published_topics
-                .iter()
-                .take((entry.pub_count as usize).min(entry.published_topics.len()))
-                .chain(
-                    entry
-                        .subscribed_topics
-                        .iter()
-                        .take((entry.sub_count as usize).min(entry.subscribed_topics.len())),
-                )
-            {
-                if topic.hash != 0 {
-                    local_channels_after.insert((domain_id, topic.hash));
-                }
-            }
-        }
-        for (domain_id, topic_hash) in local_channels_before.difference(&local_channels_after) {
-            let name = format!("domain_{domain_id}_topic_{topic_hash}");
-            qaxon_core::local::remove_ring_storage(&name);
-        }
-    }
+    // Ring segments are reclaimed by sweep_stale_topic_rings(), which
+    // requires an age grace period and an active-node snapshot. Unlinking
+    // them here as soon as a slot departs races a replacement endpoint that
+    // has created/attached the same ring but not yet registered its daemon
+    // slot, splitting old and new endpoints across different inodes.
     if changed {
         topo_flag.store(true, Ordering::Release);
         shm.header().generation.fetch_add(1, Ordering::Release);
@@ -4514,21 +4478,21 @@ mod tests {
         let topo = AtomicBool::new(false);
         let mut stuck = std::collections::HashMap::new();
 
-        // Claimed slot whose owner died before publishing its metadata.
+        // Claimed slot whose owner died after publishing a complete identity.
         {
             let entry = &mut shm.node_table_mut()[0];
             entry.state.store(4, Ordering::Release); // Claiming
             entry.node_id = 0x1001;
             entry.pid = 99999999;
-            entry.proc_starttime = 0;
+            entry.proc_starttime = 12345;
         }
-        // Pending slot with no heartbeat and a dead owner.
+        // Pending slot with no heartbeat and a complete dead identity.
         {
             let entry = &mut shm.node_table_mut()[1];
             entry.state.store(1, Ordering::Release); // Pending
             entry.node_id = 0x1002;
             entry.pid = 99999998;
-            entry.proc_starttime = 0;
+            entry.proc_starttime = 12345;
             entry.last_seen_secs = 0;
         }
         // A live claimant must never be reclaimed.
@@ -4539,6 +4503,15 @@ mod tests {
             entry.proc_starttime =
                 qaxon_core::daemon::discovery_shm::read_proc_starttime(entry.pid).unwrap_or(0);
         }
+        // A live claimant may be observed after its pid store but before its
+        // starttime store; a partial identity must use the grace period.
+        {
+            let entry = &mut shm.node_table_mut()[3];
+            entry.state.store(4, Ordering::Release);
+            entry.node_id = 0x1004;
+            entry.pid = std::process::id();
+            entry.proc_starttime = 0;
+        }
 
         process_departed_nodes_with_claim_reclaim(&shm, &topo, &mut stuck);
         assert_eq!(shm.node_table()[0].state.load(Ordering::Acquire), 0);
@@ -4547,6 +4520,11 @@ mod tests {
             shm.node_table()[2].state.load(Ordering::Acquire),
             4,
             "a live claimant must keep its slot"
+        );
+        assert_eq!(
+            shm.node_table()[3].state.load(Ordering::Acquire),
+            4,
+            "a partial claim must not be reclaimed immediately"
         );
 
         // A pid-less claim (crash between the claim CAS and the pid store) is
@@ -4567,6 +4545,11 @@ mod tests {
             shm.node_table()[2].state.load(Ordering::Acquire),
             0,
             "pid-less claim must be reclaimed after the grace period"
+        );
+        assert_eq!(
+            shm.node_table()[3].state.load(Ordering::Acquire),
+            0,
+            "partial claim must be reclaimed after the grace period"
         );
 
         drop(shm);

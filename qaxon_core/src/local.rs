@@ -16,7 +16,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -924,7 +924,11 @@ impl RingBuffer {
             std::ptr::write_bytes(data_ptr, 0, layout.data_size);
             (*header).capacity = slot_count;
             (*header).slot_size = slot_size;
-            (*header).layout_version = RING_LAYOUT_VERSION;
+            // Publish layout_version last (Release) once capacity, crypto
+            // policy, and creator metadata are all initialized. Concurrent
+            // openers use it as the ready marker so they cannot observe a
+            // half-initialized header as an unencrypted policy mismatch.
+            (*header).layout_version = AtomicU32::new(0);
             (*header).data_offset = layout.data_offset as u32;
             (*header).write_index = AtomicU64::new(0);
             (*header).read_index = AtomicU64::new(0);
@@ -986,6 +990,9 @@ impl RingBuffer {
                     (*header).creator_cipher = creator_record;
                 }
             }
+            (*header)
+                .layout_version
+                .store(RING_LAYOUT_VERSION, Ordering::Release);
         }
 
         Ok(Self {
@@ -1445,9 +1452,21 @@ impl RingBuffer {
             )?
         };
         let probe_header = probe_ptr.as_ptr() as *const RingBufferHeader;
+        // Acquire the release-published ready marker before reading the rest
+        // of the header. A creator sets layout_version only after fully
+        // initializing capacity, crypto policy, and creator metadata.
+        let version = unsafe { (*probe_header).layout_version.load(Ordering::Acquire) };
+        if version != RING_LAYOUT_VERSION {
+            unsafe {
+                munmap(probe_ptr, probe_len.into())?;
+            }
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "stale segment has an incompatible ring layout",
+            ));
+        }
         let cap = unsafe { (*probe_header).capacity };
         let ssz = unsafe { (*probe_header).slot_size };
-        let version = unsafe { (*probe_header).layout_version };
         let data_offset = unsafe { (*probe_header).data_offset as usize };
         let stored_key_id = unsafe { (*probe_header).encryption_key_id };
         let stored_mode = unsafe { (*probe_header).crypto_mode };
@@ -1456,7 +1475,7 @@ impl RingBuffer {
             munmap(probe_ptr, probe_len.into())?;
         }
 
-        if version != RING_LAYOUT_VERSION || cap == 0 || ssz == 0 || cap > MAX_RING_SLOTS as u32 {
+        if cap == 0 || ssz == 0 || cap > MAX_RING_SLOTS as u32 {
             return Err(Error::new(
                 ErrorKind::InvalidData,
                 "stale segment has an incompatible ring layout",
@@ -5621,7 +5640,9 @@ mod tests {
             cleanup_shm(&name);
             let ring = LocalPubSub::new(&name, 4, 64, false).unwrap();
             unsafe {
-                (*ring.ring_buf.header).layout_version = wrong;
+                (*ring.ring_buf.header)
+                    .layout_version
+                    .store(wrong, Ordering::Release);
             }
             drop(ring);
             let error = match LocalPubSub::open_existing(&name, false) {
